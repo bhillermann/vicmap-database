@@ -14,12 +14,21 @@ Vicmap updates must reach the correct PostGIS layers automatically without expos
 
 One real ready-order email (order `OK0VUZ`) was processed through four operator-run CLIs (acquire → `discover_order.py` → `stage_order.py` → `publish_order.py`) into `vicmap.vmadd_address` (4,222,035 rows), with reader access proven and a redacted EVID-01 `summary.json`. A publish that fails after its promotion commits can now be resumed (Phase 05.1).
 
-## Next Milestone Goals
+## Current Milestone: v0.2 Load All Layers
 
-Not yet defined — start with `/gsd-new-milestone`. The natural candidates are the v0.1 Future Requirements:
+**Goal:** Establish a verified PostGIS baseline of every Vicmap order in the `automations@` inbox, loading each order's latest delivery and completing expired orders from operator-supplied zips.
 
-- Operational hardening: durable audit records (OPS-01), idempotent/overlap-safe reprocessing (OPS-02), retry/resume beyond publish (OPS-03), source drift detection (OPS-04), daily systemd run with failure notification (OPS-05)
-- Backlog 999.1 (ICSM grid selection) and 999.2 (provisioning creates/checks the `vicmap` database)
+**Target features:**
+- Inbox-wide order inventory (no lookback window or single-order allowlist); latest ready notification selected per order; both ready-subject formats recognised
+- Per-order classification: downloadable, expired link (flagged for an operator zip), no ready notification, or order issue (report only)
+- Operator-supplied zips via CLI argument or drop folder, accepted only for trusted-email-evidenced orders, recorded with operator-supplied provenance and SHA-256
+- Batch run executing acquire → discover → stage → publish per order, with per-order failure isolation
+- Cross-order target-table collisions hard-stop and name both orders
+- Durable Postgres audit records (OPS-01), idempotent re-runs (OPS-02), and a single-run lock
+- Adoption of the pre-marker `vicmap.vmadd_address` so `OK0VUZ` updates can publish
+- One redacted baseline report covering every order, its layers, status, and outstanding operator actions
+
+**Inbox snapshot (2026-09-30, read-only metadata):** 34 orders from the trusted sender since 2026-08-19 — 19 with recurring ready notifications, 13 with a single 2026-08-19 ready notification (likely expired), 2 with confirmation only (`E5H4XZ`, `L8I5KJ`); one "issue with your order" email and one `Your order #<ID> is ready to download` subject variant.
 
 ## Requirements
 
@@ -38,7 +47,11 @@ Not yet defined — start with `/gsd-new-milestone`. The natural candidates are 
 
 ### Active
 
-(None — define with `/gsd-new-milestone`. See Next Milestone Goals.)
+- [ ] Discover every trusted Vicmap order in the inbox and select each order's latest delivery — v0.2
+- [ ] Flag orders whose download link has expired and accept operator-supplied zips for them — v0.2
+- [ ] Load every discovered layer through the existing staging/publication path, order by order — v0.2
+- [ ] Durable audit records and idempotent re-runs across the batch (OPS-01, OPS-02) — v0.2
+- [ ] Report the baseline: every order, its layers, status, and outstanding operator actions — v0.2
 
 ### Out of Scope
 
@@ -102,4 +115,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-09-30 after v0.1 milestone*
+*Last updated: 2026-09-30 after starting v0.2 milestone*
