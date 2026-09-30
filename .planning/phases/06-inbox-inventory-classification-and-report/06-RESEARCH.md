@@ -460,14 +460,14 @@ No third-party library versions changed; there is nothing to deprecate in this p
 
 **If this table is empty:** N/A — see above; A1/A2 are HIGH risk and should be resolved before the planner finalizes the subject-classifier task.
 
-## Open Questions
+## Open Questions (RESOLVED)
 
-1. **What is the verbatim subject text for confirmation and order-issue emails, and for the DEECA cancellation notice?**
+1. **What is the verbatim subject text for confirmation and order-issue emails, and for the DEECA cancellation notice?** — RESOLVED (by plan): 06-01 Task 3 is a blocking human checkpoint where the operator confirms verbatim templates from a live read-only subject scan before 06-02 builds the classifier.
    - What we know: Both *ready* subject formats are verbatim-known and already used in `tests/test_candidates.py` (`"Your DataShare Order {order_id} is ready to download"`) and confirmed in PROJECT.md/CONTEXT.md, including the newer variant `"Your order #<ID> is ready to download"` (first observed 2026-09-23). Two confirmation-only orders (`E5H4XZ`, `L8I5KJ`) and one order-issue email and one DEECA cancellation email are known to *exist* in the real inbox (PROJECT.md's inbox snapshot), but no artifact in this repository or `.planning/` records their subject text verbatim.
    - What's unclear: Whether the operator/orchestrator who ran the prior read-only metadata scan captured the exact subject strings anywhere outside their own memory of that session — this repo has no scan-output file, log, or fixture with that text.
    - Recommendation: Before (or as the first task of) planning the subject classifier, run a **read-only, subject-only** Graph metadata scan (exactly the same call `graph.iter_message_metadata` already makes — no MIME fetch, no credential exposure beyond what v0.1 already performs) and have the operator paste back the verbatim subject lines for the confirmation, order-issue, and DEECA messages at a `checkpoint:human-verify` gate. This is cheap (metadata-only, same mechanism already proven safe) and removes the single largest correctness risk in this phase.
 
-2. **Does the D-97 "no valid ready email remains" case become a distinct `anomaly` status or fold into `no-ready-notification` with a note?**
+2. **Does the D-97 "no valid ready email remains" case become a distinct `anomaly` status or fold into `no-ready-notification` with a note?** — RESOLVED (planner decision, 06-01 objective): folds into `no_ready_notification` with the unusable messages listed as anomalies; INV-04 and ROADMAP success criterion 2 name exactly four states, so no fifth status.
    - What we know: CONTEXT.md explicitly defers this exact decision to the planner ("the planner decides").
    - What's unclear: Whether downstream phases (Phase 9's operator-zip-for-expired-orders flow, Phase 10's completion report) would need to distinguish "no ready email ever existed" from "a ready email existed but was corrupt/ambiguous" as separate states, or whether folding them is safe because both require the same operator action (supply a zip).
    - Recommendation: Lean toward a distinct `anomaly` status with a `previous_status_if_valid` hint, since RPT-02's operator-action list benefits from telling the operator "a ready email arrived but couldn't be parsed" (investigate the email) apart from "no ready email arrived at all" (nothing to investigate, just wait or escalate to the vendor) — these suggest different next actions even though both currently route to the same Phase 8 zip-intake mechanism.
