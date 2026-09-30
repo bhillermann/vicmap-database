@@ -3,6 +3,7 @@
 ## Milestones
 
 - ✅ **v0.1 End-to-End Vicmap Import Proof** — Phases 1–5, 05.1 (shipped 2026-09-30) — [archive](milestones/v0.1-ROADMAP.md)
+- 🚧 **v0.2 Load All Layers** — Phases 6–10 (in progress)
 
 ## Phases
 
@@ -17,6 +18,73 @@
 - [x] Phase 05.1: Address tech debt: publish resume path (#16) (INSERTED, 5/5 plans) — completed 2026-09-29
 
 </details>
+
+### 🚧 v0.2 Load All Layers (In Progress)
+
+**Milestone Goal:** Establish a verified PostGIS baseline of every Vicmap order in the `automations@` inbox, loading each order's latest delivery and completing expired orders from operator-supplied zips.
+
+- [ ] **Phase 6: Inbox Inventory, Classification and Report** - Operator can scan the whole inbox, see every order classified, and receive a redacted report — including an inventory-only mode
+- [ ] **Phase 7: Audit Foundation and Legacy Adoption** - Durable audit schema exists and the legacy `vmadd_address` table is safely adopted so `OK0VUZ` can publish again
+- [ ] **Phase 8: Operator-Supplied Zip Ingestion** - Operator can supply zips for expired orders via CLI arg or drop folder, gated on trusted inbox evidence
+- [ ] **Phase 9: Batch Orchestrator** - Operator can run one command to process every eligible order with failure isolation, collision protection, and durable idempotent audit records
+- [ ] **Phase 10: Baseline Completion Report** - Operator can confirm every downloadable or expired order is published and reader-readable
+
+## Phase Details
+
+### Phase 6: Inbox Inventory, Classification and Report
+**Goal**: Operator can scan the entire `automations@` inbox, see every trusted order classified into one of four states, and receive one redacted report — including an inventory-only mode that performs no downloads or database writes, so the operator can start gathering zips for expired orders while later phases are built.
+**Depends on**: Nothing (first phase of v0.2)
+**Requirements**: INV-01, INV-02, INV-03, INV-04, INV-05, INV-06, RPT-01, RPT-02, RPT-03
+**Success Criteria** (what must be TRUE):
+  1. Operator can scan the whole inbox with no lookback window and no pre-configured allowlist, seeing every order ID extracted from trusted, authenticated sender subjects — both ready-subject formats recognised, with confirmation, order-issue, and unrelated messages classified and never treated as deliveries
+  2. Each order's latest trusted ready notification is selected per order (not globally) with deterministic tie-breaking, and each order is classified as downloadable, expired, no-ready-notification, or order-issue, with link expiry computed offline from the presigned URL's signed parameters
+  3. Order references in messages from untrusted senders are shown as informational only and never drive processing
+  4. Operator can run an inventory-only mode that performs the full scan and classification and writes the report, without downloading or loading anything
+  5. The operator receives one redacted report (no presigned URLs, credentials, or unredacted message content) listing every order's classification and outstanding operator actions — such as which orders need a supplied zip — after every run, including inventory-only runs
+**Plans**: TBD
+
+### Phase 7: Audit Foundation and Legacy Adoption
+**Goal**: Durable Postgres audit infrastructure (messages, orders, artifacts, order_layers, outcomes, extending `vicmap_audit`) exists, and the legacy `vicmap.vmadd_address` table is safely adopted into it, so `OK0VUZ`'s newer delivery can publish instead of failing closed as UNPROVEN.
+**Depends on**: Nothing (independent of Phase 6; may be built in parallel)
+**Requirements**: ADOPT-01, ADOPT-02
+**Success Criteria** (what must be TRUE):
+  1. `vicmap.vmadd_address` receives a publication provenance marker only after its live state (table OID, schema, row count) is independently re-verified — never a synthetic backfill
+  2. After adoption, running publish for order `OK0VUZ` against its newer delivery succeeds instead of failing closed as UNPROVEN
+  3. Adoption is an explicit, named operator action scoped to exactly one table; any other published table without an adoption marker continues to fail closed as UNPROVEN
+**Plans**: TBD
+
+### Phase 8: Operator-Supplied Zip Ingestion
+**Goal**: Operator can supply zips for orders whose download link has expired, accepted only when backed by trusted inbox evidence, so expired orders can still reach the baseline.
+**Depends on**: Phase 6, Phase 7
+**Requirements**: ZIP-01, ZIP-02, ZIP-03, ZIP-04
+**Success Criteria** (what must be TRUE):
+  1. Operator can supply a zip for a specific order via a CLI argument naming the order ID and file path
+  2. Operator can place `Order_<ID>.zip` files in a configured drop folder, and a run picks up files matching flagged (expired) orders
+  3. A supplied zip is accepted only when its order is evidenced by a trusted ready notification already in the inbox and its filename's order ID matches; otherwise it is rejected with a stated reason
+  4. An accepted zip is recorded with operator-supplied provenance (distinct from email-download provenance) and its SHA-256, then passes through the same extraction, discovery, staging, and publication guards as an email-downloaded artifact
+**Plans**: TBD
+
+### Phase 9: Batch Orchestrator
+**Goal**: Operator can run one command that processes every eligible order end to end, safely, with per-order failure isolation, cross-order collision protection, disk safety, cleanup, and durable, idempotent audit records.
+**Depends on**: Phase 6, Phase 7, Phase 8
+**Requirements**: BATCH-01, BATCH-02, BATCH-03, BATCH-04, BATCH-05, BATCH-06, BATCH-07, OPS-01, OPS-02
+**Success Criteria** (what must be TRUE):
+  1. Operator runs one command that processes every eligible order through acquire → discover → stage → publish; each order publishes in its own transaction so a failure in one order is recorded while the rest proceed, and the batch exits non-zero overall if any order failed
+  2. Only one batch run executes at a time — a concurrent second run exits non-zero without touching data, and the lock is released automatically if a run crashes
+  3. A layer whose target table is already claimed by a different order hard-stops that order before publication, naming both orders
+  4. Before an order starts, insufficient free disk space (against a configured multiple of its archive size) skips the order with a recorded reason; after an order publishes successfully, its extracted run directory is removed while the checksummed zip and provenance are retained
+  5. Operator can inspect durable Postgres audit records for messages, orders, artifacts, layers, and load outcomes after a run, and re-running the batch skips any order whose (order ID, artifact SHA-256) is already published while retrying orders that previously failed or were awaiting a zip
+**Plans**: TBD
+
+### Phase 10: Baseline Completion Report
+**Goal**: Operator can confirm the baseline is complete — every downloadable or expired order has its layers published and readable by `vicmap_reader`.
+**Depends on**: Phase 9
+**Requirements**: RPT-04
+**Success Criteria** (what must be TRUE):
+  1. Operator can run a completion check after batch and zip-supply iterations, and it states, per order, whether that order's layers are published
+  2. For every downloadable or expired order confirmed complete, the report reflects that its published tables are readable by `vicmap_reader`, not merely marked published in the audit ledger
+  3. Any order not yet complete (awaiting a zip, blocked by a collision, or failed) is named explicitly, so the operator knows exactly what remains before baseline is reached
+**Plans**: TBD
 
 ## Backlog
 

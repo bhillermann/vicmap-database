@@ -79,12 +79,37 @@ Which phases cover which requirements. Updated during roadmap creation.
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
+| INV-01 | Phase 6 | Pending |
+| INV-02 | Phase 6 | Pending |
+| INV-03 | Phase 6 | Pending |
+| INV-04 | Phase 6 | Pending |
+| INV-05 | Phase 6 | Pending |
+| INV-06 | Phase 6 | Pending |
+| ZIP-01 | Phase 8 | Pending |
+| ZIP-02 | Phase 8 | Pending |
+| ZIP-03 | Phase 8 | Pending |
+| ZIP-04 | Phase 8 | Pending |
+| BATCH-01 | Phase 9 | Pending |
+| BATCH-02 | Phase 9 | Pending |
+| BATCH-03 | Phase 9 | Pending |
+| BATCH-04 | Phase 9 | Pending |
+| BATCH-05 | Phase 9 | Pending |
+| BATCH-06 | Phase 9 | Pending |
+| BATCH-07 | Phase 9 | Pending |
+| OPS-01 | Phase 9 | Pending |
+| OPS-02 | Phase 9 | Pending |
+| ADOPT-01 | Phase 7 | Pending |
+| ADOPT-02 | Phase 7 | Pending |
+| RPT-01 | Phase 6 | Pending |
+| RPT-02 | Phase 6 | Pending |
+| RPT-03 | Phase 6 | Pending |
+| RPT-04 | Phase 10 | Pending |
 
 **Coverage:**
 - v0.2 requirements: 25 total
-- Mapped to phases: 0
-- Unmapped: 25 ⚠️
+- Mapped to phases: 25
+- Unmapped: 0 ✓
 
 ---
 *Requirements defined: 2026-09-30*
-*Last updated: 2026-09-30 after initial definition*
+*Last updated: 2026-09-30 after v0.2 roadmap creation (Phases 6-10)*

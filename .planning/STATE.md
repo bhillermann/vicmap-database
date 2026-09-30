@@ -6,7 +6,7 @@ status: planning
 last_updated: "2026-09-30T02:08:19.578Z"
 last_activity: 2026-09-30
 progress:
-  total_phases: 0
+  total_phases: 5
   completed_phases: 0
   total_plans: 0
   completed_plans: 0
@@ -20,13 +20,13 @@ progress:
 See: .planning/PROJECT.md (updated 2026-09-30)
 
 **Core value:** Vicmap updates must reach the correct PostGIS layers automatically without exposing users to partial, invalid, or duplicate data loads.
-**Current focus:** Planning next milestone (`/gsd-new-milestone`)
+**Current focus:** Phase 6: Inbox Inventory, Classification and Report (ready to plan)
 
 ## Position
 
-**Milestone:** v0.1 End-to-End Vicmap Import Proof
-**Current phase:** 05.1
-**Status:** v0.1 milestone complete
+**Milestone:** v0.2 Load All Layers
+**Current phase:** 6 (of 6–10)
+**Status:** Roadmap created — ready to plan Phase 6
 
 ## Session Log
 
@@ -35,23 +35,25 @@ See: .planning/PROJECT.md (updated 2026-09-30)
 - 2026-09-25: Phase 4 completed. CR-01 fixed (bf6c624); two security/data-preservation negative paths (PUB-03 rollback, T-04-02 broken-grant reader trip) fleshed out from stubs and induced live-green; 04-VERIFICATION.md re-verified at HEAD → passed; transitioned to Phase 5.
 - 2026-09-28: Phase 5 closed by manual cleanup. validate-phase run for phases 02-04 (all nyquist_compliant); 703f85c replaced the Phase 4 Live* skip stubs with real live tests (621 OK, 0 skipped). Milestone audit v0.1 → tech_debt (27/27 requirements). WINDOWS.md tidied: #1, #8-#15 marked fixed; open = #2, #4, #7, #16.
 - 2026-09-29: Phase 05.1 (WINDOWS #16 publish resume path) executed, verified and closed: UAT 4/4 (PROHIB-11/12/13 + concurrent-run backstop accepted until OPS-05), 704 tests live OK / 0 skipped, Nyquist-compliant, SECURITY threats_open 0. Milestone v0.1 phases all complete.
-
 - 2026-09-30: Phases 01-04 re-verified (stale digests after 04/05.1 edits; all passed, no regressions). v0.1 archived to .planning/milestones/ (override_closeout: 1 acknowledged audit item).
+- 2026-09-30: v0.2 roadmap created — Phases 6-10 (Inbox Inventory, Classification & Report; Audit Foundation & Legacy Adoption; Operator-Supplied Zip Ingestion; Batch Orchestrator; Baseline Completion Report). 25/25 v0.2 requirements mapped, no orphans. Ready for /gsd-plan-phase 6.
 
 ## Current Position
 
-Phase: Not started (defining requirements)
-Plan: —
-Status: Defining requirements
-Last activity: 2026-09-30 — Milestone v0.2 started
+Phase: 6 of 10 (Audit Foundation and Legacy Adoption)
+Plan: — of — in current phase
+Status: Ready to plan
+Last activity: 2026-09-30 — v0.2 roadmap created (Phases 6-10)
+
+Progress: [░░░░░░░░░░] 0%
 
 ## Session
 
-**Last session:** 2026-09-29
-**Stopped at:** Phase 05.1 complete — all phases complete
+**Last session:** 2026-09-30
+**Stopped at:** v0.2 roadmap created, awaiting review/approval
 **Resume file:** None
 
-Next: /gsd-complete-milestone v0.1 (WINDOWS #16 fixed in Phase 05.1; open tech debt = #2, #4, #7).
+Next: /gsd-plan-phase 6
 
 ## Performance Metrics
 
@@ -185,6 +187,10 @@ Next: /gsd-complete-milestone v0.1 (WINDOWS #16 fixed in Phase 05.1; open tech d
 - [Phase 05.1]: Narrowed PublicationMarkerProvenanceTest's INSERT-constant AST match to INSERT INTO so the new read-only has_table_privilege(...,'INSERT') literal cannot false-positive as a second publication-table writer
 - [Phase 05.1]: Left OPS-03 unmarked in REQUIREMENTS.md: this plan closes only the publish resume path, not the full download/load retry-and-resume scope OPS-03 describes, per the plan's own must_haves.truths.
 
+### Pending Todos
+
+None yet.
+
 ### Blockers
 
 - vicmap.toml's [extraction].max_compression_ratio=20 will hard-stop a real discover_order.py run against Order_OK0VUZ.zip (small OpenFileGDB index files compress up to ~139x); raise to 200+ before running discovery for real.
@@ -197,10 +203,11 @@ Next: /gsd-complete-milestone v0.1 (WINDOWS #16 fixed in Phase 05.1; open tech d
 
 - Phase 05.1 inserted after Phase 5: Address tech debt: publish resume path (#16) (URGENT)
 - Phase 05.1 edited: edited fields: goal, requirements, success_criteria
+- v0.2 roadmap created: Phases 6 (Audit Foundation and Legacy Adoption), 7 (Inbox Inventory, Classification and Report), 8 (Operator-Supplied Zip Ingestion), 9 (Batch Orchestrator), 10 (Baseline Completion Report) — 25/25 v0.2 requirements mapped, no orphans
 
 ## Operator Next Steps
 
-- Start the next milestone with /gsd-new-milestone
+- Review the v0.2 roadmap (.planning/ROADMAP.md, Phases 6-10); once approved, run /gsd-plan-phase 6 to begin planning Phase 6: Inbox Inventory, Classification and Report
 
 ## Deferred Items
 
