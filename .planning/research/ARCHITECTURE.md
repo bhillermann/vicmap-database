@@ -1,318 +1,334 @@
 # Architecture Research
 
-**Domain:** Email-triggered geospatial ETL into PostGIS
-**Researched:** 2026-09-01
-**Confidence:** HIGH for component boundaries and build order; MEDIUM for the exact Vicmap email/download contract until a real ready email and archive are inspected
+**Domain:** Batch-orchestrated, fail-closed geospatial ETL pipeline (Vicmap → PostGIS)
+**Researched:** 2026-09-30
+**Confidence:** HIGH — every claim below is grounded in direct reading of this repository's current code (`vicmap_acquire/*.py`, the four CLIs, `vicmap.toml`, `db/provision_vicmap_loader.sql`), not external documentation. Line/function references are cited so they can be re-verified. The one open question (exact subject text for confirmation/issue emails) is flagged explicitly rather than guessed.
 
 ## Standard Architecture
 
 ### System Overview
 
-```text
-┌──────────────────────────────────────────────────────────────────────┐
-│ Thin command / orchestration                                        │
-│  import-one-order → explicit stages → clear terminal result          │
-└───────────┬──────────────────────────────────────────────────────────┘
-            │
-┌───────────▼──────────────────────────────────────────────────────────┐
-│ Application and domain                                              │
-│  Ready-email selector → order/link parser → layer-name normalizer    │
-│  Import manifest → validation policy → publication plan              │
-└──────┬──────────────────┬─────────────────────┬──────────────────────┘
-       │                  │                     │
-┌──────▼─────────┐ ┌──────▼──────────┐ ┌────────▼─────────────────────┐
-│ Graph adapter  │ │ Artifact adapter│ │ PostGIS adapter              │
-│ auth/read mail │ │ download/unpack │ │ connect/load/validate/swap  │
-│ body metadata  │ │ GDAL discovery  │ │ roles/inventory/cleanup plan│
-└──────┬─────────┘ └──────┬──────────┘ └────────┬─────────────────────┘
-       │                  │                     │
-┌──────▼─────────┐ ┌──────▼──────────┐ ┌────────▼─────────────────────┐
-│ Microsoft Graph│ │ bounded work dir│ │ local PostgreSQL/PostGIS     │
-│ automation box │ │ archive + files │ │ vicmap_staging → vicmap     │
-└────────────────┘ └─────────────────┘ └──────────────────────────────┘
+v0.1 built four sequential, single-order CLIs. v0.2 does **not** replace them — it wraps them with a fifth, additive entry point (a batch orchestrator) that drives the same per-order library functions in a loop, adds an inbox-wide inventory step in front, and adds a durable Postgres audit ledger alongside.
+
+```
+┌──────────────────────────────────────────────────────────────────────────┐
+│  NEW: Batch Orchestrator (run_baseline.py)                               │
+│  single-run advisory lock → inventory → per-order loop → baseline report │
+└───────────────────────────┬────────────────────────────────────────────┬─┘
+                            │                                            │
+                            ▼                                            │
+┌───────────────────────────────────────────┐                            │
+│  NEW: Inventory (vicmap_acquire/inventory.py)                           │
+│  One mailbox scan → group candidates by order_id → classify each order: │
+│  downloadable | expired_link | confirmation_only | no_notification |    │
+│  order_issue                                                            │
+│  (depends on MODIFIED candidates.py + unchanged graph.py)               │
+└───────────────────────────┬───────────────────────────────────────────┘│
+                            │ per order, sequential, isolated try/except   │
+                            ▼                                             │
+      ┌─────────────────────────────────────────────────────┐            │
+      │  Per-order pipeline — LIBRARY CALLS, not subprocess  │            │
+      │                                                       │            │
+      │  acquire   → download.download_artifact()  (UNCHANGED)│            │
+      │              OR operator_zip.ingest()       (NEW)     │            │
+      │  discover  → discover_order.run_discovery() (UNCHANGED)│           │
+      │  stage     → staging.run_staging()          (UNCHANGED)│           │
+      │  publish   → publish.promote_or_resume()    (UNCHANGED)│           │
+      │                                                       │            │
+      │  guarded by: NEW cross-order collision check          │            │
+      │              NEW audit idempotency short-circuit      │            │
+      └─────────────────────────┬─────────────────────────────┘          │
+                                │ writes                                  │
+                                ▼                                         │
+┌───────────────────────────────────────────────────────────┐            │
+│  NEW: Audit ledger (vicmap_acquire/audit.py)               │            │
+│  vicmap_audit.messages / orders / artifacts / order_layers │            │
+│  / outcomes  — psycopg-isolated, mirrors staging.py's       │            │
+│  connection pattern. Extends the EXISTING vicmap_audit      │            │
+│  schema (staging_validation, publication tables unchanged). │            │
+└───────────────────────────┬───────────────────────────────┘            │
+                            │ read back at end of run                    │
+                            └────────────────────────────────────────────┘
+                                            ▼
+                              NEW: one redacted baseline report
+                              (vicmap_acquire/report.py)
 ```
 
-This should remain a synchronous, single-process pipeline for v0.1. The milestone proves one order; a queue, scheduler, long-lived service, event bus, and durable processing ledger would add failure modes without helping that proof. The important architectural move is not distribution but separation: keep Microsoft Graph objects, filesystem paths/GDAL datasets, and database connections behind adapters, and pass small repository-owned records between stages.
+**What does NOT change:** `read_mailbox.py`, `discover_order.py`, `stage_order.py`, `publish_order.py` remain as manual, single-order operator CLIs (still useful for ad-hoc reprocessing, debugging, and the operator-zip re-publish path). `vicmap_acquire/discovery.py`, `naming.py`, `manifest.py`, `extraction.py`, `origin.py` are untouched — none of their contracts are order-count-shaped.
 
 ### Component Responsibilities
 
-| Component | Responsibility | Recommended implementation |
-|-----------|----------------|----------------------------|
-| CLI/orchestrator | Run exactly one import, select or identify the ready email, create a work directory, sequence stages, and return a non-zero exit on failure | `argparse` command calling application services; no domain parsing or SQL embedded here |
-| Configuration | Validate mailbox, sender allowlist, workspace, download limits, and database connection inputs before external calls | Immutable dataclass populated from environment/CLI; passwords remain outside config files and logs |
-| Graph mailbox adapter | Reuse application authentication, read the configured mailbox/folder, page messages, and return selected fields/body | Refactor the working `O365.Account` code from `read_mailbox.py`; expose repository-owned `MailMessage` values rather than O365 objects |
-| Ready-email policy | Decide whether a message is a trusted ready notification and extract order identity plus candidate download URL | Pure functions over sender, subject, received time, and HTML body; exact patterns learned from a real message and captured in fixtures |
-| Artifact downloader | Follow only the accepted HTTPS URL, stream to disk, enforce timeout/redirect/size rules, and preserve the original archive | `requests.Session` or the HTTP client already used transitively, with explicit response checks and a caller-owned work directory |
-| Safe unpacker | Inspect archive members, reject path traversal/special entries and excessive expansion, then extract | Standard-library `zipfile` initially; isolated function so other archive formats can be added only if the real delivery requires them |
-| Geospatial discovery | Find dataset roots, enumerate layers, and record source name, driver, geometry type, CRS, feature count, and fields | GDAL/OGR read-only APIs or `ogrinfo -json`; build GDAL with OpenFileGDB and PostgreSQL drivers in the Nix shell |
-| Naming policy | Convert source layer names to deterministic PostgreSQL-safe names and reject collisions after normalization | Pure function producing lowercase `snake_case`, bounded identifiers, and an explicit source-to-target manifest |
-| PostGIS loader | Verify connectivity/PostGIS, create staging namespace, bulk-copy each discovered layer, and collect load facts | GDAL PostgreSQL driver/`ogr2ogr` for geospatial transfer; a PostgreSQL client for DDL, validation, grants, and transactions |
-| Validator | Compare source and staging facts before publication | At minimum: layer exists, nonzero/expected feature count, geometry column/type, SRID/CRS, and readable sample; fail the whole order on any invalid layer |
-| Publisher | Replace all tables for the order in one short database transaction after slow loading/validation completes | Load into uniquely named `vicmap_staging` tables first; transactionally move/rename validated tables into `vicmap`, apply ownership/grants, and retire prior targets |
-| Access provisioner | Make production tables queryable without granting write access | Dedicated read role with `USAGE ON SCHEMA vicmap` and `SELECT` on published tables; verify with `SET ROLE` or a read-only connection |
-| Legacy inventory/cleanup | List likely abandoned WFS tables separately from legitimate GIS objects and generate an approval manifest | Read-only catalog query first; a separate cleanup command accepts exact schema-qualified names and requires an explicit approval artifact/flag |
+| Component | Status | Responsibility |
+|-----------|--------|-----------------|
+| `vicmap_acquire/candidates.py` | **MODIFIED** | Subject recognition must stop being an allowlist match (`_subject_order_id` today formats `f"Your DataShare Order {order_id} is ready to download"` once per entry of a pre-known `allowed_order_ids` tuple — candidates.py:171-176) and become a regex-based classifier that extracts `order_id` from *any* subject matching either recognized ready-subject shape, plus confirmation and order-issue shapes. `allowed_order_ids` moves from mandatory allowlist to optional narrowing filter (empty/absent = accept any order from a trusted sender). Sender allowlist and DKIM/DMARC/compauth checks (origin.py) are untouched — they are the real trust boundary and are order-identity-independent already. |
+| `vicmap_acquire/graph.py` | **UNCHANGED** | `iter_message_metadata(cutoff_utc)` already streams *all* messages since a cutoff with no order filtering — it was already inbox-wide. Only the cutoff needs to move far enough back (or become configurable/absent) to cover the full inbox; no code change. |
+| `read_mailbox.py: select_candidate` | **NOT REUSED for inventory** | Picks a single global max across *all* candidates by `(received_datetime, message_id)` (candidates.py:312-335) with no grouping by order — this is fine for today's one-order config but **silently collapses multiple orders into one** if reused as-is. The new inventory step must group by `order_id` first, then apply the same total-order tie-break (`Candidate.selection_key`) *within each group*. This is the most important single-order assumption in the codebase to not carry forward unmodified. |
+| `read_mailbox.py: run_acquisition` | **NOT REUSED for batch acquire** | Re-scans the whole mailbox and single-selects on every call (read_mailbox.py:525-652). Calling it once per order in a loop would re-scan the inbox 34×. The batch orchestrator instead calls the inventory step once, then calls `download.download_artifact` + `write_provenance_sidecar` directly per order (the tail of `run_acquisition`, already independently importable) using the candidate the inventory already found. `run_acquisition`/`run_provenance` remain as the single-order CLI's own orchestration — untouched. |
+| `vicmap_acquire/download.py` | **UNCHANGED** | `download_artifact` already writes to `output_dir / f"Order_{order_id}.zip"` — naturally namespaced per order. `DownloadExpiredOrMissing` (download.py:50-51) already exists as a typed failure and is the exact signal expired-link classification needs; it is currently fatal in `run_acquisition` but the batch orchestrator just needs to catch it per-order instead of letting it abort the whole run. |
+| `discover_order.py: run_discovery` / `DiscoveryConfig` | **UNCHANGED, already order-parametric** | `DiscoveryConfig` carries a single `order_id: str` field (discover_order.py:62-74), not a tuple — it was already built to run for one order at a time. Only `main()` (discover_order.py:257-260) hard-codes `len(run_config.allowed_order_ids) != 1` to pick that one order from `vicmap.toml`. The batch orchestrator calls `run_discovery(config, event_sink=...)` directly with a `DiscoveryConfig` it constructs per order — no changes needed to the function itself. |
+| `vicmap_acquire/naming.py` | **UNCHANGED, but insufficient alone** | Collision detection (`assign_target_table_names`) is deliberately scoped to "two distinct source layers in the same delivery" (naming.py:169-182) and explicitly never persists across calls or opens a connection. It correctly stays that way — cross-*order* collision is a different, new concern layered on top (see below), not a naming.py change. |
+| `vicmap_acquire/staging.py: run_staging` / `StagingPolicy` | **UNCHANGED, already order-agnostic** | `StagingPolicy` (staging.py:138-156) has no order field at all — connection/schema/index config only. Order identity flows entirely through the `manifest` argument passed at call time. Multi-order-safe as-is. |
+| `vicmap_acquire/publish.py: promote_or_resume` / `PublishPolicy` | **UNCHANGED, already order-agnostic** | Same shape as `StagingPolicy` — `PublishPolicy` (publish.py:108-127) carries no order field. `promote_or_resume` runs the D-68 gate and a per-manifest (i.e., per-order) transaction already — this already satisfies "per-order publish transactions." No change needed. |
+| `publish_order.py: main()` / `stage_order.py: main()` | **UNCHANGED** (not reused by the batch path) | Both hard-stop on `len(run_config.allowed_order_ids) != 1` (publish_order.py:112-113, stage_order.py:92-93) and both re-implement an identical `_most_recent_run_directory` helper. These CLI shells stay as manual single-order tools; the batch orchestrator does not invoke their `main()` — it imports and calls `staging.run_staging`/`publish.promote_or_resume` itself. |
+| `vicmap_acquire/inventory.py` | **NEW** | One inbox scan (`graph.iter_message_metadata`), recognizes every trusted-sender message via the modified `candidates.py`, groups by `order_id`, and classifies each order: `downloadable` (has a live-looking ready link), `expired_link` (ready email present but link presumed/verified expired), `confirmation_only` (only a confirmation email, no ready notification yet), `no_notification` (order known only from prior audit history, nothing in current scan window), `order_issue` (an "issue with your order" email present). Returns one record per order with its selected latest candidate. |
+| `vicmap_acquire/audit.py` | **NEW** | The v0.2 durable audit boundary — a new psycopg-isolated module (same isolation discipline as `staging.py`/`publish.py`) owning `vicmap_audit.messages`, `.orders`, `.artifacts`, `.order_layers`, `.outcomes`. Does **not** touch the existing `vicmap_audit.staging_validation`/`.publication` tables — those stay exactly as Phase 3/4 built them. |
+| `vicmap_acquire/operator_zip.py` | **NEW** | Accepts an operator-supplied zip via CLI argument or a drop-folder scan, requires the target order to already have a trusted-email-evidenced row in `vicmap_audit.orders`/`.messages` (confirmation or a now-expired ready email — never a zip with no matching mailbox history), computes SHA-256, writes a provenance sidecar with `source=operator` (extending `download.ArtifactProvenance`'s shape or adding a sibling field), and lands the file at the exact same path `download_artifact` would have used (`artifacts/Order_{id}.zip`) so `discover_order.run_discovery` is completely unaware of provenance. |
+| `run_baseline.py` (or similar) | **NEW** | The batch orchestrator: takes a single-run lock, runs inventory once, iterates orders in a deterministic order, checks audit idempotency (skip if already fully published for the current artifact digest), enforces the cross-order collision hard-stop, calls acquire → discover → stage → publish as library calls with per-order try/except isolation, records an outcome row per order per stage, and finally builds the baseline report. |
+| `vicmap_acquire/report.py` | **NEW** | Reads back `vicmap_audit.orders`/`.artifacts`/`.outcomes` (not the `runs/` filesystem tree — Postgres audit is the authoritative history per the project's own constraint) and assembles the one redacted baseline report: every order, its layers, status, and outstanding operator actions. Decoupled from any single run — can be regenerated at any time from durable state alone. |
 
 ## Recommended Project Structure
 
-```text
-vicmap-database/
-├── src/vicmap_database/
-│   ├── cli.py                 # import, inventory, and approved-cleanup commands
-│   ├── config.py              # environment/CLI validation
-│   ├── models.py              # MailMessage, OrderArtifact, LayerInfo, ImportManifest
-│   ├── pipeline.py            # one-order application orchestration
-│   ├── mail/
-│   │   ├── graph.py           # O365/Graph adapter
-│   │   └── ready_order.py     # trusted ready-message parsing policy
-│   ├── artifacts/
-│   │   ├── download.py        # bounded HTTPS download
-│   │   ├── archive.py         # safe extraction
-│   │   └── geospatial.py      # GDAL dataset/layer discovery
-│   └── database/
-│       ├── connection.py      # PostgreSQL connectivity and PostGIS preflight
-│       ├── load.py            # GDAL-to-staging load
-│       ├── publish.py         # validation, transactional promotion, grants
-│       └── legacy.py          # inventory and exact-name cleanup
-├── tests/
-│   ├── fixtures/              # sanitized email HTML and tiny geodata/archive fixtures
-│   ├── test_ready_order.py
-│   ├── test_archive.py
-│   ├── test_geospatial.py
-│   ├── test_publish.py
-│   └── test_legacy.py
-├── migrations/
-│   └── 001_vicmap_schemas.sql # schema and role bootstrap if kept as SQL
-├── read_mailbox.py            # temporary compatibility wrapper, then remove
-├── flake.nix                  # O365 + GDAL + PostgreSQL client/runtime dependencies
-└── .planning/                 # workflow artifacts only
+```
+vicmap_acquire/
+├── candidates.py        # MODIFIED — subject classifier, not allowlist matcher
+├── graph.py              # unchanged
+├── origin.py             # unchanged
+├── download.py           # unchanged
+├── extraction.py         # unchanged
+├── discovery.py          # unchanged
+├── naming.py              # unchanged
+├── manifest.py            # unchanged
+├── staging.py             # unchanged
+├── publish.py             # unchanged
+├── evidence.py            # MODIFIED — new ReasonCode/Stage entries only (additive)
+├── inventory.py           # NEW — inbox-wide scan + per-order classification
+├── operator_zip.py        # NEW — CLI-arg / drop-folder intake, trust-bound
+├── audit.py               # NEW — vicmap_audit ledger boundary (psycopg-isolated)
+└── report.py              # NEW — baseline report assembly from audit state
+
+read_mailbox.py             # unchanged (single-order CLI kept for manual use)
+discover_order.py           # unchanged
+stage_order.py              # unchanged
+publish_order.py            # unchanged
+run_baseline.py             # NEW — batch orchestrator CLI (the fifth entry point)
+
+db/
+├── provision_vicmap_loader.sql       # unchanged
+├── provision_vicmap_audit_v2.sql     # NEW — messages/orders/artifacts/order_layers/outcomes DDL + grants
+└── adopt_promarker_publication.sql   # NEW, one-time — backfills a vicmap_audit.publication row for
+                                       # vicmap.vmadd_address so OK0VUZ resumes instead of UNPROVEN
+
+drop/                        # NEW, gitignored — operator-zip drop folder (name TBD in planning)
 ```
 
 ### Structure Rationale
 
-- **`pipeline.py`:** makes stage order and failure boundaries visible while keeping third-party APIs out of orchestration.
-- **`mail/`, `artifacts/`, `database/`:** follow the three external failure domains. Each can be tested with a fake or fixture without live Graph, download hosting, or PostGIS.
-- **`models.py`:** prevents O365 message instances, raw HTML, GDAL handles, and database cursors from leaking across boundaries.
-- **`migrations/`:** owns stable database prerequisites; temporary staging table names and per-run swaps remain runtime behavior.
-- **Three CLI operations:** `import` may create/replace only `vicmap` objects; `inventory` is read-only; `cleanup` is deliberately separate and exact-targeted. This keeps abandoned-WFS cleanup out of the importer's blast radius.
+- **New files stay inside `vicmap_acquire/` alongside their siblings**, matching this repo's existing convention of one boundary module per architectural concern (evidence.py, staging.py, publish.py) rather than introducing a new top-level package.
+- **`run_baseline.py` sits at the repo root next to the other four CLIs**, following the established `verb_noun.py` naming and "frozen policy loaded from `vicmap.toml`, one ordered orchestration seam" shape — but it is explicitly a fifth, additive entry point, never a replacement for the other four.
+- **`audit.py` is a new psycopg-importing boundary module.** The codebase-map's stated constraint "Only `vicmap_acquire/staging.py` imports psycopg (D-41)" is already stale — `publish.py` independently opens its own connections (`publish.py:_connect`, `_connect_for_audit_read`, `_connect_as_reader`). The real, still-live pattern is: *each* boundary module isolates its own driver import and defines its own typed exception hierarchy; nothing shares a connection pool or a base exception across modules. `audit.py` should follow that same discipline (its own `AuditStoreFailure` hierarchy, its own `_connect`), not try to route through `staging.py` or `publish.py`.
+- **DDL lives in `db/` as a second reviewable, by-hand-run script**, matching `provision_vicmap_loader.sql`'s own pattern (D-60: no Phase 3/4 code path ever executes it; an operator runs it once as superuser). The v0.2 audit tables should follow the same append-only-grant discipline already proven for `staging_validation`/`publication` (SELECT+INSERT only, no UPDATE/DELETE, to `vicmap_loader`).
 
 ## Architectural Patterns
 
-### Pattern 1: Functional Core, Imperative Adapters
+### Pattern 1: Batch orchestrator calls library seams directly, not CLI subprocesses
 
-**What:** Put ready-email matching, URL selection, layer-name normalization, manifest construction, and validation decisions in pure functions. Keep Graph, HTTP, GDAL, filesystem, and SQL effects in narrow adapters.
+**What:** The three later stages (`discover_order.run_discovery`, `staging.run_staging`, `publish.promote_or_resume`) are already fully order-parametric functions that take an explicit config/manifest object and an injectable `event_sink`. None of the three has an order-count assumption baked into its own body — the `len(allowed_order_ids) != 1` guard lives only in each CLI's `main()`.
 
-**When to use:** Throughout v0.1, because real external systems are required but most decision logic can be fixture-tested.
+**When to use:** For every stage after inventory/acquire, in the batch orchestrator's per-order loop.
 
-**Trade-offs:** Adds small repository-owned records and mapping code, but prevents a hard-to-test script where live credentials and database state are required for every check.
+**Trade-offs:** In-process library calls avoid 4×N process-startup costs (Nix/Python/O365-SDK/psycopg init), keep the single-run lock and audit connection alive across the whole batch, and let per-order exception handling use the exact typed exception hierarchies these functions already raise (`ArchiveFailure`, `DiscoveryFailure`, `NamingFailure`, `ManifestFailure`, `StagingFailure`, `PublishFailure`) — no new failure taxonomy needed. The cost is that a single Python process failure (OOM, unhandled signal) can now take down an in-flight batch rather than just one CLI invocation; the single-run lock and per-order outcome recording (write *before* attempting the next stage, not just at the end) mitigate this by making a crash mid-batch resumable rather than silently incomplete.
 
-**Example:**
-
+**Example (conceptual, not literal code from the repo):**
 ```python
-message = graph.get_message(message_id)
-order = parse_ready_order(message, allowed_senders=config.allowed_senders)
-archive = downloader.fetch(order.download_url, workspace)
-layers = geodata.discover(unpacker.extract(archive, workspace))
-manifest = build_manifest(order, layers, target_schema="vicmap")
-pipeline.load_validate_publish(manifest)
+for order in inventory_result.orders:
+    if audit.already_published(order.order_id, order.artifact_sha256):
+        continue
+    try:
+        artifact = acquire_for_order(order)          # download.download_artifact or operator_zip.ingest
+        manifest = discover_order.run_discovery(DiscoveryConfig(order_id=order.order_id, ...), event_sink=sink)
+        collision.claim_or_hard_stop(manifest.layers, order.order_id)   # NEW cross-order check
+        staging.run_staging(manifest, staging_policy, password=pw, run_timestamp=ts, ..., event_sink=sink)
+        publish.promote_or_resume(manifest, publish_policy, pw, ts, digest)
+        audit.record_outcome(order.order_id, "published")
+    except (DownloadFailure, ArchiveFailure, DiscoveryFailure, NamingFailure,
+            ManifestFailure, StagingFailure, PublishFailure) as error:
+        audit.record_outcome(order.order_id, "failed", reason=error.code)
+        continue   # per-order isolation — one order's failure never aborts the batch
 ```
 
-### Pattern 2: Manifest Before Mutation
+### Pattern 2: Order identity travels in data objects, never in shared policy
 
-**What:** Resolve the complete mapping from message → order → archive → dataset → source layer → normalized target table before creating production objects. Detect duplicate normalized names, unsupported datasets, missing CRS, and unexpected empty layers at this boundary.
+**What:** `DiscoveryConfig.order_id`, `ImportManifest.order_id`, and the manifest's own layers are the only places order identity lives once a run begins; `StagingPolicy`/`PublishPolicy` never carry it. The batch orchestrator must preserve this — do **not** add an `order_id` field to any shared, batch-lifetime policy object, and do not reuse one `DiscoveryConfig`/manifest instance across two orders.
 
-**When to use:** Before any staging load and again before publication.
+**When to use:** Whenever constructing the per-order objects fed into the unchanged library functions.
 
-**Trade-offs:** Requires an explicit discovery pass, but produces a reviewable proof and prevents one source layer silently overwriting another.
+**Trade-offs:** Keeps the existing functions untouched (zero regression risk to v0.1's proven behavior) at the cost of the orchestrator doing slightly more per-order object construction than a "just pass order_id everywhere" design would.
 
-The v0.1 manifest can be an in-memory dataclass rendered as JSON to the per-run work directory. It is evidence, not yet the durable audit ledger deferred to a later milestone.
+### Pattern 3: Durable audit ledger as the idempotency source of truth, keyed on content not on message
 
-### Pattern 3: Load Outside, Publish Inside a Transaction
+**What:** The completion key for "has this order already been fully processed" should be `(order_id, artifact_sha256)`, recorded in `vicmap_audit.artifacts`/`.outcomes` — not the Graph `message_id` and not the run timestamp. Vicmap resends the same ready link across multiple recurring notification emails before it expires; two different messages can point at byte-identical content. Keying on content means a redelivered notification for an already-published artifact is recognized as already-done without needing to compare message IDs.
 
-**What:** Perform slow GDAL loads into uniquely named tables in `vicmap_staging`. Validate them there. Only then begin a short PostgreSQL transaction that locks conflicting production targets, moves existing targets aside, moves/renames all new tables into `vicmap`, applies ownership/grants, and drops or retains old tables according to one explicit policy. Roll back the entire publication if any DDL fails.
+**When to use:** The batch orchestrator's pre-flight check per order, before acquiring anything.
 
-**When to use:** For every complete-snapshot delivery, including the one-order proof.
+**Trade-offs:** Requires computing/knowing the artifact's SHA-256 *before* deciding whether to skip the download — for the email path this means a HEAD-less check isn't enough; the cheapest option is to key the skip check on `(order_id, message_fingerprint)` from `vicmap_audit.messages` as a fast pre-download skip (identical message already fully processed), and *additionally* verify by `(order_id, sha256)` after download completes, before staging, in case two different messages under the same order happened to carry the same content. This two-stage check is worth the small extra complexity: it avoids redundant downloads for the common case (identical redelivered message) while still catching the rarer case (same content, different message) before doing any DDL.
 
-**Trade-offs:** Requires unique staging names and careful identifier quoting. Table replacement changes object identity, so dependent views/foreign keys and table-specific grants need an explicit policy. For v0.1, preflight should fail if a target already has unsupported dependencies, and grants should be reapplied and verified. Do not hold a transaction open during archive reading or bulk load.
+### Pattern 4: Cross-order target-table collision as a durable claim registry, not a batch-local check alone
 
-```sql
-BEGIN;
-LOCK TABLE vicmap.target IN ACCESS EXCLUSIVE MODE; -- only when it exists
-ALTER TABLE vicmap.target SET SCHEMA vicmap_staging;
-ALTER TABLE vicmap_staging.target RENAME TO target__old_run_id;
-ALTER TABLE vicmap_staging.target__new_run_id SET SCHEMA vicmap;
-ALTER TABLE vicmap.target__new_run_id RENAME TO target;
-GRANT SELECT ON TABLE vicmap.target TO vicmap_reader;
-COMMIT;
-```
+**What:** A new `vicmap_audit.order_layers` table with `UNIQUE(target_table)`, written once per order the first time that order successfully reaches discovery (i.e., once its manifest's target tables are known), independent of whether staging/publish for that order has completed. Before staging an order, look up each of its manifest's `target_table` values; if any is already claimed by a *different* `order_id`, hard-stop with a typed failure naming both order IDs (order_id is already an evidence-safe field per `evidence.py:_require_order_id` — this failure needs no new redaction work).
 
-The generated SQL must use database-driver identifier composition, not string interpolation. Multiple target tables from one order belong in the same publication transaction.
+**When to use:** Immediately after `run_discovery` returns a manifest and before `staging.run_staging` is called for that order.
 
-### Pattern 4: Approval as Data for Destructive Cleanup
+**Trade-offs:** A durable table (rather than only an in-memory dict scoped to one batch run) is required because the batch is meant to be resumable and because a future manual `stage_order.py`/`publish_order.py` run against a single order must also be protected — an in-memory-only check would miss a collision between today's batch and a manual operator run next week. `naming.py` itself correctly stays out of this: its collision scope is deliberately "one delivery," and widening it to open a database connection would break its proven leaf-module, no-I/O contract (naming.py:1-8).
 
-**What:** Inventory legacy candidates into a report containing exact schema, table, owner, estimated rows/size, geometry metadata, dependencies, and the evidence used to classify each candidate. Cleanup consumes only an explicit approved list and re-checks that every object still matches the inventory before dropping it.
+### Pattern 5: Single-run lock via Postgres advisory lock, not a filesystem lock file
 
-**When to use:** After the new `vicmap` pipeline succeeds and independently of normal imports.
+**What:** `pg_try_advisory_lock` taken by the loader connection at orchestrator startup, released automatically on connection close (including a crash) — no stale lock file to detect and clean up manually.
 
-**Trade-offs:** Makes cleanup a two-step operation, which is intentional. Classification cannot safely be inferred from “spatial table” or location in `public`, because legitimate tables share that schema.
+**When to use:** Orchestrator startup, before inventory begins.
+
+**Trade-offs:** Ties the lock's lifetime to a live DB connection the orchestrator already needs to hold anyway (for audit writes) rather than adding a second failure mode (stale/orphaned lock file after a hard crash) that the project's existing fail-closed, no-manual-cleanup discipline (proven in the Phase 05.1 resumable-publish work) would otherwise have to re-solve from scratch.
 
 ## Data Flow
 
-### One-Order Import Flow
+### Inventory Flow (once per batch run)
 
-```text
-CLI selects message (explicit ID or constrained newest-ready search)
-    ↓
-Graph adapter authenticates and reads selected metadata + HTML body
-    ↓
-Ready-order policy checks sender and extracts order ID + HTTPS URL
-    ↓
-Downloader streams archive into a fresh bounded workspace
-    ↓
-Safe unpacker inspects members and extracts below that workspace only
-    ↓
-GDAL discovery enumerates datasets/layers and builds import manifest
-    ↓
-PostGIS preflight verifies host:5432, database, PostGIS, schemas, privileges
-    ↓
-GDAL loads uniquely named tables into vicmap_staging
-    ↓
-Validator compares source and staging facts
-    ↓
-Publisher promotes every validated table in one transaction to vicmap
-    ↓
-Access check queries published tables as the reader role
-    ↓
-CLI emits concise manifest/result; workspace remains for proof/debugging
+```
+graph.iter_message_metadata(cutoff)   [UNCHANGED — already inbox-wide]
+        ↓ every message from the trusted sender, no order filter
+candidates.recognize_candidate()      [MODIFIED — subject → order_id extraction,
+                                        both ready-subject formats, confirmation,
+                                        and order-issue variants]
+        ↓ Candidate | classification marker, per message
+inventory.py: group by order_id
+        ↓
+inventory.py: per-order latest-by-selection_key (NOT select_candidate's global max)
+        ↓
+one InventoryResult: {order_id: {status, candidate?, evidence}}
 ```
 
-### State Management
+### Per-Order Batch Flow
 
-There is no durable workflow state in v0.1. State should be explicit and run-scoped:
-
-```text
-RunContext
-├── selected Graph message ID and received timestamp
-├── trusted sender, order ID, accepted download URL
-├── workspace and archive checksum
-├── discovered source-layer metadata
-├── source → staging → production manifest
-└── per-stage result and final verification query
+```
+InventoryResult entry (downloadable | expired_link)
+        ↓
+ downloadable ──→ download.download_artifact()         [UNCHANGED]
+ expired_link ──→ operator_zip.ingest() if a zip was      [NEW]
+                  supplied for this order_id, else
+                  recorded as an outstanding operator
+                  action and skipped this run
+        ↓ artifact + provenance sidecar (same path/shape either way)
+discover_order.run_discovery(DiscoveryConfig(order_id=...))   [UNCHANGED]
+        ↓ ImportManifest
+NEW: cross-order collision claim/check against vicmap_audit.order_layers
+        ↓ (hard-stop here if collision; both order IDs named)
+staging.run_staging(manifest, StagingPolicy, ...)              [UNCHANGED]
+        ↓ LayerValidation rows + durable staging_validation rows [UNCHANGED table]
+publish.promote_or_resume(manifest, PublishPolicy, ...)        [UNCHANGED]
+        ↓ PromotionResult + durable publication marker rows      [UNCHANGED table]
+audit.record_outcome(order_id, run_ts, "published", ...)       [NEW table]
 ```
 
-Use a unique `run_id` in workspace and staging table names so a failed proof does not collide with another attempt. Startup may report stale staging objects but must not delete them implicitly. Later automation can persist this same model as the deferred Postgres audit ledger.
+### Report Flow (end of batch, or on demand)
 
-### Key Data Flows
+```
+report.py reads: vicmap_audit.orders, .artifacts, .outcomes, .order_layers
+        (NOT the runs/ filesystem tree — Postgres audit is authoritative)
+        ↓
+one redacted baseline report: every order × its layers × status ×
+outstanding operator actions (expired links needing a zip, collisions
+needing resolution, order-issue emails needing manual follow-up)
+```
 
-1. **Message discovery:** Query a bounded recent window and select only needed fields. Graph message listing is paged, message bodies are HTML, and large broad result sets can time out; the adapter must honor the SDK's pagination rather than assuming one call returns the Inbox.
-2. **Download:** Treat the email body as untrusted input even after sender matching. Parse HTML, select an allowed HTTPS URL, constrain redirects/host policy after observing the real Vicmap link flow, and never log query tokens.
-3. **Geospatial discovery:** Inspect every extracted candidate in read-only mode. Let GDAL identify supported formats and enumerate layers; do not infer layer identity solely from filenames because a File Geodatabase is a directory dataset containing multiple layers.
-4. **Publication:** GDAL handles bulk spatial type conversion and COPY-based loading; repository-owned SQL handles schema qualification, validation, transactional DDL, roles, and access verification.
-5. **Legacy cleanup:** Catalog → human approval → guarded exact-name drops. It does not share a code path with `publish` and never scans/drops all spatial tables in `public`.
+### Idempotency Key — where it lives
 
-## Scaling Considerations
+There is no single idempotency key today; v0.1 has two narrow, already-correct ones that must stay exactly as they are, plus one new, broader key this milestone must add:
 
-| Scale | Architecture adjustments |
-|-------|--------------------------|
-| One order / v0.1 | One synchronous process, local workspace, sequential layer loads, unique staging names, one publication transaction |
-| Daily recurring orders | Add Postgres audit/idempotency records, checksum-based deduplication, retryable stages, bounded retention, systemd execution, and failure notification without changing adapter boundaries |
-| Multiple large orders or concurrent runs | Add a database advisory lock per order/target set, resource limits, controlled layer parallelism, and resumable artifact storage before considering a queue |
+| Scope | Key | Table | Status |
+|-------|-----|-------|--------|
+| One layer's staging validation | `(run_ts, manifest_digest, target_table)` | `vicmap_audit.staging_validation` | Existing — unchanged |
+| One layer's publication marker | `(run_ts, manifest_digest, target_table)` | `vicmap_audit.publication` | Existing — unchanged |
+| **One order's completion, across the whole batch** | **`(order_id, artifact_sha256)`** | **`vicmap_audit.artifacts` + `.outcomes` (NEW)** | **New — this is OPS-02's key** |
+| Fast pre-download skip | `(order_id, message_fingerprint)` | `vicmap_audit.messages` (NEW) | New — optimization layered on top of the sha256 key, not a replacement for it |
+| Target-table ownership | `target_table` (UNIQUE) → owning `order_id` | `vicmap_audit.order_layers` (NEW) | New — this is the cross-order collision registry, a different concern from re-run idempotency |
 
-### Scaling Priorities
-
-1. **First bottleneck — bulk geospatial load:** Dataset size and conversion dominate runtime. Use GDAL's PostgreSQL driver and COPY behavior, validate GDAL build capabilities, keep indexes/constraints out of the initial bulk copy where appropriate, and create/analyze them before publication.
-2. **Second bottleneck — operational recovery:** Once unattended, repeated messages and half-finished staging loads matter more than CPU. Add the deferred database ledger and deterministic checksums before introducing concurrency.
+The new `(order_id, artifact_sha256)` key is deliberately **not** `(order_id, run_ts)` — a run timestamp changes every invocation and would make every re-run look like new work. It is also deliberately not `graph_message_id` alone — a redelivered identical notification, or an operator zip supplied after an email expired, must resolve to the *same* completion record as the original email-driven attempt would have, and only the artifact's own hash is invariant across all three provenance paths (email download, CLI-arg zip, drop-folder zip).
 
 ## Anti-Patterns
 
-### Anti-Pattern 1: Growing `read_mailbox.py` into the Pipeline
+### Anti-Pattern 1: Reusing `select_candidate` for inventory
 
-**What people do:** Add HTML parsing, downloading, extraction, GDAL calls, and SQL below the existing message loop.
+**What people would do:** Call the existing `candidates.select_candidate(all_candidates)` once over every message found across the whole inbox scan, assuming "select the best one" generalizes.
 
-**Why it's wrong:** Importing the file already performs live authentication; exceptions have no stage context; O365 objects leak everywhere; and tests require secrets.
+**Why it's wrong:** It returns exactly one `Candidate` — the single most-recently-received message across *all* orders — silently discarding every other order's candidates with no error. This would make the inbox-wide inventory look like it worked (no exception raised) while actually processing only one order per run.
 
-**Do this instead:** Move current authentication/mailbox behavior into `mail/graph.py`, add a guarded thin command, and pass repository-owned values between stages.
+**Do this instead:** Group candidates by `order_id` first (a plain dict), then apply `Candidate.selection_key`'s existing tie-break logic *within* each group. `select_candidate` stays as-is for the single-order CLI (`read_mailbox.py`), where "one order per config" makes the global max correct.
 
-### Anti-Pattern 2: Download or Extract Directly into a Shared Directory
+### Anti-Pattern 2: Driving the batch through subprocess calls to the four CLIs
 
-**What people do:** Trust the emailed filename, call `extractall`, and scan a persistent directory recursively.
+**What people would do:** Shell out to `python read_mailbox.py --config vicmap.toml`, `discover_order.py`, `stage_order.py`, `publish_order.py` in a loop, rewriting `vicmap.toml` (or passing `--config` per order) between iterations.
 
-**Why it's wrong:** Filenames can collide, stale files can be mistaken for the current order, and archive members can attempt path traversal or cause excessive expansion.
+**Why it's wrong:** All four CLIs' `main()` functions hard-require `len(allowed_order_ids) == 1`, so this would need 34 on-disk config variants or repeated config mutation — fragile and racy. It also pays full process/Graph-auth/psycopg-connect startup cost 4× per order and makes a single Postgres advisory lock (needed for the single-run guarantee) impossible to hold across the whole batch from one connection.
 
-**Do this instead:** Use a fresh run directory, generated local archive name, inspected members, containment checks, size/count limits, and a manifest of extracted paths.
+**Do this instead:** Import and call `discover_order.run_discovery`, `staging.run_staging`, `publish.promote_or_resume` directly (Pattern 1) — they already accept explicit config/manifest arguments built per order, exactly for this purpose even though nothing has exercised it yet.
 
-### Anti-Pattern 3: `ogr2ogr -overwrite` Against Production
+### Anti-Pattern 3: Letting naming.py grow a cross-order concern
 
-**What people do:** Point GDAL directly at `vicmap.target` and overwrite it during conversion.
+**What people would do:** Add a database connection or a module-level "seen tables" registry to `vicmap_acquire/naming.py` so it can detect collisions across orders too.
 
-**Why it's wrong:** Readers can observe missing/partial data and one failed layer can leave a multi-layer order inconsistently published.
+**Why it's wrong:** `naming.py` is a proven leaf module — no I/O, no imports, ast-verified as import-free (naming.py:1-8) — and every other module in this codebase depends on that guarantee staying true. Breaking it would ripple into every test that currently treats `naming.py` as a pure function library.
 
-**Do this instead:** Load unique staging tables, validate, then promote all order tables in a short database transaction.
+**Do this instead:** Keep the cross-order check as a new, separate concern (Pattern 4) that runs *after* `naming.py`'s own single-delivery collision check has already passed, using the manifest's already-computed `target_table` values as its input.
 
-### Anti-Pattern 4: Using `search_path` for Write Targeting
+### Anti-Pattern 4: A filesystem lock file for the single-run guarantee
 
-**What people do:** Set `search_path` and use unqualified table names for convenience.
+**What people would do:** `Path("run.lock").touch()` at startup, check-and-delete around the batch.
 
-**Why it's wrong:** PostgreSQL resolves and creates unqualified objects through the search path; writable schemas in that path are also a trust concern. This risks touching legitimate `public` objects.
+**Why it's wrong:** A hard crash (OOM-killed process, systemd unit killed mid-run) leaves the lock file behind, requiring manual operator cleanup before the next scheduled run — exactly the kind of unattended-operation failure mode this milestone and the daily-systemd goal are trying to eliminate.
 
-**Do this instead:** Schema-qualify every runtime object, constrain identifiers through a naming policy, and use driver-supported identifier composition.
-
-### Anti-Pattern 5: Inferring Abandoned Tables and Dropping Them Inline
-
-**What people do:** Delete tables based on spatial type, a broad name pattern, or presence in `public` before loading the new data.
-
-**Why it's wrong:** Legitimate GIS tables are actively used in the same schema, and catalog heuristics cannot prove abandonment.
-
-**Do this instead:** Complete the isolated `vicmap` proof first; produce a dependency-aware inventory; require approval of exact schema-qualified targets; revalidate immediately before deletion.
+**Do this instead:** `pg_try_advisory_lock` on the same connection the orchestrator already holds for audit writes (Pattern 5) — released automatically the moment the process exits or crashes, no cleanup step, no new failure mode.
 
 ## Integration Points
 
-### External Services
+### Existing Modules That Change
 
-| Service | Integration pattern | Notes |
-|---------|---------------------|-------|
-| Microsoft Graph | Existing O365 client-credentials account scoped to `automations@vegetationlink.com.au` | Keep application auth; request/select only needed mail fields, honor paging, parse HTML body, and validate actual sender before accepting a URL. `Mail.Read` is needed when reading bodies/attachments rather than only basic metadata. |
-| Vicmap order download host | Bounded HTTPS streaming client | The exact URL shape, redirects, expiry, cookies, filename, and archive format are discovery items from the first real email; isolate these assumptions in the downloader. |
-| GDAL/OGR | Read-only dataset discovery plus PostgreSQL writer | Pin through Nix and verify at startup that the delivered format driver (likely OpenFileGDB, but do not assume) and PostgreSQL/PostGIS driver are present. `ogrinfo -json` is a useful inspectable boundary for the proof. |
-| Local OCI PostGIS | PostgreSQL connection at configured host and port 5432 | Port alone is insufficient: database, user, password/service, TLS/local policy, installed PostGIS version, and target reader role must be configuration/preflight inputs. Never rely on container name from application code. |
-| Database users | PostgreSQL role grants | Prefer a non-login `vicmap_reader` group role; grant schema usage and table select, then test an actual query under that role. Whether existing users inherit this role is an operator-approved database action. |
+| Module | Change | Why |
+|--------|--------|-----|
+| `vicmap_acquire/candidates.py` | `_subject_order_id` becomes a regex-based extractor supporting both ready-subject formats plus confirmation/order-issue subject recognition; `CandidatePolicy.allowed_order_ids` becomes an optional filter instead of a mandatory allowlist | Inbox-wide discovery cannot pre-enumerate order IDs the way a single-order config could |
+| `vicmap_acquire/evidence.py` | Additive only — new `ReasonCode`/`Stage` entries for cross-order collision, operator-zip rejection, and any new closed failures the audit/inventory modules raise | Every existing pattern in this codebase routes failures through this closed vocabulary; new failure kinds need new closed entries, never raw text |
+| `vicmap.toml` | `[mailbox] allowed_order_ids` semantics change from "the one order this config is for" to "optional include-filter, empty = all trusted-sender orders"; likely a new `[batch]` or `[operator_zip]` section for drop-folder path and lock/report settings | The single shared config file now serves both the single-order manual CLIs and the batch orchestrator — this is a config-shape decision that should be made explicit in planning, not left implicit |
+
+### New Components
+
+| Component | Integration point |
+|-----------|--------------------|
+| `vicmap_acquire/inventory.py` | Sits directly on `graph.py` + modified `candidates.py`; produces the input the orchestrator's per-order loop consumes |
+| `vicmap_acquire/audit.py` | New psycopg connection boundary, parallel to (not layered on top of) `staging.py`/`publish.py`; read from by `report.py` |
+| `vicmap_acquire/operator_zip.py` | Reads `vicmap_audit.orders`/`.messages` (via `audit.py`) to enforce the trust-binding rule; writes to the same `artifacts/` path `download.py` uses, so `discover_order.run_discovery` needs no awareness of it |
+| `run_baseline.py` | Composes `inventory.py`, `operator_zip.py`, `audit.py`, and the three unchanged library functions; the only new caller of `discover_order.run_discovery`/`staging.run_staging`/`publish.promote_or_resume` outside their own CLIs |
+| `vicmap_acquire/report.py` | Reads only from `audit.py`'s tables — has no dependency on `runs/` or `artifacts/` filesystem state, so it can be re-run independently of any batch |
 
 ### Internal Boundaries
 
 | Boundary | Communication | Notes |
-|----------|---------------|-------|
-| CLI ↔ pipeline | Typed config + selected message ID/options | Default search may be added, but an explicit message ID makes the initial proof reproducible |
-| Graph adapter ↔ ready policy | `MailMessage` record | Include immutable Graph ID, sender, subject, received time, HTML body; exclude the live SDK object |
-| Ready policy ↔ downloader | `ReadyOrder` record | Only a policy-approved URL crosses the boundary |
-| Unpacker ↔ geospatial discovery | Root path + extracted member manifest | Discovery sees only this run's files |
-| Discovery ↔ loader | `ImportManifest` | Manifest freezes normalization and catches collisions before mutation |
-| Loader ↔ publisher | Staging table facts | Publisher never accepts an unvalidated or non-run-owned staging name |
-| Import ↔ legacy cleanup | No runtime coupling | Only shared connection/config helpers; cleanup is a separate command and approval gate |
+|----------|----------------|-------|
+| orchestrator ↔ inventory | direct function call, one scan per batch | Not per-order — the whole point is to avoid 34 mailbox scans |
+| orchestrator ↔ discover/stage/publish | direct function call, per order, in-process | Not subprocess (Anti-Pattern 2); not via the four CLIs' `main()` |
+| orchestrator ↔ audit | direct function call, same DB, likely same connection reused across the batch for the advisory lock's lifetime | Audit writes should happen synchronously per stage transition, not batched at the end, so a mid-batch crash leaves an accurate partial record |
+| discover/stage/publish ↔ order identity | via `DiscoveryConfig.order_id` / `ImportManifest.order_id` / manifest layers only | Never via a shared policy object (Pattern 2) |
+| operator_zip ↔ audit | read-only lookup (does this order have trusted-email evidence?) before accepting a file | The one place external, non-email-sourced input is bound to the mailbox trust boundary |
 
-## Dependency-Aware Build Order
+## Open Question to Resolve Before Implementation
 
-1. **Refactor without behavior change:** Create package/CLI/config, move Graph account and mailbox listing behind `GraphMailbox`, add `main()` guard, and preserve the known successful login/read path.
-2. **Capture the real contract:** Select one real ready email, record sanitized sender/subject/body fixture, implement sender validation and ready-order/link parsing, then download one archive into a unique workspace.
-3. **Establish safe artifact handling:** Add archive inspection/extraction limits and create a real archive manifest. Do not design geodata loading until the actual delivered archive format and layout are known.
-4. **Add GDAL discovery:** Extend `flake.nix`, verify required drivers, enumerate all dataset layers and metadata, normalize names, and fail on target collisions. This produces the complete import manifest.
-5. **Add database preflight and bootstrap:** Connect to the local OCI-published port, verify `PostGIS_Full_Version()`, create/verify `vicmap_staging` and `vicmap`, establish owner/reader roles, and confirm no code path writes unqualified names or mutates `public`.
-6. **Load staging:** Transfer each manifest layer to a unique staging table, then validate counts, geometry, CRS/SRID, fields, and readability. Keep production unchanged on failure.
-7. **Publish and prove access:** Implement multi-table transactional promotion, grants, dependency checks for replacements, and an explicit reader-role query. Preserve the run manifest and evidence.
-8. **Inventory and gated cleanup:** Only after the new path works, inventory abandoned WFS candidates, obtain exact approval, revalidate targets/dependencies, then execute cleanup separately. Never make cleanup a prerequisite for the proof unless a confirmed name/space conflict exists.
+The exact subject text for the **confirmation-only** email and the **"issue with your order"** email is not present anywhere in the currently-read code or config (only the two *ready*-subject formats are known: `"Your DataShare Order {id} is ready to download"` and `"Your order #{id} is ready to download"`, per PROJECT.md's inbox snapshot). `candidates.py`'s subject classifier cannot be implemented correctly without the verbatim strings (or a verified regex) for these two additional message kinds — this should be confirmed against real inbox metadata (read-only, subject-line only, no content/links needed) during phase planning rather than guessed here.
+
+## Dependency-Ordered Build Order
+
+1. **Postgres audit schema extension** (`db/provision_vicmap_audit_v2.sql`): `vicmap_audit.messages`, `.orders`, `.artifacts`, `.order_layers`, `.outcomes`, append-only grants to `vicmap_loader`, matching the existing `staging_validation`/`publication` provisioning discipline. Include the one-time `db/adopt_promarker_publication.sql` backfill for `vicmap.vmadd_address` here too, since it writes into the same `vicmap_audit.publication` table/marker mechanism and should be reviewed alongside the schema that depends on it existing correctly. **Nothing else can be built or tested against real state before this exists.**
+2. **`vicmap_acquire/audit.py`**: typed CRUD boundary over the new tables (its own connection, its own `AuditStoreFailure` hierarchy, mirroring `staging.py`'s `_connect`/preflight pattern). Needed before anything can durably record state.
+3. **`candidates.py` subject-classifier rework** (resolving the Open Question above first): regex-based order_id + message-kind extraction, `allowed_order_ids` loosened to an optional filter. This blocks inventory.
+4. **`vicmap_acquire/inventory.py`**: one-scan, per-order-grouped classification, built on (3). Independently testable against fixture mailbox metadata without touching the database.
+5. **Cross-order collision check** (a small new module or a function added to `audit.py`, wrapping `order_layers`): depends on (1)/(2); independently testable against a manifest fixture plus a fake audit store.
+6. **`vicmap_acquire/operator_zip.py`**: depends on (1)/(2) for the trust-binding lookup and on (4) for knowing which orders are legitimately expired/no-link. Can be built and tested in parallel with (5).
+7. **`run_baseline.py`** (the batch orchestrator): composes (4), (5), (6), the single-run advisory lock, and the three unchanged library functions (`run_discovery`/`run_staging`/`promote_or_resume`) called directly. This is the integration point — it depends on everything above being in place.
+8. **`vicmap_acquire/report.py`**: depends on (1)/(2) and benefits from (7) having produced real audit rows to validate against, but its query logic can be developed and unit-tested against synthetic audit fixtures independently of a real batch run.
+9. **Idempotent re-run verification pass**: not new code so much as a dedicated test/verification slice confirming (7)'s pre-flight `(order_id, artifact_sha256)` check actually skips already-published orders and that a crash mid-batch (simulated) leaves state the next run can resume from cleanly — this is OPS-02's explicit acceptance criterion and deserves its own verification step at the end of the build, after (7) exists to exercise.
 
 ## Sources
 
-- [Microsoft Graph: List messages](https://learn.microsoft.com/en-us/graph/api/user-list-messages?view=graph-rest-1.0) — paging, field selection, HTML message bodies, and mailbox access patterns.
-- [Microsoft Graph: Get attachment](https://learn.microsoft.com/en-us/graph/api/attachment-get?view=graph-rest-1.0) — attachment types, raw-content endpoint, and permissions if the real delivery uses an attachment rather than a body link.
-- [python-o365 source: message and attachment implementation](https://github.com/O365/python-o365/blob/master/O365/message.py) — behavior of the existing SDK boundary used by this repository.
-- [GDAL `ogrinfo`](https://gdal.org/en/stable/programs/ogrinfo.html) — read-only datasource inspection, layer enumeration, JSON summaries, and error status.
-- [GDAL `ogr2ogr`](https://gdal.org/en/latest/programs/ogr2ogr.html) — vector conversion/loading and transaction-related options.
-- [GDAL PostgreSQL/PostGIS driver](https://gdal.org/en/stable/drivers/vector/pg.html) — connection forms, layer creation, PostGIS behavior, transactions, and COPY-based insertion.
-- [GDAL vector drivers](https://gdal.org/en/stable/drivers/vector/index.html) — supported dataset drivers including OpenFileGDB and PostgreSQL.
-- [Python `zipfile`](https://docs.python.org/3/library/zipfile.html) — archive extraction APIs and explicit warning to inspect untrusted archives before extraction.
-- [PostgreSQL schemas](https://www.postgresql.org/docs/current/ddl-schemas.html) — qualified names, schema creation, `search_path`, and schema trust implications.
-- [PostgreSQL transaction control](https://www.postgresql.org/docs/current/sql-begin.html) — transaction boundaries used for short publication DDL.
-- [PostgreSQL privileges](https://www.postgresql.org/docs/current/ddl-priv.html) — ownership and `USAGE`/`SELECT` privilege model for user access.
+- Direct reading of this repository at commit `ec62ae4` (2026-09-30): `vicmap_acquire/candidates.py`, `graph.py`, `naming.py`, `staging.py`, `publish.py` (defs enumerated), `evidence.py` (Stage/ReasonCode enums), `download.py` (failure classes); `read_mailbox.py`, `discover_order.py`, `stage_order.py`, `publish_order.py`; `vicmap.toml`; `db/provision_vicmap_loader.sql`.
+- `.planning/PROJECT.md` (v0.2 milestone target features, inbox snapshot, key decisions/context notes on the pre-marker `vicmap.vmadd_address` table and OPS-01/OPS-02 scope).
+- `.planning/codebase/ARCHITECTURE.md` and `STRUCTURE.md` (2026-09-22 baseline) — used as a starting map and explicitly corrected above where stale (the stated "only staging.py imports psycopg" constraint; publish.py already has its own connections).
 
 ---
-*Architecture research for: v0.1 End-to-End Vicmap Import Proof*
-*Researched: 2026-09-01*
+*Architecture research for: Vicmap → PostGIS batch ETL pipeline, v0.2 Load All Layers milestone*
+*Researched: 2026-09-30*

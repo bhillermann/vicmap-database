@@ -1,206 +1,185 @@
 # Feature Research
 
-**Domain:** Email-triggered geospatial snapshot ingestion into PostGIS
-**Researched:** 2026-09-01
-**Confidence:** HIGH for the v0.1 boundary; MEDIUM for the exact Vicmap email/link contract until a real ready-order message and archive are inspected
-
-## Executive Recommendation
-
-Milestone v0.1 should be a deliberately narrow, operator-run proof: select one real ready-order message, download exactly one artifact into a fresh run directory, inventory its geospatial contents, load every selected spatial layer into isolated staging tables, validate the load, and publish the tables in the dedicated `vicmap` schema. The proof is complete only when a non-owner database role can run a spatial query against a published table.
-
-The proof must still preserve three safety boundaries. It must never follow a link from an untrusted sender, never create or replace a table outside `vicmap`, and never delete an existing table without presenting its fully qualified name for explicit approval. These are not production-hardening extras: they prevent an exploratory run from damaging the live mailbox host or database.
-
-Do not build scheduling, a durable delivery ledger, incremental synchronization, notification email, or generalized recovery in v0.1. Capture enough evidence (message ID, source URL host, archive path/checksum, layer inventory, row counts, CRS, target names, and final query result) to make the one-run outcome reviewable; turn that evidence into durable state in a later milestone.
+**Domain:** Inbox-driven batch data-delivery baseline pipeline (multi-order geospatial ingestion, extending an existing single-order trusted-mail pipeline)
+**Researched:** 2026-09-30
+**Confidence:** MEDIUM — project requirements and existing v0.1 architecture (PROJECT.md, v0.1-REQUIREMENTS.md) are HIGH confidence primary sources; general batch/idempotency/provenance patterns below are corroborated by widely-used, uncontroversial industry practice (AWS SQS partial-batch-failure reporting, CDC initial-snapshot/backfill conventions, ETL idempotency guidance) but the supporting web sources themselves are LOW-confidence generic web search results, not curated docs — treat the *pattern names* as reliable, the *citations* as illustrative only.
 
 ## Feature Landscape
 
-### Table Stakes (Required v0.1 Proof Behavior)
+### Table Stakes (Users Expect These)
 
-| Feature | Why Expected | Complexity | Required behavior in v0.1 |
-|---------|--------------|------------|----------------------------|
-| Explicit Graph authentication and mailbox access check | A successful token acquisition is not proof that the intended mailbox and folder are readable | MEDIUM | Use application credentials, open only `automations@vegetationlink.com.au` Inbox, perform one bounded message query, fail clearly if authentication or mailbox access fails, and log only allowlisted metadata |
-| Deterministic ready-message selection | A proof must show which message caused the import and avoid accidentally choosing a confirmation or unrelated email | MEDIUM | Filter on configured trusted sender plus ready-message markers; show message ID, sender, subject, and received time; require exactly one selected message (or explicit operator selection when multiple match) |
-| Trusted-link extraction | Email is an input boundary, not automatic authorization to access arbitrary URLs | MEDIUM | Extract candidate HTTPS links from the selected message, allow only configured sender identities and expected download host(s), reject credentials in URLs, redirects to unapproved hosts, and ambiguous multiple candidates |
-| Bounded artifact download | A partial HTML error page or unbounded response must not be treated as an order archive | MEDIUM | Use timeouts, redirect/host checks, a maximum byte limit, a fresh destination, status/content checks, and compute a checksum; do not overwrite an existing artifact silently |
-| Safe, isolated unpack | Archives can contain traversal paths, symlinks, nested archives, or unexpected file types | MEDIUM | Extract to a run-specific directory only after validating member paths; reject members escaping the root and report unexpected content; retain the original archive for inspection |
-| Geospatial dataset and layer inventory | “Archive unpacked” does not prove the delivered data is readable | MEDIUM | Open each supported dataset with the chosen geospatial driver; enumerate dataset, layer, geometry type, feature count, fields, and source CRS; fail on unreadable spatial datasets rather than silently skipping them |
-| Deterministic target naming and collision detection | Automatic discovery is safe only if source names map predictably and uniquely to PostgreSQL identifiers | MEDIUM | Normalize to lowercase `snake_case`, validate identifier length/characters, show source-to-target mapping, and stop if two source layers normalize to the same table name |
-| Explicit PostGIS connection preflight | A TCP connection alone does not prove the target database, PostGIS extension, or required privileges are available | LOW | Connect via configured host/port/database/role; display non-secret server identity and PostGIS version; verify transaction, schema-create/use, and table-create capabilities before loading |
-| Isolated staging load | Users must not observe a half-loaded production table | HIGH | Load into uniquely named staging tables in a loader-owned staging namespace or temporary run namespace; never load directly into `public` or the final `vicmap.<table>` name |
-| Spatial and count validation | A loader can report success while producing empty, invalidly typed, or wrongly referenced data | MEDIUM | For each staging table verify expected row count, geometry column presence, non-null/empty geometry statistics, geometry type compatibility, SRID/CRS, readable extent, and representative queryability; record warnings separately from blocking failures |
-| Transactional publication into `vicmap` | The core value requires a complete table to become visible, not a partially copied one | HIGH | Create the dedicated schema, replace/rename only fully validated staging tables inside a transaction, preserve the existing production table if validation or publication fails, and use schema-qualified SQL throughout |
-| Reader access verification | Owner access is not evidence that intended GIS users can use the data | MEDIUM | Grant a named reader role `USAGE` on `vicmap` and `SELECT` on published tables, set appropriate default privileges for later tables, and run a representative `SELECT`/spatial query as that role |
-| Existing-table inventory and approval-gated cleanup | The database contains legitimate `public` GIS tables and abandoned WFS tables that cannot be distinguished safely by guesswork | MEDIUM | Produce a read-only inventory with fully qualified name, owner, size, row estimate, geometry metadata, and likely provenance; accept an explicit list of exact names; re-resolve and display that list before any drop; never use wildcard or `CASCADE` cleanup |
-| End-to-end evidence summary | A one-off proof needs objective evidence that each boundary worked | LOW | Emit a final redacted summary connecting selected message → artifact checksum → discovered layers → staging validation → published tables → reader query; return non-zero on any failed stage |
+For a system whose job is "turn every trusted order in an inbox into a verified PostGIS baseline," these are non-negotiable — the milestone goal statement in PROJECT.md already names all of them.
 
-### Differentiators (Useful, Mostly After v0.1)
+| Feature | Why Expected | Complexity | Notes |
+|---------|--------------|------------|-------|
+| Inbox-wide order inventory (no lookback window, no allowlist) | A "baseline of every order" is meaningless if discovery is still scoped to one allowlisted order (`OK0VUZ`) or a 15-day window — v0.1's `lookback_days`/`allowed_order_ids` config must be widened, not just reused | MEDIUM | Extends MAIL-02; must still enforce the DKIM/DMARC/compauth trust boundary per message, just over the whole inbox instead of a filtered slice |
+| Latest-ready-notification selection per order | Vicmap sends confirmation-then-ready-then-possibly-another-ready per order; loading a stale link instead of the newest one produces wrong data silently | MEDIUM | Both ready-subject formats ("There was an issue with your DataShare Order <ID>" issue variant and "Your order #<ID> is ready to download" variant) must be recognised as the same semantic event type, not treated as two features |
+| Per-order classification (downloadable / expired / no-ready / order-issue) | Operator cannot triage 34 orders by reading raw emails; the pipeline must reduce inbox state to 4 known outcomes before doing anything else | LOW–MEDIUM | Pure derivation from inventory + latest-selection; no new trust surface. Inbox snapshot already shows all four states occur: 19 recurring (downloadable), 13 single-2026-08-19 (likely expired), 2 confirmation-only (no-ready: `E5H4XZ`, `L8I5KJ`), 1 order-issue email |
+| Batch run: acquire → discover → stage → publish per order | The existing v0.1 pipeline already proves this sequence for one order; the baseline milestone's job is to run it N times safely, not redesign it | LOW (reuse) | Genuinely low complexity because v0.1 already hardened each stage; the new complexity lives in orchestration, not in acquire/discover/stage/publish themselves |
+| Per-order failure isolation in the batch | One order's bad geodatabase, collision, or network hiccup must not block the other ~33 orders from loading | MEDIUM | Standard "continue on error, report per-item outcome" batch pattern (cf. AWS SQS `batchItemFailures` reporting) — each order's failure must be captured, not swallowed or fatal to the run |
+| Cross-order target-table collision hard-stop | v0.1 only hard-stopped collisions *within* one order's manifest; at inbox scale, two different orders can normalize to the same `snake_case` table name and must not silently overwrite each other | MEDIUM–HIGH | Requires a run-scoped (or durable) table-name registry checked before any order in the batch publishes; must name **both** colliding orders in the stop, per PROJECT.md |
+| Durable Postgres audit records (OPS-01) | Journal logs alone can't answer "what happened to order X on run Y" across 34 orders and repeat runs; this is the explicit OPS-01 requirement | MEDIUM | Natural extension of the existing `vicmap_audit.staging_validation` / `publication` tables to also record message, order, artifact, and per-order outcome rows |
+| Idempotent re-runs (OPS-02) | Daily/manual re-runs over the same 34-order inbox must not re-download, re-stage, or re-publish unchanged orders | MEDIUM–HIGH | See Idempotency Key Design below — this is the single highest-leverage design decision in the milestone |
+| Single-run lock | Two overlapping batch invocations (operator re-runs while a prior run is still mid-batch) must not interleave writes to the same audit/staging state | LOW–MEDIUM | Simple advisory-lock or marker-row pattern; deferred concurrent-run locking was already flagged as a v0.1 gap (see Key Decisions in PROJECT.md) |
+| Legacy-table adoption (`vicmap.vmadd_address` pre-marker backfill) | Without this, `OK0VUZ`'s own recurring updates fail closed as UNPROVEN forever, which defeats the baseline goal for the one order already proven live | MEDIUM | Must insert a synthetic/backfilled `vicmap_audit.publication` marker row referencing the table's real live `pg_class` OID before the batch run touches it — this is a **blocking dependency**, not a nice-to-have |
+| One redacted baseline report | The milestone's deliverable is explicitly "one redacted baseline report covering every order, its layers, status, and outstanding operator actions" | LOW–MEDIUM | Aggregation over the audit tables already required by OPS-01; no new data collection, just a rollup view/render, consistent with v0.1's EVID-01 redacted-JSON pattern |
+| Operator-supplied artifact ingestion (CLI arg + drop folder), gated on trusted-email evidence | 13 of 34 orders have only an expired link; without an operator path those orders can never reach baseline | MEDIUM–HIGH | The gate is the hard part: a zip must only be accepted for an order that has an existing trusted, DKIM/DMARC-verified email evidencing it — an operator cannot bootstrap an order the mailbox never trust-confirmed. This preserves the sender-allowlist trust boundary that is this project's whole security model |
+| Operator-supplied provenance + SHA-256 recording | Auditors must be able to tell "this table came from a live download" apart from "this table came from a file an operator dropped on disk" | LOW | Same audit schema as automated downloads, with a `provenance` discriminator (`automated` vs `operator_supplied`) and the file's SHA-256 recorded either way |
 
-| Feature | Value Proposition | Complexity | Timing |
-|---------|-------------------|------------|--------|
-| Automatic multi-layer discovery | New or renamed layers can be imported without maintaining a brittle order-to-table manifest | HIGH | Demonstrate deterministic discovery in v0.1; harden compatibility and policy later |
-| Validated snapshot publication | Users keep the previous complete dataset until a replacement has passed spatial checks | HIGH | Core differentiator and required v0.1 behavior |
-| End-to-end provenance | A table can be traced back to message, order, artifact checksum, source dataset, and load outcome | HIGH | Emit a run report in v0.1; add durable Postgres audit records later |
-| Schema isolation from existing GIS assets | Vicmap data is discoverable while legitimate `public` assets remain outside the loader's mutation scope | LOW | Required v0.1 behavior |
-| Approval-gated legacy cleanup | Operators get useful cleanup assistance without letting heuristics destroy production data | MEDIUM | Inventory and exact-name approval in v0.1; richer lineage detection later |
-| Failure-resumable processing | Large downloads/loads can restart without repeating completed work | HIGH | Defer until real artifact sizes and failure modes are measured |
-| Data-quality drift detection | Alerts when fields, geometry types, CRS, counts, or extents change unexpectedly between deliveries | HIGH | Add after at least two real snapshots provide a baseline |
+### Differentiators (Competitive Advantage)
+
+Not required to hit the milestone goal, but materially improve trust, operator effort, or long-term reuse of the work — and align with the project's Core Value (correct data reaching PostGIS without exposing partial/duplicate loads).
+
+| Feature | Value Proposition | Complexity | Notes |
+|---------|-------------------|------------|-------|
+| Composite idempotency key: `(order_id, artifact_sha256)` rather than order-id-only or message-id-only | Order-id-only idempotency would silently skip a legitimate re-delivery with genuinely new data under the same order number; message-id-only would treat every new ready-email as novel even when the underlying artifact is byte-identical. The composite key gets both "skip true duplicates" and "reload true changes" right | MEDIUM | This is the key design decision that separates a correct baseline from a subtly-wrong one — worth calling out explicitly in the roadmap as its own concern, not folded silently into OPS-01/OPS-02 |
+| Actionable per-order report rows ("operator action: drop a zip for order X, evidenced by message Y") rather than a bare status enum | Reduces the 13-expired-order backlog from "operator re-reads the report and cross-references emails" to "operator reads one line per order and acts" | LOW | Cheap once the classification + report exist; mostly a rendering/wording choice |
+| Drop-folder ingestion in addition to CLI argument | Lowers friction for an operator handling up to 13 expired orders in one sitting — no need to construct 13 separate CLI invocations with correct order IDs | LOW–MEDIUM | Must still validate filename-to-order association carefully (a mis-named drop-folder file must not silently attach to the wrong order); CLI-arg path remains the unambiguous fallback |
+| Report reuses the same audit tables that drive idempotency (no side-channel report generator) | Guarantees the report can never drift from the state that actually governs re-run behaviour — a self-consistent source of truth | LOW | Natural consequence of building OPS-01 audit tables well; flag as a design constraint on the report phase rather than a separate feature |
+| Precise dual-order naming in the cross-order collision hard-stop | A collision message that names only one order forces the operator to go hunting for the other; naming both closes the loop in one read | LOW | Explicitly requested in PROJECT.md — worth verifying as an acceptance criterion, not just an implementation detail |
 
 ### Anti-Features (Commonly Requested, Often Problematic)
 
+Each of these looks like a natural next step for an "inbox-wide baseline" but would violate this project's established trust boundary, scope, or architecture.
+
 | Feature | Why Requested | Why Problematic | Alternative |
-|---------|---------------|-----------------|-------------|
-| Daily unattended scheduling in v0.1 | Makes the proof feel automated | Repeats immature mailbox, download, and destructive database behavior before its contracts are known | Run an explicit operator command; schedule only after idempotency, locking, retry policy, and audit state exist |
-| Mailbox folders or read/unread flags as workflow state | Visually simple and requires no database state | Flags are mutable, folder moves can fail, and they cannot represent artifact or layer-level outcomes | Record evidence in the proof report, then add a durable Postgres ledger keyed by immutable message/artifact identifiers |
-| Process every matching historical email | Demonstrates throughput | Multiplies ambiguity and can replay stale orders into production | Select one real ready email explicitly; add ordered backlog processing after idempotency exists |
-| Follow any link in a recognized-looking email | Avoids vendor-specific parsing | Enables phishing/SSRF-style behavior and arbitrary downloads if a mailbox or sender is spoofed/compromised | Require trusted sender and expected HTTPS host, validate redirect targets, and fail closed on ambiguity |
-| Load directly into production tables | Fewer SQL operations and less disk use | Exposes partial data and can destroy the prior usable snapshot on failure | Load isolated staging, validate, then publish transactionally |
-| Publish into `public` | Existing users already search there | Risks collisions and accidental mutation of legitimate GIS tables; obscures ownership | Publish only to `vicmap` and grant reader access explicitly |
-| Guess and delete abandoned WFS tables automatically | Quickly recovers storage and reduces clutter | Table names and metadata are insufficient proof of ownership; `CASCADE` can remove dependencies | Generate inventory, obtain exact-name approval, re-check identity/dependencies, then use non-cascading drops |
-| Incremental feature upserts | Appears efficient for large datasets | Requires stable source keys, delete semantics, and schema-evolution rules not yet demonstrated | Treat each order layer as a complete snapshot and replace validated tables atomically |
-| Silently transform unknown CRS | Makes mixed inputs appear uniform | A wrong or inferred source CRS produces plausible but spatially incorrect output | Require declared/recognized CRS; preserve it for the proof or apply only an explicitly configured transformation |
-| General-purpose geospatial ETL framework | Promises reuse for every vendor and format | Expands configuration and testing before the real Vicmap contract is known | Support the actual delivered format first behind narrow dataset/layer interfaces |
-| Logging full messages, URLs, or credentials | Convenient debugging | Mail bodies and signed download URLs may be sensitive and can leak into shell history/journal | Log allowlisted metadata, redact URL query strings, and keep secrets outside the checkout |
+|---------|---------------|------------------|-------------|
+| Mailbox folders/flags as processing state (e.g. move to "Processed" folder, mark read) | Feels like free, visible progress tracking across 34 orders | PROJECT.md explicitly rules this out — mutable mailbox metadata can't represent artifact/layer-level outcomes and is not durable audit state; a support agent or the vendor could alter it out-of-band | Postgres audit records (OPS-01) remain the sole source of processing truth; mailbox is read-only evidence, never state |
+| Accepting an operator-supplied zip for an order with no trusted email evidence at all | Seems convenient — "just let the operator load any zip for any table" for orders the pipeline hasn't seen | Breaks the entire sender-allowlist + DKIM/DMARC trust model this project is built on; an operator (or anyone with filesystem access) could inject arbitrary spatial data into `vicmap` schema tables with no vendor-authenticated provenance | Operator-supplied ingestion stays hard-gated: an order must already appear in the trusted inbox inventory (even if its link is expired) before a zip for it is accepted |
+| Automatically re-requesting or "refreshing" an expired download link (e.g. scripted re-triggering of the vendor portal) | Would close the loop on the 13 expired orders without operator involvement | No evidenced, authenticated mechanism exists for this in-scope; attempting it risks acting outside the authorized bounded-hop download path that is this project's security boundary | Flag as expired, route to operator-supplied zip path — a human already has legitimate account access to the vendor portal |
+| Incremental upserts / diffing between deliveries (EXT-02) | Tempting to "optimize" once loading 34 orders repeatedly | Stable source keys, deletion semantics, and schema-evolution behaviour are explicitly not yet established (still Future Requirements in v0.1); building this now compounds risk in a milestone that's already widening trust scope | Keep complete-snapshot replace-via-staging (already proven in v0.1) for every order in this milestone; revisit EXT-02 only after baseline is stable |
+| Schema/CRS/geometry/extent drift detection between deliveries (OPS-04) | Feels natural to bundle with "loading every order's latest delivery" | It's explicitly a separate Future Requirement, not part of v0.2's goal; adding it now expands the milestone's blast radius (34 orders × drift rules) before the simpler baseline is proven | Defer to a dedicated OPS-04 milestone once recurring reloads are routine and drift patterns are observed |
+| Unattended systemd scheduling / daily cron for the batch (OPS-05) | "We're already running the whole inbox, why not automate it" | Explicitly deferred per milestone scope; unattended operation needs failure notification, retry policy, and concurrent-run protection matured first — this milestone only builds the single-run lock, not the full operational hardening | Ship the batch as an operator-triggered CLI first; automate scheduling once OPS-01/OPS-02/single-run-lock have survived a few manual runs |
+| A pluggable multi-vendor/format ingestion framework (EXT-01) | "While we're generalizing to many orders, why not generalize to many vendors too" | PROJECT.md explicitly rejects a general-purpose ETL framework before a second real vendor exists — premature abstraction against a sample size of one vendor | Keep the Vicmap-specific email/format assumptions hard-coded; revisit only when a second vendor is actually contracted |
+| A UI/dashboard for the baseline report | 34 orders feels like "enough" to warrant a dashboard | PROJECT.md explicitly defers any management UI; a redacted JSON/markdown report matches the existing EVID-01 evidence pattern and audience (one operator, not a team) | One redacted report file, same shape as v0.1's `summary.json`/evidence pattern, extended to cover all orders |
 
 ## Feature Dependencies
 
-```text
-[Graph credentials + mailbox authorization]
-    └──requires──> [Bounded message retrieval]
-                       └──requires──> [Trusted ready-message selection]
-                                          └──requires──> [Approved-link extraction]
-                                                             └──requires──> [Bounded download]
-                                                                                └──requires──> [Safe unpack]
-                                                                                                   └──requires──> [Dataset/layer inventory]
+```
+Inbox-wide order inventory (extends MAIL-02, still DKIM/DMARC-gated)
+    └──requires──> Latest-ready-notification selection per order
+                       └──requires──> Per-order classification (downloadable/expired/no-ready/issue)
+                                          ├──requires──> Operator-supplied artifact ingestion (gated on trusted evidence)
+                                          └──requires──> Batch run (acquire→discover→stage→publish per order)
+                                                             ├──requires──> Per-order failure isolation
+                                                             ├──requires──> Cross-order table-collision hard-stop
+                                                             ├──requires──> Durable Postgres audit records (OPS-01)
+                                                             │                  └──requires──> Idempotent re-runs (OPS-02)
+                                                             │                                     └──enhances──> Single-run lock
+                                                             └──requires──> Legacy-table adoption (vmadd_address pre-marker)
+                                                                                [BLOCKING: must land before OK0VUZ is
+                                                                                 re-touched by the batch, else it fails
+                                                                                 closed as UNPROVEN]
 
-[PostGIS connection + privilege preflight]
-    └──requires──> [Dedicated schema and isolated staging]
-                       └──requires──> [Deterministic target mapping]
-                                          └──requires──> [Staging load]
-                                                             └──requires──> [Spatial/count validation]
-                                                                                └──requires──> [Transactional publication]
-                                                                                                   └──requires──> [Reader grants and query verification]
+One redacted baseline report ──requires──> {classification, audit records, batch outcomes} all existing first
 
-[Existing-table inventory] ──requires──> [Exact operator-approved drop list]
-[Exact operator-approved drop list] ──conflicts──> [Heuristic or cascading deletion]
-[Durable provenance ledger] ──enhances──> [Repeatable/idempotent processing]
-[Scheduling] ──requires──> [Idempotency + locking + retries + durable audit]
+Operator-supplied provenance + SHA-256 recording ──enhances──> Operator-supplied artifact ingestion
+
+Composite idempotency key (order_id, artifact_sha256) ──conflicts──> order-id-only or message-id-only keys
+    (order-id-only under-reloads genuine re-deliveries; message-id-only over-reloads unchanged artifacts)
 ```
 
 ### Dependency Notes
 
-- **Ready-message selection requires bounded retrieval:** the program must make paging and selection behavior explicit; Microsoft Graph returns paged results and callers must follow the complete `@odata.nextLink` rather than inventing offsets.
-- **Link extraction requires sender and host trust:** selecting by subject text alone does not establish that an external URL is safe to follow.
-- **Layer loading requires inventory and collision detection:** target tables cannot be chosen safely until every source layer has been enumerated and the full normalized mapping is known.
-- **Publication requires staging validation:** transactionality protects the catalog change, but cannot establish that the incoming spatial content is correct.
-- **Reader verification requires both schema and table privileges:** PostgreSQL requires schema `USAGE` as well as object privileges such as table `SELECT`.
-- **Cleanup is independent of import success:** discovering likely WFS leftovers does not prove ownership. Keep cleanup as a separately approved operation so it cannot become an implicit prerequisite or rollback action for the import.
-- **Scheduling requires production controls:** without a durable ledger and run lock, repeated polling can replay messages or overlap loads.
+- **Legacy-table adoption is a blocking dependency, not a parallel track.** Per PROJECT.md's Key Decisions, `vicmap.vmadd_address` predates the publication marker and "fails closed as UNPROVEN" on any re-run. If the batch run processes `OK0VUZ` before the adoption backfill lands, the one order already proven live in v0.1 becomes the first casualty of the baseline milestone. This should be an early phase, ideally before or alongside the first real batch run.
+- **Idempotency key design gates OPS-01/OPS-02 correctness, not just their existence.** Building durable audit tables (OPS-01) and calling re-runs "idempotent" (OPS-02) is necessary but not sufficient — the *key* those tables are keyed on determines whether the system is actually correct. A key on order ID alone cannot distinguish "nothing changed" from "this order re-delivered a different geodatabase under the same order number," which Vicmap's own confirmation→ready→ready cycle can produce. Recommend keying durable outcomes on `(order_id, artifact_sha256)`, with the message ID retained only as an audit-trail pointer to which email evidenced that artifact — never as the dedup key itself.
+- **Per-order failure isolation enables — and is required by — the batch run at all.** Without it, a single malformed order (e.g., the one order-issue email, or a geodatabase with a naming collision) turns a 34-order baseline attempt into a single all-or-nothing failure, which directly contradicts "per-order failure isolation" already named as a target feature.
+- **Cross-order collision hard-stop must exist before any order in the batch publishes, not after the batch completes.** If order A publishes a table that order B would also normalize to, and the check runs only at end-of-batch, A's data is already live and wrong-looking before the operator is told. The registry check belongs in the publish step itself, order by order, not as a post-hoc batch-level audit.
+- **The report depends on everything else being real, not simulated.** Because the report is explicitly meant to be the operator's single source of "what needs action," it should be generated by querying the same OPS-01 audit tables that drove the run — never a separately-maintained summary that could drift from actual state.
+
+## Idempotency Key Design (direct answer to the milestone question)
+
+Recommended shape, informed by general ETL idempotency practice (prefer stable business/content keys over transient identifiers) and this project's own architecture:
+
+| Layer | Key | Why |
+|-------|-----|-----|
+| Mail-evidence dedup ("have I already looked at this notification?") | Graph message ID | Cheap, stable per message, but **must not** be the durable idempotency key for load outcomes — a new message ID arrives on every re-notification even when the artifact is unchanged |
+| Order-level classification ("what is this order's current state?") | Order ID (e.g. `OK0VUZ`) | Order ID is the stable business key Vicmap itself uses across an order's lifetime updates; classification (downloadable/expired/no-ready/issue) is naturally scoped to it |
+| Load/publish outcome ("has this exact delivery already been loaded?") | **Composite: `(order_id, artifact_sha256)`** | Order ID alone cannot tell a genuine content change apart from noise; artifact checksum alone loses the order association and can't drive per-order reporting or collision naming. The pair gives correct dedup (same order + same checksum = skip, already published) *and* correct reload (same order + new checksum = new publish) |
+| Operator-supplied artifact | Same `(order_id, artifact_sha256)` shape, plus a `provenance='operator_supplied'` discriminator | Keeps operator-supplied and automated loads in one audit schema and one idempotency model — an operator re-dropping the same zip a second time is correctly recognized as a no-op |
+
+This directly satisfies the project's own stated Idempotency constraint ("Persist message, order, artifact, checksum, and load outcomes in Postgres — daily retries must not duplicate completed work") — all five identifiers it names map onto this key design rather than being redundant fields.
+
+## Legacy-Table Adoption — Expected Behaviour (direct answer to the milestone question)
+
+Standard practice for bringing a pre-existing table under a new tracking/marker regime (the CDC "initial snapshot" convention) is: record a one-time baseline marker at adoption time that stands in for "this table's current state is already accounted for," so future comparisons run against that marker rather than treating the table as never-seen. Applied here:
+
+1. Confirm `vicmap.vmadd_address`'s current live `pg_class` OID (the same proof mechanism v0.1 already uses for resume).
+2. Insert a backfilled `vicmap_audit.publication` marker row for that layer referencing the confirmed OID, dated either to the v0.1 publish event or to the adoption run — whichever the audit design prefers, but it must be an explicit, reviewable backfill action, not silent.
+3. From that point, `OK0VUZ`'s future recurring updates are re-runs against a known-provable prior state instead of failing closed as UNPROVEN.
+
+This should be a small, reviewable, one-time script/migration — not a generalized "adopt any legacy table" tool (that generalization is exactly the kind of premature-abstraction anti-feature this project has already declined to build for WFS cleanup, per EXT-03).
 
 ## MVP Definition
 
-### Launch With (v0.1)
+### Launch With (v0.2)
 
-- [ ] **Authenticate and read one bounded Inbox result set** — proves Graph application access to the intended mailbox without dumping message content.
-- [ ] **Select one trusted real ready-order message** — makes the proof input explicit and reviewable.
-- [ ] **Download one approved artifact and unpack it safely** — proves the delivery handoff while bounding filesystem and network risk.
-- [ ] **Inventory and read all selected geospatial layers** — establishes actual driver compatibility, field/geometry metadata, CRS, and scale.
-- [ ] **Connect to the real local PostGIS service on port 5432** — verifies database identity, PostGIS availability, and loader privileges.
-- [ ] **Load into isolated staging and validate** — proves rows and spatial metadata survive ingestion without touching production early.
-- [ ] **Publish validated tables only into `vicmap`** — delivers the milestone's user-visible dataset while preserving `public`.
-- [ ] **Query the published tables as a reader role** — verifies practical access, not merely loader-owner access.
-- [ ] **Inventory suspected WFS leftovers and gate exact drops on approval** — supports cleanup without coupling destructive action to import.
-- [ ] **Produce a redacted evidence summary** — makes pass/fail and the source-to-table mapping auditable for this proof.
+Everything PROJECT.md already names as the v0.2 target feature set — none of it is separable without missing the milestone goal.
 
-### Add After Validation (v0.2–v0.x)
+- [ ] Inbox-wide order inventory + latest-ready-notification selection, both subject formats recognised — the discovery surface the rest of the milestone depends on
+- [ ] Per-order classification (downloadable / expired / no-ready / order-issue) — the triage step operators and the report depend on
+- [ ] Legacy-table adoption for `vicmap.vmadd_address` — blocking prerequisite for `OK0VUZ` to publish again at all
+- [ ] Batch run (acquire→discover→stage→publish) with per-order failure isolation — the actual loading work, reusing v0.1's proven per-order pipeline
+- [ ] Cross-order table-collision hard-stop naming both orders — prevents silent wrong-table overwrites at inbox scale
+- [ ] Durable Postgres audit records (OPS-01) keyed on `(order_id, artifact_sha256)`, idempotent re-runs (OPS-02), single-run lock — correctness and safety of repeated batch execution
+- [ ] Operator-supplied zip ingestion (CLI arg + drop folder), gated on trusted-email evidence, recorded with `operator_supplied` provenance + SHA-256 — the only way the 13 expired-link orders reach baseline
+- [ ] One redacted baseline report covering every order, its layers, status, and outstanding operator actions — the milestone's actual deliverable
 
-- [ ] **Durable Postgres delivery/load ledger** — add before processing multiple or recurring messages; key message, order, artifact checksum, layers, and outcomes.
-- [ ] **Idempotent replay and concurrency lock** — add before scheduling or allowing overlapping invocations.
-- [ ] **Retry/backoff and resumable downloads/loads** — add after observed Graph, vendor-host, and dataset-size behavior informs sensible policies.
-- [ ] **Schema and data-drift gates** — add after a second snapshot establishes comparison semantics and acceptable variation.
-- [ ] **Failure-only notifications and structured journald events** — add when runs become unattended.
-- [ ] **Automated daily systemd execution** — add last, after safe repetition, credentials, logging, and recovery are proven.
-- [ ] **Previous-version retention/rollback policy** — add when actual table sizes and recovery-time needs are known.
-- [ ] **Automated tests with Graph/download fakes and disposable PostGIS integration tests** — introduce alongside each component; require a full suite before unattended use.
+### Add After Validation (v0.2.x)
 
-### Future Consideration (v1+)
+- [ ] Schema/CRS/geometry/extent drift detection (OPS-04) — trigger: once recurring reloads are routine across the 19 recurring orders and real drift incidents (or near-misses) are observed
+- [ ] Failure notification email + systemd scheduling (OPS-05) — trigger: once the batch has been run manually a handful of times without surprises and unattended operation becomes the actual next need
 
-- [ ] **Incremental or change-only loading** — consider only if snapshot load duration/storage remains unacceptable and stable source keys plus delete semantics are documented.
-- [ ] **Multiple mailboxes/vendors/formats** — defer until the real Vicmap pipeline is stable and abstractions are supported by evidence.
-- [ ] **Self-service order management UI** — unnecessary for an operator-run ingestion service until workflow volume justifies it.
-- [ ] **Automated retention and cleanup** — defer until ownership metadata and backup/restore policy can make deletion reliably recoverable.
+### Future Consideration (v2+)
+
+- [ ] Incremental feature upserts (EXT-02) — defer until complete-snapshot replacement is demonstrably too slow/expensive at real data volumes; stable source keys and deletion semantics aren't established yet
+- [ ] Pluggable multi-vendor delivery ingestion (EXT-01) — defer until a second real vendor is contracted; no evidence yet that generalizing beyond Vicmap's email/format conventions is warranted
+- [ ] Automated retention/cleanup tooling (EXT-03) — defer until legacy-table buildup recurs; v0.1 found no WFS tables left to clean when it checked
 
 ## Feature Prioritization Matrix
 
 | Feature | User Value | Implementation Cost | Priority |
 |---------|------------|---------------------|----------|
-| Graph auth + bounded mailbox read | HIGH | MEDIUM | P1 |
-| Trusted ready-message and link selection | HIGH | MEDIUM | P1 |
-| Bounded download + safe unpack | HIGH | MEDIUM | P1 |
-| Geospatial inventory/read proof | HIGH | MEDIUM | P1 |
-| PostGIS connection/privilege preflight | HIGH | LOW | P1 |
-| Deterministic target mapping | HIGH | MEDIUM | P1 |
-| Isolated staging + validation | HIGH | HIGH | P1 |
-| Transactional `vicmap` publication | HIGH | HIGH | P1 |
-| Reader-role access verification | HIGH | MEDIUM | P1 |
-| Approval-gated legacy inventory/cleanup | MEDIUM | MEDIUM | P1 (safety requirement) |
-| Redacted evidence summary | MEDIUM | LOW | P1 |
-| Durable audit ledger/idempotency | HIGH | HIGH | P2 (required before automation) |
-| Drift detection | HIGH | HIGH | P2 |
-| Scheduling and notifications | MEDIUM | MEDIUM | P2 |
-| Incremental synchronization | LOW for current snapshot contract | HIGH | P3 |
-| General-purpose ETL/UI | LOW | HIGH | P3 |
+| Inbox-wide order inventory + latest-delivery selection | HIGH | MEDIUM | P1 |
+| Per-order classification (4 states) | HIGH | LOW–MEDIUM | P1 |
+| Legacy-table adoption (`vmadd_address` pre-marker) | HIGH (blocking) | MEDIUM | P1 |
+| Batch run with per-order failure isolation | HIGH | LOW (reuse) | P1 |
+| Cross-order collision hard-stop | HIGH | MEDIUM–HIGH | P1 |
+| Durable audit (OPS-01) + idempotent re-runs (OPS-02) with composite key | HIGH | MEDIUM–HIGH | P1 |
+| Single-run lock | MEDIUM | LOW–MEDIUM | P1 |
+| Operator-supplied zip ingestion, evidence-gated, with provenance+SHA-256 | HIGH | MEDIUM–HIGH | P1 |
+| One redacted baseline report | HIGH | LOW–MEDIUM | P1 |
+| Actionable per-order report wording | MEDIUM | LOW | P2 |
+| Drop-folder ingestion convenience | MEDIUM | LOW–MEDIUM | P2 |
+| Drift detection (OPS-04) | MEDIUM | MEDIUM–HIGH | P3 |
+| systemd/failure email (OPS-05) | MEDIUM | MEDIUM | P3 |
+| Incremental upserts (EXT-02) | LOW (now) | HIGH | P3 |
+| Multi-vendor framework (EXT-01) | LOW (now) | HIGH | P3 |
 
 **Priority key:**
+- P1: Must have for this milestone — directly named in PROJECT.md's v0.2 target features
+- P2: Should have, meaningfully improves the milestone's usability, add if time allows within v0.2
+- P3: Explicitly deferred Future Requirements — do not pull into v0.2 scope
 
-- P1: Must have for the v0.1 proof
-- P2: Production-hardening required before unattended recurring use
-- P3: Defer until evidence shows a need
+## Competitor Feature Analysis
 
-## Alternative Approach Analysis
+Not applicable in the conventional sense — this is an internal operational pipeline for one organization's own data delivery, not a market product with competitors. The relevant comparison is instead against general industry patterns for the same problem class (batch data-delivery baselining), summarized inline above rather than as a vendor-comparison table:
 
-These are alternatives rather than direct commercial competitors; the comparison is intended to sharpen the feature boundary.
-
-| Capability | Manual desktop GIS import | WFS synchronization | Generic managed ETL | Recommended pipeline |
-|------------|---------------------------|---------------------|----------------------|----------------------|
-| Delivery trigger | Operator finds/downloads email | Poll service endpoint | Connector schedule/event | Select trusted Vicmap ready email |
-| Large complete dataset | Repetitive and operator-bound | Prior attempt was too slow in this environment | Depends on connector/format support and cost | Download vendor snapshot once, then bulk-read locally |
-| Layer discovery | Visual/operator choice | Service-layer enumeration | Connector mapping/configuration | Enumerate delivered datasets/layers deterministically |
-| Publication safety | Varies by operator procedure | Usually per-feature or per-batch updates | Product-specific | Validate isolated staging, then transactionally publish |
-| Existing `public` protection | Relies on operator care | Target mapping dependent | Configuration dependent | Hard boundary: loader manages only `vicmap` |
-| Provenance | Manual notes | Endpoint/request logs | Platform run metadata | Source message/artifact/layer/table evidence, durable ledger later |
-| Local control | High but manual | High | Lower; external service dependency | High, reproducible Nix/Python/PostGIS stack |
-
-The recommended approach is preferable for this milestone because the authoritative delivery is already a complete order archive, the earlier WFS approach was operationally too slow, and the main risk is safe publication into an existing database—not continuous feature-level synchronization.
-
-## Acceptance Shape for the v0.1 Proof
-
-The demonstration should produce concrete evidence for this chain:
-
-1. The configured application authenticates and reads a bounded set of messages from the intended Inbox.
-2. Exactly one trusted ready-order message is selected and its redacted identity is shown.
-3. Exactly one approved HTTPS download completes with byte count and checksum, then safely extracts into an isolated directory.
-4. Every selected spatial layer is opened and reported with source name, target name, count, geometry type, and CRS.
-5. The loader connects to the intended local database and confirms PostGIS and required privileges.
-6. Each layer loads into staging and passes blocking validation.
-7. One transaction publishes the validated tables under schema-qualified `vicmap.*` names; no `public` table is created, renamed, replaced, or dropped.
-8. A non-owner reader role successfully lists and queries the published tables, including a representative geometry query.
-9. Suspected abandoned WFS tables are reported separately. No table is dropped until the operator supplies and reconfirms exact fully qualified names.
-10. A failed stage exits non-zero and leaves the previous production tables intact.
+| Pattern | Industry Convention | Our Approach |
+|---------|---------------------|--------------|
+| Idempotency key | Stable natural/business key, or deterministic content hash when no natural key exists | Composite `(order_id, artifact_sha256)` — combines both conventions since Vicmap provides a stable order ID but content can change under it |
+| Partial-batch failure | Per-item try/catch with explicit per-item outcome reporting (e.g. AWS SQS `batchItemFailures`) | Per-order try/catch through acquire→discover→stage→publish, outcome recorded per order in Postgres audit tables |
+| Legacy adoption into new tracking | CDC "initial snapshot" / baseline marker before incremental tracking begins | One-time backfilled `vicmap_audit.publication` marker for `vmadd_address` referencing its live OID |
+| Manual/operator-supplied data alongside automated ingestion | Manual inputs stamped with the same provenance metadata (source, timestamp, checksum) as automated ones | `provenance='operator_supplied'` discriminator + SHA-256, same audit schema as automated downloads, still gated on trusted-email evidence |
 
 ## Sources
 
-- [Microsoft Graph: List messages](https://learn.microsoft.com/en-us/graph/api/user-list-messages?view=graph-rest-1.0) — application mailbox access, least-privilege permissions, `$select`/`$top`, paging, and `@odata.nextLink` behavior.
-- [Microsoft Graph permissions reference](https://learn.microsoft.com/en-us/graph/permissions-reference) — `Mail.ReadBasic.All` excludes message bodies and attachments; reading ready-message content or download links may therefore require `Mail.Read`, scoped to the target mailbox by tenant policy where available.
-- [Microsoft Graph mail API overview](https://learn.microsoft.com/en-us/graph/api/resources/mail-api-overview?view=graph-rest-1.0) — application access to organization mailboxes and shared-mailbox support.
-- [GDAL: ogr2ogr](https://gdal.org/en/stable/programs/ogr2ogr.html) — official bulk vector conversion/loading interface, layer selection, overwrite/update modes, geometry typing, CRS transformation, transactions, and PostgreSQL destination support.
-- [GDAL: OpenFileGDB driver](https://gdal.org/en/stable/drivers/vector/openfilegdb.html) — official File Geodatabase read/write capabilities and driver constraints.
-- [GDAL: PostgreSQL/PostGIS driver](https://gdal.org/en/stable/drivers/vector/pg.html) — PostgreSQL connection, schema/layer creation, geometry, and bulk-load behavior.
-- [PostgreSQL: Schemas](https://www.postgresql.org/docs/current/ddl-schemas.html) — schema-qualified object isolation, `USAGE`/`CREATE`, secure `search_path` guidance, and separate schemas for shared applications.
-- [PostgreSQL: Privileges](https://www.postgresql.org/docs/current/ddl-priv.html) — object ownership and `CONNECT`, schema `USAGE`, table `SELECT`, and other grant semantics.
-- [PostgreSQL: Transaction isolation](https://www.postgresql.org/docs/current/transaction-iso.html) — transaction visibility semantics supporting publish-after-validation behavior.
-- [PostGIS: Database management](https://postgis.net/docs/en/using_postgis_dbmanagement.html) — geometry metadata, geometry types, SRIDs, and `spatial_ref_sys` behavior.
-- [Python: `zipfile` extraction warning](https://docs.python.org/3/library/zipfile.html#zipfile.ZipFile.extractall) — archive members must be validated to prevent traversal outside the extraction directory.
+- [PROJECT.md](../PROJECT.md) and [v0.1-REQUIREMENTS.md](../milestones/v0.1-REQUIREMENTS.md) — primary sources for this milestone's actual scope, constraints, and existing architecture (HIGH confidence)
+- General ETL idempotency pattern guidance (LOW confidence, generic web search, used only to corroborate uncontroversial industry convention): [How to make your data pipeline idempotent](https://medium.com/@iamanjlikaur/ensuring-idempotency-in-data-ingestion-pipelines-33301cf917fb), [Core Data Engineering: Idempotency](https://www.arecadata.com/core-data-engineering-concepts-idempotency/)
+- Partial-batch failure isolation pattern (LOW confidence, generic web search): [SQS Batch Processing With Reporting Batch Item Failures](https://betterprogramming.pub/sqs-batch-processing-with-reporting-batch-item-failures-6c405c852401), [At-Least-Once Batch Consumers: Handling Partial Failures and Retries](https://oneuptime.com/blog/post/2026-07-22-at-least-once-batch-consumers/view)
+- Manual/operator-supplied artifact provenance alongside automated pipelines (LOW confidence, generic web search): [Automate web-sourced document ingestion, provenance tracking](https://github.com/MinionTech/vexilon/issues/695)
+- Legacy-table/baseline adoption via CDC initial-snapshot convention (LOW confidence, generic web search): [Snapshots & Backfilling - Streamkap Docs](https://docs.streamkap.com/snapshots), [What is Change Data Capture?](https://www.databricks.com/blog/what-is-change-data-capture)
 
 ---
-*Feature research for: v0.1 End-to-End Vicmap Import Proof*
-*Researched: 2026-09-01*
+*Feature research for: Vicmap Database v0.2 Load All Layers*
+*Researched: 2026-09-30*
