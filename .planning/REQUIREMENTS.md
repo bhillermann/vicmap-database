@@ -1,0 +1,90 @@
+# Requirements: Vicmap Database
+
+**Defined:** 2026-09-30
+**Milestone:** v0.2 Load All Layers
+**Core Value:** Vicmap updates must reach the correct PostGIS layers automatically without exposing users to partial, invalid, or duplicate data loads.
+
+## v0.2 Requirements
+
+Requirements for this milestone. Each maps to roadmap phases.
+
+### Inventory
+
+- [ ] **INV-01**: Operator can scan the entire `automations@` Inbox (no lookback window) and see every order ID from trusted, authenticated DataShare mail, with the order ID extracted from the subject rather than matched against a pre-configured allowlist
+- [ ] **INV-02**: Both ready-subject formats (`Your DataShare Order <ID> is ready to download`, `Your order #<ID> is ready to download`) are recognised; confirmation, order-issue and unrelated messages are classified and never treated as deliveries
+- [ ] **INV-03**: Each order's latest trusted ready notification is selected, grouped per order, with deterministic tie-breaking
+- [ ] **INV-04**: Each order is classified as downloadable, expired, no-ready-notification, or order-issue; link expiry is computed from the presigned URL's signed query parameters without a network request
+- [ ] **INV-05**: Order references in messages from untrusted senders (e.g. the DEECA cancellation notice) are reported as informational only and never drive processing
+- [ ] **INV-06**: Operator can run an inventory-only mode that performs INV-01..05 and writes the report without downloading or loading anything
+
+### Operator-Supplied Zips
+
+- [ ] **ZIP-01**: Operator can supply a zip for an order via a CLI argument naming the order ID and path
+- [ ] **ZIP-02**: Operator can place `Order_<ID>.zip` files in a configured drop folder, and the batch picks up those matching flagged orders
+- [ ] **ZIP-03**: A supplied zip is accepted only when its order is evidenced by a trusted ready notification in the inbox and the filename's order ID matches; otherwise it is rejected with a stated reason
+- [ ] **ZIP-04**: An accepted zip is recorded with operator-supplied provenance (distinct from email-download provenance) and its SHA-256, then passes through the same extraction, discovery, staging and publication guards
+
+### Batch Run
+
+- [ ] **BATCH-01**: Operator can run one command that processes every eligible order through acquire → discover → stage → publish
+- [ ] **BATCH-02**: Each order publishes in its own transaction; a failure in one order is recorded and the remaining orders proceed
+- [ ] **BATCH-03**: Only one batch run executes at a time — a concurrent second run exits non-zero without touching data, and the lock is released if a run crashes
+- [ ] **BATCH-04**: A layer whose target table is already owned by a different order hard-stops that order before publication, naming both orders
+- [ ] **BATCH-05**: Before an order starts, free disk space is checked against a configured multiple of its archive size; insufficient space skips the order with a recorded reason
+- [ ] **BATCH-06**: After an order publishes successfully, its extracted run directory is removed while the checksummed zip and provenance are retained
+- [ ] **BATCH-07**: The batch exits non-zero when any order failed (continuing the v0.1 EVID-02 exit-code contract)
+
+### Audit and Idempotency
+
+- [ ] **OPS-01**: Operator can inspect durable Postgres audit records for messages, orders, artifacts, layers, and load outcomes
+- [ ] **OPS-02**: Re-running the batch skips any order whose (order ID, artifact SHA-256) is already published, and retries orders that previously failed or were awaiting a zip
+
+### Legacy Adoption
+
+- [ ] **ADOPT-01**: The existing `vicmap.vmadd_address` gains a publication provenance record only after its live state is independently verified, so `OK0VUZ`'s newer delivery publishes instead of failing closed as UNPROVEN
+- [ ] **ADOPT-02**: Adoption is an explicit per-table operator action; any other published table without a marker continues to fail closed
+
+### Baseline Report
+
+- [ ] **RPT-01**: After each run (including inventory-only), operator receives one redacted report listing every order with its classification, layers, target tables, status, and last-published delivery
+- [ ] **RPT-02**: The report lists outstanding operator actions — orders needing a zip (with the evidencing message), and collisions to resolve
+- [ ] **RPT-03**: The report contains no presigned URLs, credentials, or unredacted message content, following the closed-vocabulary evidence conventions
+- [ ] **RPT-04**: Operator can confirm baseline completion: every downloadable or expired order has its layers published and readable by `vicmap_reader`
+
+## Future Requirements
+
+Deferred. Tracked but not in the current roadmap.
+
+- **OPS-03**: Retry/resume beyond publish (e.g. interrupted download resume)
+- **OPS-04**: Source schema/drift detection between deliveries
+- **OPS-05**: Daily systemd run with journal logging and failure-only email
+- **999.1**: Force ICSM grid for GDA94↔GDA2020 transforms (all current orders are already EPSG:7899)
+- **999.2**: Provisioning creates or checks the `vicmap` database
+- **EXT-03**: Reusable WFS inventory/approval/drop tooling
+- **PAR-01**: Parallel processing of orders within a batch
+
+## Out of Scope
+
+| Feature | Reason |
+|---------|--------|
+| Automatically refreshing expired download links | DataShare offers no API for it; operator supplies zips instead |
+| Acting on messages from untrusted senders | Would break the DKIM/DMARC-bound sender trust boundary |
+| Prefixing table names with order IDs | Opaque names; collisions hard-stop for the operator to resolve instead |
+| All-or-nothing baseline publication | One bad order would block every other layer; per-order transactions chosen |
+| Accepting zips for orders with no trusted inbox evidence | Would bypass the email-verified trust boundary |
+
+## Traceability
+
+Which phases cover which requirements. Updated during roadmap creation.
+
+| Requirement | Phase | Status |
+|-------------|-------|--------|
+
+**Coverage:**
+- v0.2 requirements: 25 total
+- Mapped to phases: 0
+- Unmapped: 25 ⚠️
+
+---
+*Requirements defined: 2026-09-30*
+*Last updated: 2026-09-30 after initial definition*
