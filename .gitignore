@@ -23,3 +23,5 @@ __pycache__/
 **/.vicmap-download-*.part
 artifacts/
 runs/
+# D-100: timestamped inventory reports are private operator output
+reports/

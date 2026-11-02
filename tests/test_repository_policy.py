@@ -115,5 +115,37 @@ class RepositoryIgnoreCoverageTest(unittest.TestCase):
             shutil.rmtree(output_root.parent)
 
 
+    def test_root_level_report_root_is_ignored(self):
+        output_root = REPO_ROOT / "reports"
+        created = not output_root.exists()
+        output_root.mkdir(exist_ok=True)
+        try:
+            probe = output_root / f"probe-{uuid.uuid4().hex}"
+            probe.write_bytes(b"probe")
+            try:
+                self._assert_ignored(
+                    probe.relative_to(REPO_ROOT),
+                    "a report member under the root-level permitted report root",
+                )
+            finally:
+                probe.unlink()
+        finally:
+            if created:
+                shutil.rmtree(output_root)
+
+    def test_nested_report_root_is_ignored(self):
+        output_root = REPO_ROOT / f"nested-probe-{uuid.uuid4().hex}" / "reports"
+        output_root.mkdir(parents=True)
+        try:
+            probe = output_root / "probe"
+            probe.write_bytes(b"probe")
+            self._assert_ignored(
+                probe.relative_to(REPO_ROOT),
+                "a report member under a nested permitted report root",
+            )
+        finally:
+            shutil.rmtree(output_root.parent)
+
+
 if __name__ == "__main__":
     unittest.main()

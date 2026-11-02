@@ -1083,8 +1083,10 @@ def load_inventory_config(path: Path) -> InventoryRunConfig:
 
         report_dir_value = _strict_string(inventory["report_dir"])
         configured_report_dir = Path(report_dir_value)
+        # Inspect the raw string: Path.parts silently drops "." components
+        # and collapses empty ones, which would let "./reports" through.
         if configured_report_dir.is_absolute() or any(
-            part in {"", ".", ".."} for part in configured_report_dir.parts
+            part in {"", ".", ".."} for part in report_dir_value.split("/")
         ):
             raise AcquisitionFailure("config_invalid")
         config_root = path.parent.resolve()

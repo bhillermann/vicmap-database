@@ -1,0 +1,199 @@
+"""D-99 regression for the four v0.1 loaders plus ``[inventory]`` validation."""
+
+from __future__ import annotations
+
+import dataclasses
+import tempfile
+import unittest
+from pathlib import Path
+
+import read_mailbox
+from read_mailbox import AcquisitionFailure, InventoryRunConfig
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SHIPPED = (REPO_ROOT / "vicmap.toml").read_text(encoding="utf-8")
+
+_MARGIN_LINE = "expiry_margin_seconds = 3600"
+_REPORT_DIR_LINE = 'report_dir = "reports"'
+_LOOKBACK_LINE = "lookback_days = 15"
+_ORDER_IDS_LINE = 'allowed_order_ids = ["OK0VUZ"]'
+
+_V01_LOADERS = (
+    read_mailbox.load_config,
+    read_mailbox.load_discovery_config,
+    read_mailbox.load_database_config,
+)
+
+
+def _replace_once(text: str, old: str, new: str) -> str:
+    """Single replacement that fails loudly if vicmap.toml has drifted."""
+
+    if text.count(old) != 1:
+        raise AssertionError(f"anchor must occur exactly once: {old!r}")
+    return text.replace(old, new)
+
+
+def _without_inventory_block(text: str) -> str:
+    index = text.index("[inventory]")
+    if text.count("[inventory]") != 1:
+        raise AssertionError("[inventory] must occur exactly once")
+    return text[:index]
+
+
+class _ConfigCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.path = self.root / "vicmap.toml"
+
+    def write(self, text: str) -> Path:
+        self.path.write_text(text, encoding="utf-8")
+        return self.path
+
+    def assertConfigInvalid(self, loader, text: str) -> None:
+        path = self.write(text)
+        with self.assertRaises(AcquisitionFailure) as caught:
+            loader(path)
+        self.assertEqual("config_invalid", caught.exception.code)
+
+
+class SharedConfigRegressionTest(_ConfigCase):
+    def test_shipped_vicmap_toml_loads_through_all_four_loaders(self):
+        path = REPO_ROOT / "vicmap.toml"
+
+        mailbox = read_mailbox.load_config(path)
+        discovery = read_mailbox.load_discovery_config(path)
+        database = read_mailbox.load_database_config(path)
+        inventory = read_mailbox.load_inventory_config(path)
+
+        self.assertEqual(("OK0VUZ",), discovery.allowed_order_ids)
+        self.assertEqual(15, mailbox.lookback_days)
+        self.assertEqual(200, discovery.max_compression_ratio)
+        self.assertEqual("vicmap_reader", database.reader_user)
+        self.assertEqual(3600, inventory.expiry_margin_seconds)
+        self.assertEqual("reports", inventory.report_root.name)
+        self.assertEqual(REPO_ROOT.resolve(), inventory.report_root.parent)
+
+    def test_removing_inventory_block_leaves_v01_loaders_unchanged(self):
+        path = self.write(SHIPPED)
+        six_section = [loader(path) for loader in _V01_LOADERS]
+
+        path = self.write(_without_inventory_block(SHIPPED))
+        five_section = [loader(path) for loader in _V01_LOADERS]
+
+        self.assertEqual(six_section, five_section)
+        with self.assertRaises(AcquisitionFailure) as caught:
+            read_mailbox.load_inventory_config(path)
+        self.assertEqual("config_invalid", caught.exception.code)
+
+    def test_unknown_top_level_section_is_rejected_by_all_four_loaders(self):
+        text = SHIPPED + "\n[extra]\nkey = 1\n"
+        for loader in (*_V01_LOADERS, read_mailbox.load_inventory_config):
+            with self.subTest(loader=loader.__name__):
+                self.assertConfigInvalid(loader, text)
+
+    def test_extra_key_in_inventory_only_breaks_the_inventory_loader(self):
+        text = _replace_once(SHIPPED, _REPORT_DIR_LINE, _REPORT_DIR_LINE + "\nextra_key = 1")
+        path = self.write(text)
+
+        for loader in _V01_LOADERS:
+            with self.subTest(loader=loader.__name__):
+                loader(path)
+        self.assertConfigInvalid(read_mailbox.load_inventory_config, text)
+
+
+class InventoryConfigValidationTest(_ConfigCase):
+    def _load_inventory(self, text: str) -> InventoryRunConfig:
+        return read_mailbox.load_inventory_config(self.write(text))
+
+    def test_expiry_margin_accepts_the_bounds(self):
+        for value in (0, 3600, 604800):
+            with self.subTest(value=value):
+                text = _replace_once(
+                    SHIPPED, _MARGIN_LINE, f"expiry_margin_seconds = {value}"
+                )
+                self.assertEqual(value, self._load_inventory(text).expiry_margin_seconds)
+
+    def test_expiry_margin_rejects_out_of_range_and_wrong_types(self):
+        for literal in ("-1", "604801", "true", "3600.0", '"3600"'):
+            with self.subTest(literal=literal):
+                text = _replace_once(
+                    SHIPPED, _MARGIN_LINE, f"expiry_margin_seconds = {literal}"
+                )
+                self.assertConfigInvalid(read_mailbox.load_inventory_config, text)
+
+    def test_report_dir_accepts_relative_reports_directories(self):
+        for value in ("reports", "nested/reports"):
+            with self.subTest(value=value):
+                text = _replace_once(SHIPPED, _REPORT_DIR_LINE, f'report_dir = "{value}"')
+                config = self._load_inventory(text)
+                self.assertEqual("reports", config.report_root.name)
+                self.assertEqual(
+                    (self.root.resolve() / value).resolve(), config.report_root
+                )
+
+    def test_report_dir_rejects_unsafe_values(self):
+        for value in ("/abs/reports", "../reports", "./reports", "reports/..", "report", "", " reports"):
+            with self.subTest(value=value):
+                text = _replace_once(SHIPPED, _REPORT_DIR_LINE, f'report_dir = "{value}"')
+                self.assertConfigInvalid(read_mailbox.load_inventory_config, text)
+
+    def test_report_dir_rejects_a_symlink_escape_out_of_the_config_root(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        (self.root / "linked").symlink_to(outside.name, target_is_directory=True)
+        text = _replace_once(SHIPPED, _REPORT_DIR_LINE, 'report_dir = "linked/reports"')
+        self.assertConfigInvalid(read_mailbox.load_inventory_config, text)
+
+    def test_inventory_run_config_has_no_lookback_or_order_allowlist_field(self):
+        names = {field.name for field in dataclasses.fields(InventoryRunConfig)}
+        self.assertNotIn("lookback_days", names)
+        self.assertNotIn("allowed_order_ids", names)
+
+    def test_lookback_and_order_allowlist_do_not_influence_the_config(self):
+        first = self._load_inventory(SHIPPED)
+        varied = _replace_once(SHIPPED, _LOOKBACK_LINE, "lookback_days = 3660")
+        varied = _replace_once(
+            varied, _ORDER_IDS_LINE, 'allowed_order_ids = ["ZZZ999", "AAA111"]'
+        )
+        second = self._load_inventory(varied)
+        self.assertEqual(first, second)
+
+    def _valid(self, **overrides) -> InventoryRunConfig:
+        values = dict(
+            mailbox="automations@vegetationlink.com.au",
+            folder="Inbox",
+            allowed_senders=("noreply@datashare.maps.vic.gov.au",),
+            required_authentication_results=("dkim", "dmarc", "compauth"),
+            allow_order_id_mismatch=False,
+            fingerprint_hex_chars=16,
+            expiry_margin_seconds=3600,
+            report_root=self.root.resolve() / "reports",
+        )
+        values.update(overrides)
+        return InventoryRunConfig(**values)
+
+    def test_validate_inventory_policy_accepts_a_valid_config(self):
+        read_mailbox.validate_inventory_policy(self._valid())
+
+    def test_validate_inventory_policy_rejects_directly_constructed_bad_configs(self):
+        cases = {
+            "relative report_root": {"report_root": Path("reports")},
+            "report_root named artifacts": {"report_root": self.root.resolve() / "artifacts"},
+            "fingerprint_hex_chars 7": {"fingerprint_hex_chars": 7},
+            "no dkim": {"required_authentication_results": ("dmarc", "compauth")},
+            "margin above ceiling": {"expiry_margin_seconds": 604801},
+            "non-Inbox folder": {"folder": "Archive"},
+            "no senders": {"allowed_senders": ()},
+        }
+        for label, overrides in cases.items():
+            with self.subTest(case=label):
+                with self.assertRaises(AcquisitionFailure) as caught:
+                    read_mailbox.validate_inventory_policy(self._valid(**overrides))
+                self.assertEqual("config_invalid", caught.exception.code)
+
+
+if __name__ == "__main__":
+    unittest.main()

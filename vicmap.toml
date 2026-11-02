@@ -46,3 +46,11 @@ connect_timeout_seconds = 10
 statement_timeout_seconds = 3600
 lock_timeout_seconds = 30
 reader_user = "vicmap_reader"
+
+# D-96: expiry_margin_seconds is the safety margin (about one hour) so Phase 9
+# never starts a download the link cannot outlast. D-99: the inventory ignores
+# [mailbox] lookback_days and allowed_order_ids, which stay for the four v0.1
+# CLIs. D-100: reports go to timestamped, git-ignored directories.
+[inventory]
+expiry_margin_seconds = 3600
+report_dir = "reports"
