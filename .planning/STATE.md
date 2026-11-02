@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v0.2
 milestone_name: Load All Layers
-current_phase: 6 (of 6–10)
+current_phase: 06
 current_phase_name: Inbox Inventory, Classification and Report
-status: planning
-stopped_at: Phase 6 context gathered
-last_updated: "2026-09-30T06:51:50.021Z"
-last_activity: 2026-09-30
-last_activity_desc: v0.2 roadmap created (Phases 6-10)
-state_head: 9e47b2023867499ec5ca3b8d81626b645f1f4112
+status: executing
+stopped_at: Completed 06-01-PLAN.md
+last_updated: "2026-11-02T05:02:35.794Z"
+last_activity: 2026-11-02
+last_activity_desc: Phase 06 execution resumed (wave continue)
+state_head: e649d64612c865be492d36f35a7a5ba143ae29f8
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 6
-  completed_plans: 0
+  completed_plans: 1
   percent: 0
 ---
 
@@ -25,13 +25,13 @@ progress:
 See: .planning/PROJECT.md (updated 2026-09-30)
 
 **Core value:** Vicmap updates must reach the correct PostGIS layers automatically without exposing users to partial, invalid, or duplicate data loads.
-**Current focus:** Phase 6: Inbox Inventory, Classification and Report (ready to plan)
+**Current focus:** Phase 06 — Inbox Inventory, Classification and Report
 
 ## Position
 
 **Milestone:** v0.2 Load All Layers
-**Current phase:** 6 (of 6–10)
-**Status:** Roadmap created — ready to plan Phase 6
+**Current phase:** 06
+**Status:** Ready to execute
 
 ## Session Log
 
@@ -45,18 +45,18 @@ See: .planning/PROJECT.md (updated 2026-09-30)
 
 ## Current Position
 
-Phase: 6 (Inbox Inventory, Classification and Report) — READY TO EXECUTE
-Plan: — of — in current phase
+Phase: 06 (Inbox Inventory, Classification and Report) — EXECUTING
+Plan: 2 of 6
 Status: Ready to execute
-Last activity: 2026-09-30 — v0.2 roadmap created (Phases 6-10)
+Last activity: 2026-11-02 — Phase 06 execution resumed (wave continue)
 
 Progress: [░░░░░░░░░░] 0%
 
 ## Session
 
-**Last session:** 2026-09-30T05:32:32.134Z
-**Stopped at:** Phase 6 context gathered
-**Resume file:** .planning/phases/06-inbox-inventory-classification-and-report/06-CONTEXT.md
+**Last session:** 2026-11-02T05:02:35.768Z
+**Stopped at:** Completed 06-01-PLAN.md
+**Resume file:** None
 
 Next: /gsd-plan-phase 6
 
@@ -98,6 +98,7 @@ Next: /gsd-plan-phase 6
 | Phase 05.1 P03 | 25min | 2 tasks | 4 files |
 | Phase 05.1 P04 | 26min | 2 tasks | 3 files |
 | Phase 05.1 P05 | 43min | 3 tasks | 2 files |
+| Phase 06 P01 | 50min | 3 tasks | 11 files |
 
 ## Decisions
 
@@ -191,6 +192,8 @@ Next: /gsd-plan-phase 6
 - [Phase 05.1]: classify_publication_state computes its verdict while its own connection is still open, so a PROMOTE-only has_table_privilege INSERT precheck on vicmap_audit.publication can share it (Open Question 2/D-78), failing closed with AuditPrivilegeDenied before any DDL
 - [Phase 05.1]: Narrowed PublicationMarkerProvenanceTest's INSERT-constant AST match to INSERT INTO so the new read-only has_table_privilege(...,'INSERT') literal cannot false-positive as a second publication-table writer
 - [Phase 05.1]: Left OPS-03 unmarked in REQUIREMENTS.md: this plan closes only the publish resume path, not the full download/load retry-and-resume scope OPS-03 describes, per the plan's own must_haves.truths.
+- [Phase 06]: 06-01: load_config accepts an optional 'inventory' section instead of an exact six-name set (0 regressions vs 7 measured)
+- [Phase 06]: 06-01: [inventory] report_dir validated on the raw string split on '/', since Path.parts drops '.' components
 
 ### Pending Todos
 
