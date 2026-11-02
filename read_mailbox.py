@@ -95,8 +95,10 @@ _HOSTNAME = re.compile(
     r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
     r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 )
+_INVENTORY_KEYS = {"expiry_margin_seconds", "report_dir"}
 _ALLOWED_OUTPUT_NAMES = frozenset({"artifacts"})
 _ALLOWED_RUN_DIR_NAMES = frozenset({"runs"})
+_ALLOWED_REPORT_DIR_NAMES = frozenset({"reports"})
 # The 63-byte bound matches naming.py's _MAX_NAME_BYTES; the leading-letter
 # rule matches naming.py's leading-digit rejection. naming.py is a pure leaf
 # with an ast self-check proving it imports nothing, so this module does not
@@ -166,6 +168,26 @@ class DatabaseRunConfig:
     # only by the Phase 4 publish path (04-04/04-05); StagingPolicy never
     # sees it -- staging never grants.
     reader_user: str
+
+
+@dataclass(frozen=True)
+class InventoryRunConfig:
+    """Complete non-secret Phase 6 inventory-only policy (D-96/D-99/D-100).
+
+    Deliberately has no ``lookback_days`` or ``allowed_order_ids`` field:
+    inventory always scans the entire Inbox with a fixed far-past cutoff and
+    extracts order IDs from subjects, never from a pre-configured allowlist
+    (D-99) -- those two keys remain but are read only by the four v0.1 CLIs.
+    """
+
+    mailbox: str
+    folder: str
+    allowed_senders: tuple[str, ...]
+    required_authentication_results: tuple[str, ...]
+    allow_order_id_mismatch: bool
+    fingerprint_hex_chars: int
+    expiry_margin_seconds: int
+    report_root: Path
 
 
 class AcquisitionFailure(RuntimeError):
@@ -522,6 +544,63 @@ def validate_database_policy(config: DatabaseRunConfig) -> None:
         raise AcquisitionFailure("config_invalid")
 
 
+def validate_inventory_policy(config: InventoryRunConfig) -> None:
+    """The one semantic contract for the read-only whole-Inbox inventory.
+
+    Mirrors ``validate_acquisition_policy``: every check here runs before
+    any Graph adapter is constructed or any report directory is created, so
+    a directly constructed ``InventoryRunConfig`` cannot bypass a rule the
+    TOML loader would have enforced.
+    """
+
+    _strict_email(config.mailbox)
+    if config.folder != "Inbox":
+        raise AcquisitionFailure("config_invalid")
+
+    if not isinstance(config.allowed_senders, tuple) or not config.allowed_senders:
+        raise AcquisitionFailure("config_invalid")
+    for sender in config.allowed_senders:
+        _strict_email(sender)
+    if len({sender.casefold() for sender in config.allowed_senders}) != len(
+        config.allowed_senders
+    ):
+        raise AcquisitionFailure("config_invalid")
+
+    if (
+        not isinstance(config.required_authentication_results, tuple)
+        or not config.required_authentication_results
+    ):
+        raise AcquisitionFailure("config_invalid")
+    for method in config.required_authentication_results:
+        if (
+            not isinstance(method, str)
+            or method != method.casefold()
+            or method not in _AUTH_METHODS
+        ):
+            raise AcquisitionFailure("config_invalid")
+    if "dkim" not in config.required_authentication_results:
+        raise AcquisitionFailure("config_invalid")
+    if len(set(config.required_authentication_results)) != len(
+        config.required_authentication_results
+    ):
+        raise AcquisitionFailure("config_invalid")
+
+    if not isinstance(config.allow_order_id_mismatch, bool):
+        raise AcquisitionFailure("config_invalid")
+
+    _bounded_integer(config.fingerprint_hex_chars, 8, 64)
+    _bounded_integer(config.expiry_margin_seconds, 0, 604800)
+
+    if (
+        not isinstance(config.report_root, Path)
+        or not config.report_root.is_absolute()
+        or config.report_root.name not in _ALLOWED_REPORT_DIR_NAMES
+        or config.report_root.is_symlink()
+        or (config.report_root.exists() and not config.report_root.is_dir())
+    ):
+        raise AcquisitionFailure("config_invalid")
+
+
 def run_acquisition(
     config: AcquisitionConfig,
     credentials: Mapping[str, str],
@@ -783,11 +862,19 @@ def load_config(path: Path) -> AcquisitionConfig:
     ``extraction``, ``discovery``, ``database`` -- must be present so one
     ``vicmap.toml`` is the project's whole non-secret policy; a file missing
     the Phase 2 or Phase 3 sections fails closed rather than half-loading.
+    An optional sixth ``inventory`` section is tolerated here but never read
+    by this function -- it is read only by ``load_inventory_config`` (D-99).
     """
 
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
-        if set(raw) != {"mailbox", "download", "extraction", "discovery", "database"}:
+        if set(raw) - {"inventory"} != {
+            "mailbox",
+            "download",
+            "extraction",
+            "discovery",
+            "database",
+        }:
             raise AcquisitionFailure("config_invalid")
         mailbox = raw["mailbox"]
         download = raw["download"]
@@ -964,6 +1051,62 @@ def load_database_config(path: Path) -> DatabaseRunConfig:
             reader_user=_strict_string(database["reader_user"]),
         )
         validate_database_policy(config)
+        return config
+    except AcquisitionFailure:
+        raise
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError, KeyError, TypeError):
+        raise AcquisitionFailure("config_invalid") from None
+
+
+def load_inventory_config(path: Path) -> InventoryRunConfig:
+    """Load the ``[inventory]`` section, then apply its own semantic contract.
+
+    Calls ``load_config`` first so the shared mailbox/download rules still
+    apply (including the widened optional-``inventory`` key-set check), then
+    performs only TOML shape work for ``[inventory]`` -- key-set equality,
+    type extraction, and report-root resolution against the config file's
+    parent, mirroring ``output_dir``'s own relative/no-``.``/``..``/
+    containment checks (lines 809-818) -- before delegating every semantic
+    check to ``validate_inventory_policy``, exactly as ``load_config``
+    delegates to ``validate_acquisition_policy``. ``mailbox``, ``folder``,
+    ``allowed_senders``, ``required_authentication_results``,
+    ``allow_order_id_mismatch`` and ``fingerprint_hex_chars`` are taken from
+    the already-loaded ``AcquisitionConfig``, never re-parsed.
+    """
+
+    acquisition_config = load_config(path)
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        inventory = raw["inventory"]
+        if not isinstance(inventory, dict) or set(inventory) != _INVENTORY_KEYS:
+            raise AcquisitionFailure("config_invalid")
+
+        report_dir_value = _strict_string(inventory["report_dir"])
+        configured_report_dir = Path(report_dir_value)
+        if configured_report_dir.is_absolute() or any(
+            part in {"", ".", ".."} for part in configured_report_dir.parts
+        ):
+            raise AcquisitionFailure("config_invalid")
+        config_root = path.parent.resolve()
+        report_root = (config_root / configured_report_dir).resolve()
+        if report_root != config_root and config_root not in report_root.parents:
+            raise AcquisitionFailure("config_invalid")
+
+        config = InventoryRunConfig(
+            mailbox=acquisition_config.mailbox,
+            folder=acquisition_config.folder,
+            allowed_senders=acquisition_config.allowed_senders,
+            required_authentication_results=(
+                acquisition_config.required_authentication_results
+            ),
+            allow_order_id_mismatch=acquisition_config.allow_order_id_mismatch,
+            fingerprint_hex_chars=acquisition_config.fingerprint_hex_chars,
+            expiry_margin_seconds=_bounded_integer(
+                inventory["expiry_margin_seconds"], 0, 604800
+            ),
+            report_root=report_root,
+        )
+        validate_inventory_policy(config)
         return config
     except AcquisitionFailure:
         raise
