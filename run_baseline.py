@@ -57,6 +57,7 @@ def run_inventory_only(
         required_authentication_results=config.required_authentication_results,
         allow_order_id_mismatch=config.allow_order_id_mismatch,
         expiry_margin=timedelta(seconds=config.expiry_margin_seconds),
+        trusted_authserv_ids=config.trusted_authserv_ids,
     )
     result = run_inventory(graph, policy, reference_time=reference_time)
     report = assemble_inventory_report(

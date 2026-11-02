@@ -29,7 +29,11 @@ from vicmap_acquire.download import (
     write_provenance_sidecar,
 )
 from vicmap_acquire.graph import GraphError, GraphMailbox
-from vicmap_acquire.origin import _AUTH_METHODS, OriginUnauthenticated
+from vicmap_acquire.origin import (
+    _AUTH_METHODS,
+    DEFAULT_TRUSTED_AUTHSERV_IDS,
+    OriginUnauthenticated,
+)
 from vicmap_acquire.evidence import (
     ProgressEvent,
     ReasonCode,
@@ -53,6 +57,8 @@ _MAILBOX_KEYS = {
     "allow_order_id_mismatch",
     "required_authentication_results",
 }
+# D-106: optional so the four v0.1 CLIs keep loading an older vicmap.toml.
+_MAILBOX_OPTIONAL_KEYS = frozenset({"trusted_authserv_ids"})
 _DOWNLOAD_KEYS = {
     "allowed_hosts",
     "max_bytes",
@@ -127,6 +133,7 @@ class AcquisitionConfig:
     output_dir: Path
     required_authentication_results: tuple[str, ...]
     allowed_url_prefixes: tuple[str, ...]
+    trusted_authserv_ids: tuple[str, ...] = DEFAULT_TRUSTED_AUTHSERV_IDS
 
 
 @dataclass(frozen=True)
@@ -188,6 +195,7 @@ class InventoryRunConfig:
     fingerprint_hex_chars: int
     expiry_margin_seconds: int
     report_root: Path
+    trusted_authserv_ids: tuple[str, ...] = DEFAULT_TRUSTED_AUTHSERV_IDS
 
 
 class AcquisitionFailure(RuntimeError):
@@ -309,6 +317,27 @@ def _bounded_integer(value: object, minimum: int, maximum: int) -> int:
     return value
 
 
+def _validate_trusted_authserv_ids(value: object) -> None:
+    """D-106: a closed, non-empty list of distinct lowercase hostnames.
+
+    No wildcards, no trailing dot, no non-ASCII: the list is compared by
+    equality against the authserv-id Exchange Online stamps, so any looser
+    form would widen the trust boundary.
+    """
+
+    if not isinstance(value, tuple) or not value:
+        raise AcquisitionFailure("config_invalid")
+    for item in value:
+        if (
+            not isinstance(item, str)
+            or item.endswith(".")
+            or _HOSTNAME.fullmatch(item) is None
+        ):
+            raise AcquisitionFailure("config_invalid")
+    if len(set(value)) != len(value):
+        raise AcquisitionFailure("config_invalid")
+
+
 def validate_acquisition_policy(config: AcquisitionConfig) -> None:
     """The one configuration contract enforced identically by every entry point.
 
@@ -397,6 +426,7 @@ def validate_acquisition_policy(config: AcquisitionConfig) -> None:
         config.required_authentication_results
     ):
         raise AcquisitionFailure("config_invalid")
+    _validate_trusted_authserv_ids(config.trusted_authserv_ids)
 
     _bounded_integer(config.lookback_days, 1, 3660)
     _bounded_integer(config.max_bytes, 1, 10 * 1024**4)
@@ -584,6 +614,7 @@ def validate_inventory_policy(config: InventoryRunConfig) -> None:
         config.required_authentication_results
     ):
         raise AcquisitionFailure("config_invalid")
+    _validate_trusted_authserv_ids(config.trusted_authserv_ids)
 
     if not isinstance(config.allow_order_id_mismatch, bool):
         raise AcquisitionFailure("config_invalid")
@@ -640,6 +671,7 @@ def run_acquisition(
                 allowed_order_ids=config.allowed_order_ids,
                 allow_order_id_mismatch=config.allow_order_id_mismatch,
                 required_authentication_results=config.required_authentication_results,
+                trusted_authserv_ids=config.trusted_authserv_ids,
             )
             if candidate is not None:
                 candidates.append(candidate)
@@ -769,6 +801,7 @@ def run_provenance(
                 allowed_order_ids=config.allowed_order_ids,
                 allow_order_id_mismatch=config.allow_order_id_mismatch,
                 required_authentication_results=config.required_authentication_results,
+                trusted_authserv_ids=config.trusted_authserv_ids,
             )
             if candidate is not None:
                 candidates.append(candidate)
@@ -878,7 +911,9 @@ def load_config(path: Path) -> AcquisitionConfig:
             raise AcquisitionFailure("config_invalid")
         mailbox = raw["mailbox"]
         download = raw["download"]
-        if not isinstance(mailbox, dict) or set(mailbox) != _MAILBOX_KEYS:
+        if not isinstance(mailbox, dict) or not (
+            _MAILBOX_KEYS <= set(mailbox) <= _MAILBOX_KEYS | _MAILBOX_OPTIONAL_KEYS
+        ):
             raise AcquisitionFailure("config_invalid")
         if not isinstance(download, dict) or set(download) != _DOWNLOAD_KEYS:
             raise AcquisitionFailure("config_invalid")
@@ -889,6 +924,11 @@ def load_config(path: Path) -> AcquisitionConfig:
         order_ids = _string_list(mailbox["allowed_order_ids"])
         required_authentication_results = _string_list(
             mailbox["required_authentication_results"]
+        )
+        trusted_authserv_ids = (
+            _string_list(mailbox["trusted_authserv_ids"])
+            if "trusted_authserv_ids" in mailbox
+            else DEFAULT_TRUSTED_AUTHSERV_IDS
         )
         hosts = _string_list(download["allowed_hosts"])
         allowed_url_prefixes = _string_list(download["allowed_url_prefixes"])
@@ -929,6 +969,7 @@ def load_config(path: Path) -> AcquisitionConfig:
             output_dir=output_dir,
             required_authentication_results=required_authentication_results,
             allowed_url_prefixes=allowed_url_prefixes,
+            trusted_authserv_ids=trusted_authserv_ids,
         )
         validate_acquisition_policy(config)
         return config
@@ -1107,6 +1148,7 @@ def load_inventory_config(path: Path) -> InventoryRunConfig:
                 inventory["expiry_margin_seconds"], 0, 604800
             ),
             report_root=report_root,
+            trusted_authserv_ids=acquisition_config.trusted_authserv_ids,
         )
         validate_inventory_policy(config)
         return config
