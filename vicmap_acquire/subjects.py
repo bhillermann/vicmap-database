@@ -30,16 +30,18 @@ class SubjectMatch:
     template_id: str
 
 
-# The shape of a real order ID observed in the live inbox (OK0VUZ, E5H4XZ,
-# L8I5KJ): six characters, upper-case letters and digits. Task 3 confirms or
-# corrects this against the live inbox before Plan 06-02 widens
-# SUBJECT_TEMPLATES with the confirmation and order-issue templates.
+# The shape of a real order ID observed in the live inbox: six characters,
+# upper-case letters and digits, all-letter IDs included (PFYVKJ, ZALMZM).
+# Confirmed by the operator-approved 385-message survey (D-105(f)); do not add
+# a digit requirement.
 _ORDER_ID_PATTERN = "[A-Z0-9]{6}"
 
-# Only the two known ready-subject formats exist today. Plan 06-02 adds the
-# operator-confirmed confirmation and order-issue templates once Task 3
-# closes Research Open Question 1 -- MessageKind already declares all three
-# kinds so the model is complete now.
+# The closed set of operator-confirmed subject templates (D-105 (a), (b), (c1),
+# (c2)). Every pattern is compiled with ``re.ASCII`` so case folding can never
+# reach U+212A (KELVIN SIGN) or U+017F (LONG S); the ``(?i:...)`` scope covers
+# only the literal words, so the ID class stays case-sensitive; spaces are
+# single literal spaces; and matching uses ``fullmatch``. ``Your verification
+# code`` is deliberately absent (D-105(e)).
 SUBJECT_TEMPLATES: tuple[tuple[str, MessageKind, "re.Pattern[str]"], ...] = (
     (
         "datashare_order_ready",
@@ -54,6 +56,36 @@ SUBJECT_TEMPLATES: tuple[tuple[str, MessageKind, "re.Pattern[str]"], ...] = (
         MessageKind.READY,
         re.compile(
             rf"(?i:Your order) #({_ORDER_ID_PATTERN}) (?i:is ready to download)",
+            re.ASCII,
+        ),
+    ),
+    (
+        "confirmation",
+        MessageKind.CONFIRMATION,
+        re.compile(
+            rf"(?i:Your DataShare Order) ({_ORDER_ID_PATTERN}) (?i:is confirmed)",
+            re.ASCII,
+        ),
+    ),
+    (
+        "order_issue",
+        MessageKind.ORDER_ISSUE,
+        re.compile(
+            rf"(?i:There was an issue with your DataShare Order) ({_ORDER_ID_PATTERN})",
+            re.ASCII,
+        ),
+    ),
+)
+
+# Subjects that name orders but are never deliveries (D-105(d)): the DEECA
+# cancellation notice arrives from a non-allowlisted sender and names TWO
+# orders. These feed the report's informational section only (D-95, INV-05).
+INFORMATIONAL_REFERENCE_TEMPLATES: tuple[tuple[str, "re.Pattern[str]"], ...] = (
+    (
+        "deeca_cancellation",
+        re.compile(
+            rf"(?i:OFFICIAL: DataShare Order ID:) ({_ORDER_ID_PATTERN}) (?i:and) "
+            rf"({_ORDER_ID_PATTERN}) (?i:Cancelled)",
             re.ASCII,
         ),
     ),
@@ -82,3 +114,33 @@ def classify_subject(subject: str) -> SubjectMatch | None:
     if len(matches) != 1:
         return None
     return matches[0]
+
+
+def extract_order_references(subject: str) -> tuple[str, ...]:
+    """Return the order IDs a subject names, for display only.
+
+    The result is informational (D-95, INV-05): it must never drive
+    classification or make a message a delivery. A subject may name more than
+    one order (the DEECA cancellation names two, D-105(d)), so the result is a
+    tuple, de-duplicated in subject order.
+
+    1. A non-``str`` returns ``()``.
+    2. A subject that ``classify_subject`` recognises returns its one ID. This
+       covers an untrusted sender reusing a DataShare template.
+    3. Otherwise the first ``INFORMATIONAL_REFERENCE_TEMPLATES`` ``fullmatch``
+       returns its ID groups, de-duplicated preserving first occurrence.
+    4. Anything else, ``Your verification code`` included, returns ``()``.
+    """
+
+    if not isinstance(subject, str):
+        return ()
+
+    match = classify_subject(subject)
+    if match is not None:
+        return (match.order_id,)
+
+    for _template_id, pattern in INFORMATIONAL_REFERENCE_TEMPLATES:
+        informational = pattern.fullmatch(subject)
+        if informational is not None:
+            return tuple(dict.fromkeys(informational.groups()))
+    return ()
