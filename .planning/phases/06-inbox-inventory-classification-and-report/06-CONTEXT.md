@@ -6,7 +6,7 @@
 <domain>
 ## Phase Boundary
 
-A read-only inbox inventory. It scans the whole `automations@` Inbox (no lookback window, no order allowlist) and extracts order IDs from trusted, authenticated DataShare subjects. It selects each order's latest trusted ready notification and classifies every order as **downloadable**, **expired**, **no-ready-notification** or **order-issue**. Expiry is computed offline from the presigned URL's signed parameters. The phase writes one redacted report per run, including a list of outstanding operator actions.
+A read-only inbox inventory. It scans the whole `automations@` Inbox (no lookback window, no order allowlist) and extracts order IDs from trusted, authenticated DataShare subjects. It selects each order's latest trusted ready notification and classifies every order as **downloadable**, **expired**, **no-ready-notification** or **order-issue**. Expiry is estimated offline from the ready notification's age against a configured retention window (D-107 — real links are unsigned). The phase writes one redacted report per run, including a list of outstanding operator actions.
 
 Inventory-only mode performs **no downloads and no database writes**. Phase 7 builds the audit tables, so this phase's report comes from the in-memory inventory, not from `vicmap_audit`. Out of scope: zip intake (Phase 8), batch processing, locks, idempotency and audit persistence (Phase 9), completion checks (Phase 10).
 

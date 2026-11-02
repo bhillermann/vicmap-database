@@ -38,26 +38,29 @@
 **Requirements**: INV-01, INV-02, INV-03, INV-04, INV-05, INV-06, RPT-01, RPT-02, RPT-03
 **Success Criteria** (what must be TRUE):
   1. Operator can scan the whole inbox with no lookback window and no pre-configured allowlist, seeing every order ID extracted from trusted, authenticated sender subjects — both ready-subject formats recognised, with confirmation, order-issue, and unrelated messages classified and never treated as deliveries
-  2. Each order's latest trusted ready notification is selected per order (not globally) with deterministic tie-breaking, and each order is classified as downloadable, expired, no-ready-notification, or order-issue, with link expiry computed offline from the presigned URL's signed parameters
+  2. Each order's latest trusted ready notification is selected per order (not globally) with deterministic tie-breaking, and each order is classified as downloadable, expired, no-ready-notification, or order-issue. Link expiry is estimated offline (no network request) from the ready notification's received time and the configured link-retention period, which any signed URL parameters may only shorten (D-107)
   3. Order references in messages from untrusted senders are shown as informational only and never drive processing
   4. Operator can run an inventory-only mode that performs the full scan and classification and writes the report, without downloading or loading anything
   5. The operator receives one redacted report (no presigned URLs, credentials, or unredacted message content) listing every order's classification and outstanding operator actions — such as which orders need a supplied zip — after every run, including inventory-only runs
 
-**Plans**: 1/6 plans executed
+**Plans**: 1/7 plans executed
 
 Plans:
 **Wave 1**
 - [x] 06-01-PLAN.md — Tracer: `run_baseline.py --inventory-only` end to end, shipped `[inventory]` config with v0.1 loader regression, live read-only run + subject-template confirmation (blocking-human)
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 06-02-PLAN.md — Full subject classifier from the confirmed templates + informational reference extraction, proven by an independent differential oracle
-- [ ] 06-03-PLAN.md — Strict offline SigV4 link expiry and the D-96 margin boundary, proven by an independent differential oracle
-- [ ] 06-04-PLAN.md — Complete redacted report: rows, totals, operator actions, `not_yet_known` later-phase fields, ASCII-only redaction, clean write failure
+- [ ] 06-02-PLAN.md — Full subject classifier from the D-105 verbatim templates + two-ID informational reference extraction, proven by an independent differential oracle
+- [ ] 06-07-PLAN.md — RFC 8601 authserv-id parse fix and pinned `[mailbox] trusted_authserv_ids` (D-106), also fixing v0.1 origin verification for post-2026-09-23 mail, proven by an independent differential oracle and a live re-measure
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 06-05-PLAN.md — Per-message dispositions (D-95/D-101/D-102) and per-order classification rules (D-94/D-97/INV-03)
+- [ ] 06-03-PLAN.md — Age-based offline link expiry (D-107) with signed-parameter tightening, `[inventory] link_retention_days`, wired to classification, proven by an independent differential oracle
 
 **Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 06-04-PLAN.md — Complete redacted report: rows, totals, operator actions, `link_retention_days`, `not_yet_known` later-phase fields, D-108 anomaly visibility, ASCII-only redaction, clean write failure
+- [ ] 06-05-PLAN.md — Per-message dispositions (D-95/D-101/D-102) and per-order classification rules (D-94/D-97/D-107/D-108/INV-03)
+
+**Wave 5** *(blocked on Wave 4 completion)*
 - [ ] 06-06-PLAN.md — Closed vocabulary + final CLI exit contract (D-98/D-100/D-102–D-104), INV-06 enforcement, end-to-end canaries, live end-of-phase check
 
 ### Phase 7: Audit Foundation and Legacy Adoption

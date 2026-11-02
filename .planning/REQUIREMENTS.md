@@ -13,7 +13,7 @@ Requirements for this milestone. Each maps to roadmap phases.
 - [ ] **INV-01**: Operator can scan the entire `automations@` Inbox (no lookback window) and see every order ID from trusted, authenticated DataShare mail, with the order ID extracted from the subject rather than matched against a pre-configured allowlist
 - [ ] **INV-02**: Both ready-subject formats (`Your DataShare Order <ID> is ready to download`, `Your order #<ID> is ready to download`) are recognised; confirmation, order-issue and unrelated messages are classified and never treated as deliveries
 - [ ] **INV-03**: Each order's latest trusted ready notification is selected, grouped per order, with deterministic tie-breaking
-- [ ] **INV-04**: Each order is classified as downloadable, expired, no-ready-notification, or order-issue; link expiry is computed from the presigned URL's signed query parameters without a network request
+- [ ] **INV-04**: Each order is classified as downloadable, expired, no-ready-notification, or order-issue. Link expiry is estimated offline, without a network request, from the latest usable ready notification's received time plus the configured link-retention period, less the safety margin. Any signed expiry parameters on the link may only shorten that window, never extend it (amended 2026-11-02 per D-107: real DataShare links are unsigned)
 - [ ] **INV-05**: Order references in messages from untrusted senders (e.g. the DEECA cancellation notice) are reported as informational only and never drive processing
 - [ ] **INV-06**: Operator can run an inventory-only mode that performs INV-01..05 and writes the report without downloading or loading anything
 
@@ -112,4 +112,4 @@ Which phases cover which requirements. Updated during roadmap creation.
 
 ---
 *Requirements defined: 2026-09-30*
-*Last updated: 2026-09-30 after v0.2 roadmap creation (Phases 6-10)*
+*Last updated: 2026-11-02 — INV-04 amended to the age-based expiry rule (D-107); ID and mapping unchanged*
