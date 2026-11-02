@@ -27,7 +27,12 @@ from typing import TYPE_CHECKING
 
 from vicmap_acquire.candidates import CandidateFailure, _mime_archive_links
 from vicmap_acquire.expiry import link_is_downloadable, presigned_expiry
-from vicmap_acquire.origin import OriginPolicy, OriginUnauthenticated, verify_authenticated_origin
+from vicmap_acquire.origin import (
+    DEFAULT_TRUSTED_AUTHSERV_IDS,
+    OriginPolicy,
+    OriginUnauthenticated,
+    verify_authenticated_origin,
+)
 from vicmap_acquire.subjects import MessageKind, classify_subject
 
 if TYPE_CHECKING:
@@ -70,6 +75,7 @@ class InventoryPolicy:
     required_authentication_results: tuple[str, ...]
     allow_order_id_mismatch: bool
     expiry_margin: timedelta
+    trusted_authserv_ids: tuple[str, ...] = DEFAULT_TRUSTED_AUTHSERV_IDS
 
 
 @dataclass(frozen=True)
@@ -176,6 +182,7 @@ def run_inventory(
     origin_policy = OriginPolicy(
         allowed_senders=policy.allowed_senders,
         required_authentication_results=policy.required_authentication_results,
+        trusted_authserv_ids=policy.trusted_authserv_ids,
     )
 
     messages_scanned = 0

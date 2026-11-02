@@ -29,10 +29,17 @@ class OriginUnauthenticated(RuntimeError):
         super().__init__(self.code)
 
 
+# D-106: the RFC 8601 authserv-id Exchange Online has stamped at the start of
+# every Authentication-Results header since 2026-09-23. This is the only place
+# the literal may appear in Python code; every other module imports it.
+DEFAULT_TRUSTED_AUTHSERV_IDS = ("mx.microsoft.com",)
+
+
 @dataclass(frozen=True)
 class OriginPolicy:
     allowed_senders: tuple[str, ...]
     required_authentication_results: tuple[str, ...]
+    trusted_authserv_ids: tuple[str, ...] = DEFAULT_TRUSTED_AUTHSERV_IDS
 
 
 def _strip_comments(value: str) -> str:
@@ -56,27 +63,69 @@ def _strip_comments(value: str) -> str:
     return "".join(result)
 
 
-def parse_authentication_results(value: str) -> tuple[dict[str, str], dict[str, str]]:
-    """Return ``(verdicts, properties)`` parsed from one header value.
+def _is_header_ascii(value: str) -> bool:
+    """True when every character is TAB or printable ASCII (0x20-0x7E).
 
-    Parsing is case-insensitive on keys and values. Parenthesised comments
-    (honouring nesting) are stripped before tokenizing. The remainder is
-    split on ``;``; within each part, the first ``name=value`` token whose
-    name is a known authentication method becomes that part's verdict, and
-    every other ``name=value`` token whose name contains a ``.`` is recorded
-    as a property. A part with no recognised verdict is ignored but does not
-    fail the parse. A token that cannot be tokenized as ``name=value`` raises
-    ``ValueError``.
+    Resolution R3: casefold() folds U+017F to "s" and U+212A to "k", and
+    str.split() splits on U+00A0, so non-ASCII header text could make
+    confusable verdicts or property names match. Exchange Online emits ASCII.
+    """
+
+    return all(character == "\t" or " " <= character <= "~" for character in value)
+
+
+def parse_authentication_results_field(
+    value: str,
+) -> tuple[str | None, str | None, dict[str, str], dict[str, str]]:
+    """Return ``(authserv_id, version, verdicts, properties)`` for one header value.
+
+    The leading ``;``-segment is read as an RFC 8601 authserv-id only when it
+    is one bare token plus an optional all-ASCII-digit version and holds no
+    ``name=value`` token. When every token of the first segment is
+    ``name=value`` the header is the legacy (pre-2026-09-23) shape and
+    ``authserv_id`` / ``version`` are ``None``. Anything else raises
+    ``ValueError``. The id is returned ASCII-lowercased; whether it is
+    trusted is the caller's decision.
+
+    Parenthesised comments (honouring nesting) are stripped first. In the
+    result segments the first ``name=value`` token whose name is a known
+    authentication method is that segment's verdict (later segments
+    overwrite earlier ones), and every other ``name=value`` token whose name
+    contains a ``.`` is recorded as a property. A segment with no recognised
+    verdict is ignored but does not fail the parse. A token that cannot be
+    tokenized as ``name=value`` raises ``ValueError``.
     """
 
     if not isinstance(value, str):
         raise ValueError("Authentication-Results value must be a string")
+    if not _is_header_ascii(value):
+        raise ValueError("Authentication-Results value must be ASCII")
 
     stripped = _strip_comments(value)
+    segments = stripped.split(";")
+
+    first_tokens = segments[0].split()
+    if not first_tokens:
+        raise ValueError("first Authentication-Results segment is empty")
+
+    authserv_id: str | None = None
+    version: str | None = None
+    if all("=" in token for token in first_tokens):
+        result_segments = segments
+    elif not any("=" in token for token in first_tokens) and len(first_tokens) <= 2:
+        authserv_id = first_tokens[0].lower()
+        if len(first_tokens) == 2:
+            version = first_tokens[1]
+            if not version or not all(c in "0123456789" for c in version):
+                raise ValueError("authserv-id version must be ASCII digits")
+        result_segments = segments[1:]
+    else:
+        raise ValueError("first segment is neither legacy nor an authserv-id")
+
     verdicts: dict[str, str] = {}
     properties: dict[str, str] = {}
 
-    for part in stripped.split(";"):
+    for part in result_segments:
         tokens = part.split()
         if not tokens:
             continue
@@ -86,7 +135,7 @@ def parse_authentication_results(value: str) -> tuple[dict[str, str], dict[str, 
             if "=" not in token:
                 raise ValueError(f"token is not name=value: {token!r}")
             name, _, raw_value = token.partition("=")
-            name = name.strip().casefold()
+            name = name.strip().lower()
             raw_value = raw_value.strip()
             if not name:
                 raise ValueError("token name must be non-empty")
@@ -95,12 +144,83 @@ def parse_authentication_results(value: str) -> tuple[dict[str, str], dict[str, 
         verdict_recorded = False
         for name, raw_value in parsed_tokens:
             if not verdict_recorded and name in _AUTH_METHODS:
-                verdicts[name] = raw_value.strip('"').casefold()
+                verdicts[name] = raw_value.strip('"').lower()
                 verdict_recorded = True
             elif "." in name:
-                properties[name] = raw_value.strip('"').casefold()
+                properties[name] = raw_value.strip('"').lower()
 
-    return verdicts, properties
+    return authserv_id, version, verdicts, properties
+
+
+def parse_authentication_results(value: str) -> tuple[dict[str, str], dict[str, str]]:
+    """Return ``(verdicts, properties)`` parsed from one header value.
+
+    Accepts both the legacy shape and the authserv-id-prefixed shape; see
+    ``parse_authentication_results_field``.
+    """
+
+    return parse_authentication_results_field(value)[2:]
+
+
+def authentication_results_pass(
+    header_values: tuple[str, ...],
+    *,
+    from_domain: str,
+    required_authentication_results: tuple[str, ...],
+    trusted_authserv_ids: tuple[str, ...],
+) -> bool:
+    """Total verdict over a whole set of Authentication-Results header values.
+
+    True only when there is at least one header and every header (a) parses,
+    (b) is either legacy or stamped by a trusted authserv-id at version 1,
+    and (c) carries ``pass`` for every required method with an aligned dkim
+    ``header.d`` and a dmarc ``header.from`` equal to ``from_domain``.
+
+    A header under any other authserv-id makes the result False rather than
+    being skipped (resolution R1): otherwise an injected trusted-looking or
+    legacy header could become the only counted header. Never raises.
+    """
+
+    try:
+        if not isinstance(header_values, tuple) or not header_values:
+            return False
+        if not all(isinstance(value, str) for value in header_values):
+            return False
+        if not isinstance(trusted_authserv_ids, (tuple, list)):
+            return False
+        trusted = {
+            item
+            for item in trusted_authserv_ids
+            if isinstance(item, str) and _is_header_ascii(item) and item == item.lower()
+        }
+        required = {method.casefold() for method in required_authentication_results}
+
+        for value in header_values:
+            authserv_id, version, verdicts, properties = (
+                parse_authentication_results_field(value)
+            )
+            if authserv_id is not None:
+                if authserv_id not in trusted:
+                    return False
+                if version is not None and version != "1":
+                    return False
+
+            for method in required:
+                if verdicts.get(method) != "pass":
+                    return False
+
+            if "dkim" in required:
+                header_d = properties.get("header.d")
+                if not header_d or not _domain_aligned(from_domain, header_d):
+                    return False
+
+            if "dmarc" in required:
+                header_from = properties.get("header.from")
+                if not header_from or header_from != from_domain:
+                    return False
+        return True
+    except Exception:
+        return False
 
 
 def _domain_aligned(domain: str, header_d: str) -> bool:
@@ -161,35 +281,19 @@ def verify_authenticated_origin(
         if not from_domain:
             raise ValueError("From address must include a domain")
 
-        required_cf = {method.casefold() for method in policy.required_authentication_results}
-
-        for raw_header in auth_results_headers:
-            header_text = str(raw_header).replace("\n", " ")
-            verdicts, properties = parse_authentication_results(header_text)
-
-            for method in required_cf:
-                if verdicts.get(method) != "pass":
-                    raise ValueError("required authentication method did not pass")
-
-            if "dkim" in required_cf:
-                header_d = properties.get("header.d")
-                if not header_d or not _domain_aligned(from_domain, header_d):
-                    raise ValueError(
-                        "dkim header.d is not aligned with the From domain"
-                    )
-
-            if "dmarc" in required_cf:
-                header_from = properties.get("header.from")
-                if not header_from or header_from != from_domain:
-                    # Symmetric with the dkim branch above: an absent,
-                    # blank, or unparseable header.from must fail the same
-                    # closed path as a present mismatched one. Treating
-                    # absence as "nothing to check" would make it more
-                    # permissive than a mismatch, which is the defect.
-                    raise ValueError(
-                        "dmarc header.from is missing or disagrees with "
-                        "the From domain"
-                    )
+        header_values = tuple(
+            str(raw_header).replace("\r", " ").replace("\n", " ")
+            for raw_header in auth_results_headers
+        )
+        if not authentication_results_pass(
+            header_values,
+            from_domain=from_domain,
+            required_authentication_results=policy.required_authentication_results,
+            trusted_authserv_ids=policy.trusted_authserv_ids,
+        ):
+            raise ValueError(
+                "Authentication-Results did not authenticate the From domain"
+            )
 
         return from_address
     except OriginUnauthenticated:

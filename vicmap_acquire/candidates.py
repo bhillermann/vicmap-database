@@ -13,7 +13,11 @@ from urllib.parse import unquote, urlsplit
 import html5lib
 
 from vicmap_acquire.graph import MessageMetadata
-from vicmap_acquire.origin import OriginPolicy, verify_authenticated_origin
+from vicmap_acquire.origin import (
+    DEFAULT_TRUSTED_AUTHSERV_IDS,
+    OriginPolicy,
+    verify_authenticated_origin,
+)
 
 
 _TEXT_URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s<>\"']+")
@@ -83,6 +87,7 @@ class CandidatePolicy:
     allowed_order_ids: tuple[str, ...]
     allow_order_id_mismatch: bool = False
     required_authentication_results: tuple[str, ...] = ("dkim", "dmarc", "compauth")
+    trusted_authserv_ids: tuple[str, ...] = DEFAULT_TRUSTED_AUTHSERV_IDS
 
 
 @dataclass(frozen=True)
@@ -253,6 +258,7 @@ def recognize_candidate(
     allowed_order_ids: tuple[str, ...] = (),
     allow_order_id_mismatch: bool = False,
     required_authentication_results: tuple[str, ...] = ("dkim", "dmarc", "compauth"),
+    trusted_authserv_ids: tuple[str, ...] = DEFAULT_TRUSTED_AUTHSERV_IDS,
 ) -> Candidate | None:
     """Return a candidate only after independent header, MIME, and order checks."""
 
@@ -261,6 +267,7 @@ def recognize_candidate(
         allowed_order_ids=allowed_order_ids,
         allow_order_id_mismatch=allow_order_id_mismatch,
         required_authentication_results=required_authentication_results,
+        trusted_authserv_ids=trusted_authserv_ids,
     )
     sender = metadata.sender.strip()
     if sender.casefold() not in {
@@ -289,6 +296,7 @@ def recognize_candidate(
         OriginPolicy(
             allowed_senders=candidate_policy.allowed_senders,
             required_authentication_results=candidate_policy.required_authentication_results,
+            trusted_authserv_ids=candidate_policy.trusted_authserv_ids,
         ),
     )
     links = _mime_archive_links(loaded_mime)

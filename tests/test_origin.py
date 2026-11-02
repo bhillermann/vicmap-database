@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import unittest
+from datetime import timedelta
 from email.message import EmailMessage
 
+from vicmap_acquire.candidates import CandidatePolicy
+from vicmap_acquire.inventory import InventoryPolicy
 from vicmap_acquire.origin import (
+    DEFAULT_TRUSTED_AUTHSERV_IDS,
     OriginPolicy,
     OriginUnauthenticated,
+    authentication_results_pass,
     parse_authentication_results,
+    parse_authentication_results_field,
     verify_authenticated_origin,
 )
 
@@ -20,6 +26,30 @@ AUTH_RESULTS_PASS = (
     "dmarc=pass action=none header.from=datashare.maps.vic.gov.au;"
     "compauth=pass reason=100"
 )
+
+# D-106 real header shapes (06-01-SUMMARY "Origin finding"); IPs are RFC 5737.
+_LEGACY_BODY = (
+    "spf=pass (sender IP is 192.0.2.10) smtp.mailfrom=datashare.maps.vic.gov.au; "
+    "dkim=pass (signature was verified) header.d=datashare.maps.vic.gov.au;"
+    "dmarc=pass action=none header.from=datashare.maps.vic.gov.au;"
+    "compauth=pass reason=100"
+)
+TRUSTED_REAL_SHAPE = "mx.microsoft.com 1; " + _LEGACY_BODY
+LEGACY_REAL_SHAPE = _LEGACY_BODY
+BESTGUESS_LEGACY = _LEGACY_BODY.replace("dmarc=pass", "dmarc=bestguesspass")
+
+FROM_DOMAIN = "datashare.maps.vic.gov.au"
+REQUIRED = ("dkim", "dmarc", "compauth")
+TRUSTED = ("mx.microsoft.com",)
+
+
+def _passes(*values: str, trusted: tuple[str, ...] = TRUSTED) -> bool:
+    return authentication_results_pass(
+        tuple(values),
+        from_domain=FROM_DOMAIN,
+        required_authentication_results=REQUIRED,
+        trusted_authserv_ids=trusted,
+    )
 
 
 def _policy(**overrides) -> OriginPolicy:
@@ -280,6 +310,196 @@ class HardenedOriginParserTest(unittest.TestCase):
         ):
             self.assertNotIn(marker, str(caught.exception))
             self.assertNotIn(marker, repr(caught.exception))
+
+
+class AuthservIdRegressionTest(unittest.TestCase):
+    """D-106: the RFC 8601 authserv-id prefix Exchange Online adds since 2026-09-23."""
+
+    def test_real_trusted_shape_authenticates_the_allowlisted_sender(self):
+        self.assertTrue(_passes(TRUSTED_REAL_SHAPE))
+        address = verify_authenticated_origin(
+            _mime(auth_results=TRUSTED_REAL_SHAPE), SENDER, _policy()
+        )
+        self.assertEqual(SENDER, address)
+
+    def test_legacy_shapes_still_authenticate(self):
+        self.assertTrue(_passes(LEGACY_REAL_SHAPE))
+        self.assertTrue(
+            authentication_results_pass(
+                (_auth_header(header_d=FROM_DOMAIN, header_from=FROM_DOMAIN),),
+                from_domain=FROM_DOMAIN,
+                required_authentication_results=REQUIRED,
+                trusted_authserv_ids=TRUSTED,
+            )
+        )
+        address = verify_authenticated_origin(
+            _mime(auth_results=AUTH_RESULTS_PASS), SENDER, _policy()
+        )
+        self.assertEqual(SENDER, address)
+
+    def test_bestguesspass_fails_in_both_shapes(self):
+        self.assertFalse(_passes(BESTGUESS_LEGACY))
+        self.assertFalse(
+            _passes(TRUSTED_REAL_SHAPE.replace("dmarc=pass", "dmarc=bestguesspass"))
+        )
+        with self.assertRaises(OriginUnauthenticated):
+            verify_authenticated_origin(
+                _mime(auth_results=BESTGUESS_LEGACY), SENDER, _policy()
+            )
+
+    def test_first_segment_forms_that_pass(self):
+        body = TRUSTED_REAL_SHAPE.split("; ", 1)[1]
+        for prefix in (
+            "MX.Microsoft.COM 1; ",
+            "mx.microsoft.com; ",
+            "mx.microsoft.com (comment) 1; ",
+            "mx.microsoft.com\t1; ",
+        ):
+            with self.subTest(prefix=prefix):
+                self.assertTrue(_passes(prefix + body))
+
+    def test_first_segment_forms_that_fail(self):
+        body = TRUSTED_REAL_SHAPE.split("; ", 1)[1]
+        for prefix in (
+            "mx.microsoft.com 2; ",
+            "mx.microsoft.com 01; ",
+            "mx.microsoft.com 1.0; ",
+            "mx.microsoft.com x; ",
+            "mx.microsoft.com \u0661; ",
+            "mx.microsoft.com 1 1; ",
+            "mx.microsoft.com dkim=pass; ",
+            "; ",
+        ):
+            with self.subTest(prefix=prefix):
+                self.assertFalse(_passes(prefix + body))
+
+    def test_untrusted_ids_fail_even_with_all_results_passing(self):
+        body = TRUSTED_REAL_SHAPE.split("; ", 1)[1]
+        for prefix in (
+            "evil.example 1; ",
+            "mx.microsoft.com.evil.example 1; ",
+            "mx.microsoft.co 1; ",
+            "mx.microsoft.com. 1; ",
+            '"mx.microsoft.com" 1; ',
+        ):
+            with self.subTest(prefix=prefix):
+                self.assertFalse(_passes(prefix + body))
+                with self.assertRaises(OriginUnauthenticated):
+                    verify_authenticated_origin(
+                        _mime(auth_results=prefix + body), SENDER, _policy()
+                    )
+
+    def test_non_ascii_header_text_fails(self):
+        body = TRUSTED_REAL_SHAPE.split("; ", 1)[1]
+        variants = (
+            "mx.microsoft.com 1; ".replace("s", "\u017f") + body,
+            "mx.microsoft.com\u00a01; " + body,
+            "\ufeffmx.microsoft.com 1; " + body,
+            ("mx.microsoft.com 1; " + body).replace("dkim=pass", "dkim=p\u0430ss"),
+            ("mx.microsoft.com 1; " + body).replace("dkim=pass", "dkim=pa\u017fs"),
+            LEGACY_REAL_SHAPE.replace("dkim=pass", "dkim=pa\u017fs"),
+        )
+        self.assertTrue(_passes("mx.microsoft.com 1; " + body))
+        for variant in variants:
+            with self.subTest(variant=variant):
+                self.assertFalse(_passes(variant))
+
+    def test_header_sets(self):
+        self.assertTrue(_passes(TRUSTED_REAL_SHAPE, LEGACY_REAL_SHAPE))
+        failing = TRUSTED_REAL_SHAPE.replace("dkim=pass", "dkim=fail")
+        self.assertFalse(_passes(failing, LEGACY_REAL_SHAPE))
+        self.assertFalse(_passes(LEGACY_REAL_SHAPE, failing))
+        # Resolution R1: an untrusted id fails the whole set, it is not skipped.
+        foreign = "evil.example 1; " + TRUSTED_REAL_SHAPE.split("; ", 1)[1]
+        self.assertFalse(_passes(TRUSTED_REAL_SHAPE, foreign))
+        trusted_bestguess = TRUSTED_REAL_SHAPE.replace("dmarc=pass", "dmarc=bestguesspass")
+        self.assertFalse(_passes(LEGACY_REAL_SHAPE, trusted_bestguess))
+
+    def test_empty_and_non_str_sets_fail_and_nothing_raises(self):
+        self.assertFalse(_passes())
+        self.assertFalse(
+            authentication_results_pass(
+                (TRUSTED_REAL_SHAPE, 5),
+                from_domain=FROM_DOMAIN,
+                required_authentication_results=REQUIRED,
+                trusted_authserv_ids=TRUSTED,
+            )
+        )
+        for value in ("", ";", "(", ")", "=", "a b c d", "\x00", "mx.microsoft.com 1"):
+            with self.subTest(value=value):
+                self.assertFalse(_passes(value))
+
+    def test_pinning_follows_the_configured_list(self):
+        for trusted in (("mx.example.net",), ()):
+            with self.subTest(trusted=trusted):
+                self.assertFalse(_passes(TRUSTED_REAL_SHAPE, trusted=trusted))
+                self.assertTrue(_passes(LEGACY_REAL_SHAPE, trusted=trusted))
+        self.assertTrue(
+            _passes(
+                "mx.example.net 1; " + TRUSTED_REAL_SHAPE.split("; ", 1)[1],
+                trusted=("mx.example.net",),
+            )
+        )
+
+    def test_field_parser_reports_id_and_version(self):
+        self.assertEqual(
+            ("mx.microsoft.com", "1"),
+            parse_authentication_results_field(TRUSTED_REAL_SHAPE)[:2],
+        )
+        self.assertEqual(
+            (None, None), parse_authentication_results_field(LEGACY_REAL_SHAPE)[:2]
+        )
+        self.assertEqual(
+            parse_authentication_results(TRUSTED_REAL_SHAPE),
+            parse_authentication_results(LEGACY_REAL_SHAPE),
+        )
+
+
+class TrustedAuthservPolicyTest(unittest.TestCase):
+    def test_every_policy_defaults_to_the_closed_trusted_list(self):
+        self.assertEqual(("mx.microsoft.com",), DEFAULT_TRUSTED_AUTHSERV_IDS)
+        origin = OriginPolicy(
+            allowed_senders=(SENDER,),
+            required_authentication_results=REQUIRED,
+        )
+        candidate = CandidatePolicy(allowed_senders=(SENDER,), allowed_order_ids=())
+        inventory = InventoryPolicy(
+            allowed_senders=(SENDER,),
+            required_authentication_results=REQUIRED,
+            allow_order_id_mismatch=False,
+            expiry_margin=timedelta(0),
+        )
+        for policy in (origin, candidate, inventory):
+            with self.subTest(policy=type(policy).__name__):
+                self.assertEqual(
+                    DEFAULT_TRUSTED_AUTHSERV_IDS, policy.trusted_authserv_ids
+                )
+
+    def test_origin_policy_pins_the_id_in_verify_authenticated_origin(self):
+        mime = _mime(auth_results=TRUSTED_REAL_SHAPE)
+        self.assertEqual(SENDER, verify_authenticated_origin(mime, SENDER, _policy()))
+        for trusted in (("mx.example.net",), ()):
+            with self.subTest(trusted=trusted):
+                with self.assertRaises(OriginUnauthenticated):
+                    verify_authenticated_origin(
+                        mime, SENDER, _policy(trusted_authserv_ids=trusted)
+                    )
+        legacy_mime = _mime(auth_results=LEGACY_REAL_SHAPE)
+        self.assertEqual(
+            SENDER,
+            verify_authenticated_origin(
+                legacy_mime, SENDER, _policy(trusted_authserv_ids=("mx.example.net",))
+            ),
+        )
+
+    def test_injected_trusted_header_cannot_rescue_a_failing_legacy_one(self):
+        failing_legacy = BESTGUESS_LEGACY
+        with self.assertRaises(OriginUnauthenticated):
+            verify_authenticated_origin(
+                _mime(auth_results=(failing_legacy, TRUSTED_REAL_SHAPE)),
+                SENDER,
+                _policy(),
+            )
 
 
 if __name__ == "__main__":
