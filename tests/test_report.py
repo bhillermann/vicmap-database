@@ -490,5 +490,242 @@ class ReportDeterminismTest(unittest.TestCase):
         self.assertEqual(sorted(received), received)
 
 
+class ReportRedactionTest(unittest.TestCase):
+    def _write_text(self, result: InventoryResult) -> bytes:
+        with tempfile.TemporaryDirectory() as root:
+            path = report.write_inventory_report(
+                Path(root) / "reports", _assemble(result), reference_time=REFERENCE_TIME
+            )
+            return path.read_bytes()
+
+    def test_canary_ids_and_local_parts_never_reach_the_bytes(self):
+        canary_id = "CANARY-ID-" + uuid.uuid4().hex
+        r = REFERENCE_TIME
+        sender = "canarylocalpart@datashare.maps.vic.gov.au"
+        ref = _ref(canary_id, r - timedelta(days=2), sender)
+        other = MessageRef(
+            "CANARY-ID-" + uuid.uuid4().hex, r - timedelta(days=3), sender
+        )
+        order = _order(
+            "AAA111",
+            OrderStatus.EXPIRED,
+            selected=ref,
+            link_expires_at=None,
+            evidence_message=ref,
+            anomalies=(MessageNote(InventoryNote.LINK_EXPIRY_UNPARSEABLE, ref),),
+        )
+        info = (
+            InformationalReference("BBB222", InventoryNote.UNTRUSTED_SENDER, other),
+        )
+        data = self._write_text(_Fixture().result(orders=(order,), informational=info))
+        self.assertNotIn(b"CANARY-ID-", data)
+        self.assertNotIn(b"canarylocalpart", data)
+        self.assertNotIn(b"http", data)
+        self.assertTrue(data.isascii())
+
+    def test_fixture_report_is_pure_ascii_without_urls_or_raw_ids(self):
+        data = self._write_text(_Fixture().result())
+        self.assertTrue(data.isascii())
+        for forbidden in (b"graph-id-", b"http", b"Your DataShare", b"amazonaws"):
+            self.assertNotIn(forbidden, data)
+
+    def test_fingerprints_are_exact_length_lowercase_hex(self):
+        doc = _assemble(_Fixture().result())
+        texts = json.dumps(doc)
+        found = 0
+        for row in doc["informational"]:
+            evidence._require_fingerprint(row["message_fingerprint"], HEX_CHARS)
+            found += 1
+        for action in doc["operator_actions"]:
+            evidence._require_fingerprint(action["evidence_message_fingerprint"], HEX_CHARS)
+            found += 1
+        self.assertGreater(found, 0)
+        self.assertNotIn("graph-id", texts)
+
+    def test_sender_rendering(self):
+        trusted = "noreply@datashare.maps.vic.gov.au"
+        self.assertEqual(evidence.mask_sender(trusted), report._render_sender(f"  {trusted}  "))
+        self.assertEqual(
+            "x*@example.com", report._render_sender("x@Example.COM")
+        )
+        bad_domain_long_s = "noreply@datashare.maps.vic.gov.au".replace("s", "ſ", 1)
+        for value in (
+            bad_domain_long_s,
+            "x@exаmple.com",
+            "x@example.com‮",
+            "",
+            "   ",
+            "no-at-sign",
+            "a@b@c",
+            "a b@example.com",
+            "x@EXAMPLE.COM.",
+            "x@localhost",
+            "@example.com",
+            None,
+            b"x@example.com",
+        ):
+            with self.subTest(value=value):
+                self.assertEqual("unrenderable_sender", report._render_sender(value))
+
+    def test_unrenderable_sender_lands_in_the_report_as_the_literal(self):
+        r = REFERENCE_TIME
+        spoof = _ref("SPOOF", r - timedelta(days=2), "noreply@datashare.maps.vic.gov.aſ")
+        info = (InformationalReference("AAA111", InventoryNote.UNTRUSTED_SENDER, spoof),)
+        doc = _assemble(_Fixture().result(orders=(), informational=info))
+        self.assertEqual("unrenderable_sender", doc["informational"][0]["sender"])
+
+    def test_unsafe_order_id_aborts_assembly(self):
+        fx = _Fixture()
+        bad = _order(
+            "AB-12",
+            OrderStatus.DOWNLOADABLE,
+            selected=fx.down,
+            link_expires_at=fx.down.received_datetime_utc + timedelta(days=7),
+            evidence_message=fx.down,
+        )
+        with self.assertRaises(ValueError):
+            _assemble(fx.result(orders=(bad,)))
+        info = (InformationalReference("AB 12", InventoryNote.UNTRUSTED_SENDER, fx.down),)
+        with self.assertRaises(ValueError):
+            _assemble(fx.result(orders=(), informational=info))
+
+    def test_naive_timestamp_aborts_assembly(self):
+        fx = _Fixture()
+        naive = MessageRef("graph-id-NAIVE", datetime(2026, 11, 1), TRUSTED_SENDER)
+        bad = _order(
+            "AAA111",
+            OrderStatus.NO_READY_NOTIFICATION,
+            selected=None,
+            link_expires_at=None,
+            evidence_message=naive,
+        )
+        with self.assertRaises(ValueError):
+            _assemble(fx.result(orders=(bad,)))
+
+    def test_non_ascii_content_is_refused_at_write_time(self):
+        with tempfile.TemporaryDirectory() as root:
+            reports = Path(root) / "reports"
+            with self.assertRaises(report.InventoryReportWriteFailed):
+                report.write_inventory_report(
+                    reports, {"x": "café"}, reference_time=REFERENCE_TIME
+                )
+            # Refused before any filesystem change.
+            self.assertFalse(reports.exists())
+
+
+class ReportWriteTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "reports"
+        self.doc = _assemble(_Fixture().result())
+        self.later = REFERENCE_TIME + timedelta(hours=1)
+
+    def _snapshot(self, directory: Path) -> dict[str, bytes]:
+        return {
+            str(path.relative_to(directory)): path.read_bytes()
+            for path in sorted(directory.rglob("*"))
+            if path.is_file()
+        }
+
+    def test_successful_write_creates_one_file_and_nothing_else(self):
+        path = report.write_inventory_report(
+            self.root, self.doc, reference_time=REFERENCE_TIME
+        )
+        self.assertEqual("inventory.json", path.name)
+        self.assertEqual(
+            report.report_directory_name(REFERENCE_TIME), path.parent.name
+        )
+        self.assertEqual(["inventory.json"], [p.name for p in path.parent.iterdir()])
+        self.assertEqual(self.doc, json.loads(path.read_text("utf-8")))
+
+    def test_report_root_that_is_a_regular_file_fails_closed(self):
+        self.root.parent.mkdir(parents=True, exist_ok=True)
+        self.root.write_text("not a directory")
+        with self.assertRaises(report.InventoryReportWriteFailed):
+            report.write_inventory_report(
+                self.root, self.doc, reference_time=REFERENCE_TIME
+            )
+        self.assertEqual("not a directory", self.root.read_text())
+
+    def test_failed_replace_leaves_no_temp_file_and_removes_the_new_directory(self):
+        with mock.patch("vicmap_acquire.report.os.replace", side_effect=OSError("boom")):
+            with self.assertRaises(report.InventoryReportWriteFailed) as caught:
+                report.write_inventory_report(
+                    self.root, self.doc, reference_time=REFERENCE_TIME
+                )
+        self.assertEqual("inventory_report_write_failed", str(caught.exception))
+        self.assertEqual([], list(self.root.iterdir()))
+
+    def test_existing_timestamp_directory_is_left_unmodified(self):
+        directory = self.root / report.report_directory_name(REFERENCE_TIME)
+        directory.mkdir(parents=True)
+        sentinel = directory / "sentinel.txt"
+        sentinel.write_text("keep me")
+        with self.assertRaises(report.InventoryReportWriteFailed):
+            report.write_inventory_report(
+                self.root, self.doc, reference_time=REFERENCE_TIME
+            )
+        self.assertEqual("keep me", sentinel.read_text())
+        self.assertEqual(["sentinel.txt"], [p.name for p in directory.iterdir()])
+
+    def test_earlier_report_survives_later_success_and_later_failure(self):
+        first = report.write_inventory_report(
+            self.root, self.doc, reference_time=REFERENCE_TIME
+        )
+        before = self._snapshot(first.parent)
+        report.write_inventory_report(self.root, self.doc, reference_time=self.later)
+        self.assertEqual(before, self._snapshot(first.parent))
+        with mock.patch("vicmap_acquire.report.os.replace", side_effect=OSError("boom")):
+            with self.assertRaises(report.InventoryReportWriteFailed):
+                report.write_inventory_report(
+                    self.root,
+                    self.doc,
+                    reference_time=self.later + timedelta(hours=1),
+                )
+        self.assertEqual(before, self._snapshot(first.parent))
+        self.assertEqual(2, len(list(self.root.iterdir())))
+
+    def test_failed_temp_write_cleans_up(self):
+        real = tempfile.NamedTemporaryFile
+
+        def failing(*args, **kwargs):
+            handle = real(*args, **kwargs)
+            handle.write = mock.Mock(side_effect=OSError("disk full"))
+            return handle
+
+        with mock.patch("vicmap_acquire.report.tempfile.NamedTemporaryFile", failing):
+            with self.assertRaises(report.InventoryReportWriteFailed):
+                report.write_inventory_report(
+                    self.root, self.doc, reference_time=REFERENCE_TIME
+                )
+        self.assertEqual([], list(self.root.iterdir()))
+
+    def test_keyboard_interrupt_propagates_and_leaves_no_temp_file(self):
+        real = tempfile.NamedTemporaryFile
+
+        def interrupting(*args, **kwargs):
+            handle = real(*args, **kwargs)
+            handle.write = mock.Mock(side_effect=KeyboardInterrupt())
+            return handle
+
+        with mock.patch("vicmap_acquire.report.tempfile.NamedTemporaryFile", interrupting):
+            with self.assertRaises(KeyboardInterrupt):
+                report.write_inventory_report(
+                    self.root, self.doc, reference_time=REFERENCE_TIME
+                )
+        leftovers = [p for p in self.root.rglob("*") if p.is_file()]
+        self.assertEqual([], leftovers)
+
+    def test_no_inventory_json_after_failure(self):
+        with mock.patch("vicmap_acquire.report.os.replace", side_effect=OSError("boom")):
+            with self.assertRaises(report.InventoryReportWriteFailed):
+                report.write_inventory_report(
+                    self.root, self.doc, reference_time=REFERENCE_TIME
+                )
+        self.assertEqual([], [p for p in self.root.rglob("inventory.json")])
+        self.assertEqual([], [p for p in self.root.rglob(".inventory.*.json.tmp")])
+
+
 if __name__ == "__main__":
     unittest.main()
