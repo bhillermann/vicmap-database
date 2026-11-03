@@ -5,16 +5,16 @@ milestone_name: Load All Layers
 current_phase: 06
 current_phase_name: Inbox Inventory, Classification and Report
 status: executing
-stopped_at: Completed 06-04-PLAN.md
-last_updated: "2026-11-03T23:30:32.872Z"
+stopped_at: Completed 06-05-PLAN.md
+last_updated: "2026-11-03T23:38:37.699Z"
 last_activity: 2026-11-02
 last_activity_desc: Phase 06 execution resumed (wave continue)
-state_head: 068fecd8158311b978755848609ad6972e590888
+state_head: 45d69a82071fafbc56be73f637ddd50a31fbfa78
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 7
-  completed_plans: 5
+  completed_plans: 6
   percent: 0
 ---
 
@@ -54,8 +54,8 @@ Progress: [░░░░░░░░░░] 0%
 
 ## Session
 
-**Last session:** 2026-11-03T23:30:32.843Z
-**Stopped at:** Completed 06-04-PLAN.md
+**Last session:** 2026-11-03T23:38:37.655Z
+**Stopped at:** Completed 06-05-PLAN.md
 **Resume file:** None
 
 Next: /gsd-plan-phase 6
@@ -103,6 +103,7 @@ Next: /gsd-plan-phase 6
 | Phase 06 P07 | 25min | 3 tasks | 9 files |
 | Phase 06 P03 | 15min | 3 tasks | 10 files |
 | Phase 06 P04 | 15min | 2 tasks | 2 files |
+| Phase 06 P05 | 20min | 2 tasks | 2 files |
 
 ## Decisions
 
@@ -206,6 +207,8 @@ Next: /gsd-plan-phase 6
 - [Phase 06]: Phase 06 P03: a link query that is not a well-formed SigV4 query fails closed (None, expired with link_expiry_unparseable); signed parameters only tighten the D-107 window
 - [Phase 06]: 06-04: a DOWNLOADABLE order with no estimated expiry raises ValueError in the report instead of rendering not_applicable
 - [Phase 06]: 06-04: write_inventory_report refuses non-ASCII canonical JSON and removes only the directory it created, also on KeyboardInterrupt
+- [Phase 06]: 06-05: only usable ready messages compete with order-issue messages for the latest event; a malformed newer ready message stays in anomalies
+- [Phase 06]: 06-05: allow_order_id_mismatch true makes a mismatched ready message usable under the subject ID and records an order_id_mismatch note; false makes it unusable
 
 ### Pending Todos
 
