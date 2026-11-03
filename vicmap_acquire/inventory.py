@@ -28,10 +28,10 @@ link's query could not be read and the order is reported ``expired`` with a
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 from vicmap_acquire.candidates import CandidateFailure, _mime_archive_links
 from vicmap_acquire.expiry import estimated_link_expiry, link_is_downloadable
@@ -205,11 +205,7 @@ def run_inventory(
 
     messages_scanned = 0
     informational: list[InformationalReference] = []
-    # order_id -> [(message, usable, unusable_note, expires_at), ...]
-    ready_by_order: dict[str, list[tuple[MessageRef, bool, InventoryNote | None, datetime | None]]] = {}
-    confirmation_counts: dict[str, int] = {}
-    order_issue_counts: dict[str, int] = {}
-
+    accumulators: dict[str, _OrderAccumulator] = {}
     seen: dict[str, "MessageMetadata"] = {}
 
     for metadata in graph.iter_message_metadata(INVENTORY_CUTOFF_UTC):
@@ -274,108 +270,23 @@ def run_inventory(
             received_datetime_utc=metadata.received_datetime_utc,
             sender=authenticated_sender,
         )
+        accumulator = accumulators.setdefault(match.order_id, _OrderAccumulator())
 
-        if match.kind == MessageKind.READY:
-            usable = True
-            note: InventoryNote | None = None
-            expires_at: datetime | None = None
-            try:
-                links = _mime_archive_links(mime)
-            except CandidateFailure:
-                usable = False
-                note = InventoryNote.CANDIDATE_AMBIGUOUS
-            else:
-                if len(links) != 1:
-                    usable = False
-                    note = InventoryNote.CANDIDATE_AMBIGUOUS
-                else:
-                    url, filename_order_id = links[0]
-                    if filename_order_id != match.order_id:
-                        # Plan 06-05 adds the allow_order_id_mismatch
-                        # tolerance; this plan always treats a mismatch as
-                        # unusable.
-                        usable = False
-                        note = InventoryNote.ORDER_ID_MISMATCH
-                    else:
-                        # D-107: age-based estimate; the URL is dropped
-                        # straight after and never stored or reported.
-                        expires_at = estimated_link_expiry(
-                            metadata.received_datetime_utc,
-                            url,
-                            retention=policy.link_retention,
-                        )
-            ready_by_order.setdefault(match.order_id, []).append(
-                (message_ref, usable, note, expires_at)
-            )
-        elif match.kind == MessageKind.CONFIRMATION:
-            confirmation_counts[match.order_id] = (
-                confirmation_counts.get(match.order_id, 0) + 1
-            )
+        if match.kind == MessageKind.CONFIRMATION:
+            accumulator.confirmations.append(message_ref)
         elif match.kind == MessageKind.ORDER_ISSUE:
-            order_issue_counts[match.order_id] = (
-                order_issue_counts.get(match.order_id, 0) + 1
-            )
-
-    orders: list[OrderInventory] = []
-    for order_id, entries in ready_by_order.items():
-        usable_entries = [entry for entry in entries if entry[1]]
-        unusable_entries = [entry for entry in entries if not entry[1]]
-
-        anomalies = [
-            MessageNote(note=entry[2], message=entry[0]) for entry in unusable_entries
-        ]
-
-        evidence_message = max((entry[0] for entry in entries), key=_selection_key)
-
-        if usable_entries:
-            selected_entry = max(usable_entries, key=lambda entry: _selection_key(entry[0]))
-            selected_message, _, _, expires_at = selected_entry
-            fallback_used = any(
-                _selection_key(entry[0]) > _selection_key(selected_message)
-                for entry in unusable_entries
-            )
-            if expires_at is None:
-                status = OrderStatus.EXPIRED
-                anomalies.append(
-                    MessageNote(
-                        note=InventoryNote.LINK_EXPIRY_UNPARSEABLE,
-                        message=selected_message,
-                    )
+            accumulator.issues.append(message_ref)
+        elif match.kind == MessageKind.READY:
+            accumulator.ready.append(
+                _classify_ready(
+                    mime, message_ref, match.order_id, policy, accumulator.notes
                 )
-            elif link_is_downloadable(
-                expires_at, reference_time=reference_time, margin=policy.expiry_margin
-            ):
-                status = OrderStatus.DOWNLOADABLE
-            else:
-                status = OrderStatus.EXPIRED
-            link_expires_at = expires_at
-        else:
-            # D-97: no valid ready email remains -- folds into
-            # no_ready_notification with the unusable messages listed as
-            # anomalies, never a fifth status.
-            selected_message = None
-            status = OrderStatus.NO_READY_NOTIFICATION
-            fallback_used = False
-            link_expires_at = None
-
-        anomalies.sort(key=lambda note: _selection_key(note.message))
-
-        orders.append(
-            OrderInventory(
-                order_id=order_id,
-                status=status,
-                selected_message=selected_message,
-                link_expires_at=link_expires_at,
-                fallback_used=fallback_used,
-                anomalies=tuple(anomalies),
-                notes=(),
-                ready_count=len(entries),
-                confirmation_count=confirmation_counts.get(order_id, 0),
-                order_issue_count=order_issue_counts.get(order_id, 0),
-                evidence_message=evidence_message,
             )
-        )
 
+    orders = [
+        _classify_order(order_id, accumulator, policy, reference_time)
+        for order_id, accumulator in accumulators.items()
+    ]
     orders.sort(key=lambda order: order.order_id)
     informational.sort(
         key=lambda reference: (
@@ -392,4 +303,145 @@ def run_inventory(
         messages_scanned=messages_scanned,
         orders=tuple(orders),
         informational=tuple(informational),
+    )
+
+
+class _ReadyEntry(NamedTuple):
+    message: MessageRef
+    usable: bool
+    note: InventoryNote | None
+    expires_at: datetime | None
+
+
+@dataclass
+class _OrderAccumulator:
+    """Authenticated messages of one order, by kind. Internal, never reported."""
+
+    ready: list[_ReadyEntry] = field(default_factory=list)
+    confirmations: list[MessageRef] = field(default_factory=list)
+    issues: list[MessageRef] = field(default_factory=list)
+    notes: list[MessageNote] = field(default_factory=list)
+
+
+def _classify_ready(
+    mime: bytes,
+    message_ref: MessageRef,
+    order_id: str,
+    policy: InventoryPolicy,
+    order_notes: list[MessageNote],
+) -> _ReadyEntry:
+    """Judge one authenticated ready message (D-97, D-99, D-107, D-108).
+
+    A message is unusable, never fatal, when it has no link, several links, an
+    unreadable body, or (with the shared mismatch flag off) a filename that
+    names another order. A Safe Links wrapper has no ``Order_<ID>.zip`` path,
+    so it falls into the zero-link case and is never unwrapped (D-108).
+    """
+
+    try:
+        links = _mime_archive_links(mime)
+    except CandidateFailure:
+        return _ReadyEntry(message_ref, False, InventoryNote.CANDIDATE_AMBIGUOUS, None)
+    if len(links) != 1:
+        return _ReadyEntry(message_ref, False, InventoryNote.CANDIDATE_AMBIGUOUS, None)
+
+    url, filename_order_id = links[0]
+    if filename_order_id != order_id:
+        if not policy.allow_order_id_mismatch:
+            return _ReadyEntry(message_ref, False, InventoryNote.ORDER_ID_MISMATCH, None)
+        # D-99: tolerated, but never silent (Research Pitfall 5).
+        order_notes.append(MessageNote(InventoryNote.ORDER_ID_MISMATCH, message_ref))
+
+    # D-107: age-based estimate; the URL is dropped straight after and never
+    # stored or reported.
+    expires_at = estimated_link_expiry(
+        message_ref.received_datetime_utc, url, retention=policy.link_retention
+    )
+    return _ReadyEntry(message_ref, True, None, expires_at)
+
+
+def _classify_order(
+    order_id: str,
+    accumulator: _OrderAccumulator,
+    policy: InventoryPolicy,
+    reference_time: datetime,
+) -> OrderInventory:
+    """Classify one order from its own authenticated messages only.
+
+    Selection is per order and never a maximum across orders (INV-03). D-94:
+    the newest usable ready message competes with the newest order-issue
+    message, and the later event wins. An unusable ready message never wins,
+    because it cannot be acted on; it stays listed in ``anomalies``.
+    """
+
+    usable = [entry for entry in accumulator.ready if entry.usable]
+    unusable = [entry for entry in accumulator.ready if not entry.usable]
+
+    anomalies = [MessageNote(entry.note, entry.message) for entry in unusable]
+    notes = list(accumulator.notes)
+
+    newest_ready = (
+        max(usable, key=lambda entry: _selection_key(entry.message)) if usable else None
+    )
+    newest_issue = (
+        max(accumulator.issues, key=_selection_key) if accumulator.issues else None
+    )
+
+    selected_message: MessageRef | None
+    link_expires_at: datetime | None = None
+    fallback_used = False
+
+    if newest_ready is not None and (
+        newest_issue is None
+        or _selection_key(newest_ready.message) > _selection_key(newest_issue)
+    ):
+        selected_message = newest_ready.message
+        link_expires_at = newest_ready.expires_at
+        fallback_used = any(
+            _selection_key(entry.message) > _selection_key(selected_message)
+            for entry in unusable
+        )
+        if link_expires_at is None:
+            status = OrderStatus.EXPIRED
+            anomalies.append(
+                MessageNote(InventoryNote.LINK_EXPIRY_UNPARSEABLE, selected_message)
+            )
+        elif link_is_downloadable(
+            link_expires_at, reference_time=reference_time, margin=policy.expiry_margin
+        ):
+            status = OrderStatus.DOWNLOADABLE
+        else:
+            status = OrderStatus.EXPIRED
+        for issue in accumulator.issues:
+            notes.append(MessageNote(InventoryNote.EARLIER_ORDER_ISSUE, issue))
+    elif newest_issue is not None:
+        status = OrderStatus.ORDER_ISSUE
+        selected_message = newest_issue
+    else:
+        # D-97: no usable ready email remains -- folds into
+        # no_ready_notification with the unusable messages listed as
+        # anomalies, never a fifth status.
+        status = OrderStatus.NO_READY_NOTIFICATION
+        selected_message = None
+
+    every_message = (
+        [entry.message for entry in accumulator.ready]
+        + accumulator.confirmations
+        + accumulator.issues
+    )
+    anomalies.sort(key=lambda note: (_selection_key(note.message), note.note.value))
+    notes.sort(key=lambda note: (_selection_key(note.message), note.note.value))
+
+    return OrderInventory(
+        order_id=order_id,
+        status=status,
+        selected_message=selected_message,
+        link_expires_at=link_expires_at,
+        fallback_used=fallback_used,
+        anomalies=tuple(anomalies),
+        notes=tuple(notes),
+        ready_count=len(accumulator.ready),
+        confirmation_count=len(accumulator.confirmations),
+        order_issue_count=len(accumulator.issues),
+        evidence_message=max(every_message, key=_selection_key),
     )

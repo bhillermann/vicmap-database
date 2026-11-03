@@ -19,6 +19,7 @@ from vicmap_acquire.inventory import (
     InventoryNote,
     InventoryPolicy,
     InventoryResult,
+    MessageNote,
     MessageRef,
     OperatorAction,
     OrderInventory,
@@ -55,7 +56,7 @@ OTHER_AUTHSERV_AUTH = "evil.example.net 1; " + _BODY
 REFERENCE_TIME = datetime(2026, 11, 4, 0, 0, tzinfo=timezone.utc)
 MARGIN = timedelta(hours=1)
 RETENTION = timedelta(days=7)
-T0 = datetime(2026, 10, 25, 9, 0, tzinfo=timezone.utc)
+T0 = datetime(2026, 11, 2, 0, 0, tzinfo=timezone.utc)
 
 
 def at(minutes: int) -> datetime:
@@ -439,6 +440,473 @@ class DuplicateMessageTest(unittest.TestCase):
         other = ready("dup-1", "AAA111", at(10), sender=UNTRUSTED_SENDER)
         with self.assertRaises(GraphScanFailed):
             scan([one, other])
+
+
+def downloadable_order(order_id, selected, **overrides) -> OrderInventory:
+    values = dict(
+        order_id=order_id,
+        status=OrderStatus.DOWNLOADABLE,
+        selected_message=selected,
+        link_expires_at=selected.received_datetime_utc + RETENTION,
+        fallback_used=False,
+        anomalies=(),
+        notes=(),
+        ready_count=1,
+        confirmation_count=0,
+        order_issue_count=0,
+        evidence_message=selected,
+    )
+    values.update(overrides)
+    return OrderInventory(**values)
+
+
+class PerOrderSelectionTest(unittest.TestCase):
+    def test_each_order_selects_its_own_newest_ready_message(self):
+        result, _ = scan(
+            [
+                ready("a-old", "AAA111", at(10)),
+                ready("a-new", "AAA111", at(30)),
+                ready("a-mid", "AAA111", at(20)),
+                ready("b-new", "BBB222", at(500)),
+                ready("c-1", "CCC333", at(5)),
+            ]
+        )
+        orders = order_map(result)
+        self.assertEqual("a-new", orders["AAA111"].selected_message.graph_message_id)
+        self.assertEqual(3, orders["AAA111"].ready_count)
+        # BBB222's message is newer than every AAA111 message; AAA111 still
+        # selects its own newest, never a global maximum.
+        self.assertEqual("b-new", orders["BBB222"].selected_message.graph_message_id)
+        self.assertEqual("c-1", orders["CCC333"].selected_message.graph_message_id)
+
+    def test_equal_received_time_is_broken_by_the_greater_message_id(self):
+        for first, second in (("msg-a", "msg-b"), ("msg-b", "msg-a")):
+            with self.subTest(order=(first, second)):
+                result, _ = scan(
+                    [ready(first, "AAA111", at(10)), ready(second, "AAA111", at(10))]
+                )
+                self.assertEqual(
+                    "msg-b",
+                    order_map(result)["AAA111"].selected_message.graph_message_id,
+                )
+
+    def test_scan_order_never_changes_the_result(self):
+        inbox = [
+            ready("a-1", "AAA111", at(10)),
+            ready("a-2", "AAA111", at(10)),
+            ready("a-3", "AAA111", at(40), url=_unsigned_url("AAA111", name_id="OTHER1")),
+            ready("b-1", "BBB222", at(20)),
+            ready("b-2", "BBB222", at(25), url=""),
+            msg("b-3", ORDER_ISSUE.format(order_id="BBB222"), at(22)),
+            msg("c-1", CONFIRMATION.format(order_id="CCC333"), at(30)),
+            msg("c-2", CONFIRMATION.format(order_id="CCC333"), at(30)),
+            ready("d-1", "DDD444", at(50)),
+            ready("d-bad", "DDD444", at(60), auth=DKIM_FAIL_AUTH),
+            msg("u-1", DEECA.format(first="AAA111", second="EEE555"), at(70), sender=UNTRUSTED_SENDER),
+            msg("u-2", READY.format(order_id="FFF666"), at(71), sender=UNTRUSTED_SENDER),
+        ]
+        self.assertEqual(12, len(inbox))
+        expected, _ = scan(inbox)
+        self.assertEqual(4, len(expected.orders))
+        rng = random.Random(20260930)
+        for _ in range(10):
+            shuffled = inbox[:]
+            rng.shuffle(shuffled)
+            result, _ = scan(shuffled)
+            self.assertEqual(expected, result)
+
+    def test_order_with_only_untrusted_or_failed_mail_has_no_row(self):
+        result, _ = scan(
+            [
+                ready("x-1", "XXX111", at(1), auth=DKIM_FAIL_AUTH),
+                ready("y-1", "YYY222", at(2), sender=UNTRUSTED_SENDER),
+            ]
+        )
+        self.assertEqual((), result.orders)
+        self.assertEqual(2, len(result.informational))
+
+
+class ClassificationRulesTest(unittest.TestCase):
+    def test_confirmation_only_order_is_no_ready_notification(self):
+        result, _ = scan(
+            [
+                msg("c-1", CONFIRMATION.format(order_id="E5H4XZ"), at(10)),
+                msg("c-2", CONFIRMATION.format(order_id="E5H4XZ"), at(20)),
+            ]
+        )
+        newest = ref("c-2", at(20))
+        expected = OrderInventory(
+            order_id="E5H4XZ",
+            status=OrderStatus.NO_READY_NOTIFICATION,
+            selected_message=None,
+            link_expires_at=None,
+            fallback_used=False,
+            anomalies=(),
+            notes=(),
+            ready_count=0,
+            confirmation_count=2,
+            order_issue_count=0,
+            evidence_message=newest,
+        )
+        self.assertEqual((expected,), result.orders)
+        self.assertEqual(
+            ((OperatorAction.FOLLOW_UP_NO_READY_NOTIFICATION, newest),),
+            required_actions(expected),
+        )
+
+    def test_confirmation_never_becomes_a_delivery_even_beside_a_ready_message(self):
+        result, _ = scan(
+            [
+                ready("r-1", "AAA111", at(10)),
+                msg("c-1", CONFIRMATION.format(order_id="AAA111"), at(50)),
+            ]
+        )
+        order = order_map(result)["AAA111"]
+        self.assertEqual("r-1", order.selected_message.graph_message_id)
+        self.assertEqual(1, order.ready_count)
+        self.assertEqual(1, order.confirmation_count)
+        self.assertEqual(ref("c-1", at(50)), order.evidence_message)
+
+    def test_hash_format_ready_subject_is_a_delivery(self):
+        result, _ = scan([ready("h-1", "HASH01", at(10), subject=READY_HASH.format(order_id="HASH01"))])
+        self.assertEqual(OrderStatus.DOWNLOADABLE, order_map(result)["HASH01"].status)
+
+    def test_issue_newer_than_ready_wins(self):
+        result, _ = scan(
+            [
+                ready("r-1", "AAA111", at(20)),
+                msg("i-1", ORDER_ISSUE.format(order_id="AAA111"), at(30)),
+            ]
+        )
+        issue = ref("i-1", at(30))
+        expected = OrderInventory(
+            order_id="AAA111",
+            status=OrderStatus.ORDER_ISSUE,
+            selected_message=issue,
+            link_expires_at=None,
+            fallback_used=False,
+            anomalies=(),
+            notes=(),
+            ready_count=1,
+            confirmation_count=0,
+            order_issue_count=1,
+            evidence_message=issue,
+        )
+        self.assertEqual((expected,), result.orders)
+        self.assertEqual(((OperatorAction.REVIEW_ORDER_ISSUE, issue),), required_actions(expected))
+
+    def test_ready_newer_than_issue_wins_and_notes_the_earlier_issue(self):
+        result, _ = scan(
+            [
+                msg("i-1", ORDER_ISSUE.format(order_id="AAA111"), at(20)),
+                ready("r-1", "AAA111", at(30)),
+            ]
+        )
+        selected = ref("r-1", at(30))
+        expected = downloadable_order(
+            "AAA111",
+            selected,
+            notes=(MessageNote(InventoryNote.EARLIER_ORDER_ISSUE, ref("i-1", at(20))),),
+            order_issue_count=1,
+        )
+        self.assertEqual((expected,), result.orders)
+        self.assertEqual((), required_actions(expected))
+
+    def test_malformed_newer_ready_cannot_beat_an_issue(self):
+        result, _ = scan(
+            [
+                ready("r-ok", "AAA111", at(10)),
+                msg("i-1", ORDER_ISSUE.format(order_id="AAA111"), at(20)),
+                ready("r-bad", "AAA111", at(30), url=""),
+            ]
+        )
+        issue = ref("i-1", at(20))
+        bad = ref("r-bad", at(30))
+        expected = OrderInventory(
+            order_id="AAA111",
+            status=OrderStatus.ORDER_ISSUE,
+            selected_message=issue,
+            link_expires_at=None,
+            fallback_used=False,
+            anomalies=(MessageNote(InventoryNote.CANDIDATE_AMBIGUOUS, bad),),
+            notes=(),
+            ready_count=2,
+            confirmation_count=0,
+            order_issue_count=1,
+            evidence_message=bad,
+        )
+        self.assertEqual((expected,), result.orders)
+        self.assertEqual(
+            (
+                (OperatorAction.REVIEW_ORDER_ISSUE, issue),
+                (OperatorAction.REVIEW_READY_MESSAGE_ANOMALY, bad),
+            ),
+            required_actions(expected),
+        )
+
+    def test_equal_time_issue_and_ready_are_ordered_by_message_id(self):
+        issue_wins, _ = scan(
+            [
+                ready("msg-a", "AAA111", at(10)),
+                msg("msg-z", ORDER_ISSUE.format(order_id="AAA111"), at(10)),
+            ]
+        )
+        self.assertEqual(OrderStatus.ORDER_ISSUE, order_map(issue_wins)["AAA111"].status)
+        ready_wins, _ = scan(
+            [
+                ready("msg-z", "AAA111", at(10)),
+                msg("msg-a", ORDER_ISSUE.format(order_id="AAA111"), at(10)),
+            ]
+        )
+        self.assertEqual(OrderStatus.DOWNLOADABLE, order_map(ready_wins)["AAA111"].status)
+
+    def test_mismatch_policy_true_selects_the_message_and_notes_the_mismatch(self):
+        mismatched = ready(
+            "r-1", "AAA111", at(10), url=_unsigned_url("AAA111", name_id="ZZZ999")
+        )
+        strict, _ = scan([mismatched])
+        self.assertEqual(
+            OrderStatus.NO_READY_NOTIFICATION, order_map(strict)["AAA111"].status
+        )
+        tolerant, _ = scan([mismatched], allow_order_id_mismatch=True)
+        selected = ref("r-1", at(10))
+        expected = downloadable_order(
+            "AAA111",
+            selected,
+            notes=(MessageNote(InventoryNote.ORDER_ID_MISMATCH, selected),),
+        )
+        self.assertEqual((expected,), tolerant.orders)
+        self.assertNotIn("ZZZ999", order_map(tolerant))
+
+    def test_unreadable_signed_query_fails_closed_even_with_zero_margin(self):
+        url = _unsigned_url("AAA111") + "?X-Amz-Date=20261103T000000Z"
+        result, _ = scan([ready("r-1", "AAA111", at(10), url=url)], expiry_margin=timedelta(0))
+        selected = ref("r-1", at(10))
+        expected = OrderInventory(
+            order_id="AAA111",
+            status=OrderStatus.EXPIRED,
+            selected_message=selected,
+            link_expires_at=None,
+            fallback_used=False,
+            anomalies=(MessageNote(InventoryNote.LINK_EXPIRY_UNPARSEABLE, selected),),
+            notes=(),
+            ready_count=1,
+            confirmation_count=0,
+            order_issue_count=0,
+            evidence_message=selected,
+        )
+        self.assertEqual((expected,), result.orders)
+        self.assertEqual(
+            (
+                (OperatorAction.REVIEW_READY_MESSAGE_ANOMALY, selected),
+                (OperatorAction.SUPPLY_ZIP, selected),
+            ),
+            required_actions(expected),
+        )
+
+    def test_retention_boundary_is_exact(self):
+        on_boundary = REFERENCE_TIME + MARGIN - RETENTION
+        result, _ = scan([ready("r-1", "AAA111", on_boundary)])
+        order = order_map(result)["AAA111"]
+        self.assertEqual(OrderStatus.DOWNLOADABLE, order.status)
+        self.assertEqual(on_boundary + RETENTION, order.link_expires_at)
+
+        late, _ = scan([ready("r-1", "AAA111", on_boundary - timedelta(seconds=1))])
+        self.assertEqual(OrderStatus.EXPIRED, order_map(late)["AAA111"].status)
+        self.assertEqual(
+            ((OperatorAction.SUPPLY_ZIP, ref("r-1", on_boundary - timedelta(seconds=1))),),
+            required_actions(order_map(late)["AAA111"]),
+        )
+
+    def test_signed_expiry_tightens_but_never_extends(self):
+        received = REFERENCE_TIME - timedelta(hours=1)
+        short = _sigv4_url("AAA111", received, 600)
+        result, _ = scan([ready("r-1", "AAA111", received, url=short)])
+        order = order_map(result)["AAA111"]
+        self.assertEqual(OrderStatus.EXPIRED, order.status)
+        self.assertEqual(received + timedelta(seconds=600), order.link_expires_at)
+
+        # Signed an hour after receipt for the longest SigV4 window (7 days):
+        # the signed expiry is later than the estimate, and must not extend it.
+        long_signed = _sigv4_url("AAA111", received + timedelta(hours=1), 7 * 24 * 3600)
+        result, _ = scan([ready("r-1", "AAA111", received, url=long_signed)])
+        order = order_map(result)["AAA111"]
+        self.assertEqual(received + RETENTION, order.link_expires_at)
+        self.assertEqual(OrderStatus.DOWNLOADABLE, order.status)
+
+    def test_counts_reflect_trusted_messages_only(self):
+        result, _ = scan(
+            [
+                ready("r-1", "AAA111", at(10)),
+                ready("r-bad", "AAA111", at(20), auth=DKIM_FAIL_AUTH),
+                msg("i-bad", ORDER_ISSUE.format(order_id="AAA111"), at(30), auth=DKIM_FAIL_AUTH),
+                msg("c-bad", CONFIRMATION.format(order_id="AAA111"), at(40), auth=OTHER_AUTHSERV_AUTH),
+            ]
+        )
+        selected = ref("r-1", at(10))
+        self.assertEqual((downloadable_order("AAA111", selected),), result.orders)
+        self.assertEqual(3, len(result.informational))
+
+    def test_origin_failure_on_the_newest_message_falls_to_the_next_trusted_one(self):
+        result, _ = scan(
+            [
+                ready("r-old", "AAA111", at(10)),
+                ready("r-new", "AAA111", at(20), auth=OTHER_AUTHSERV_AUTH),
+            ]
+        )
+        self.assertEqual("r-old", order_map(result)["AAA111"].selected_message.graph_message_id)
+        # The auth-failed message is not a trusted ready message, so it is not a fallback.
+        self.assertFalse(order_map(result)["AAA111"].fallback_used)
+        self.assertEqual(
+            [(InventoryNote.ORIGIN_UNAUTHENTICATED, "r-new")],
+            [(row.note, row.message.graph_message_id) for row in result.informational],
+        )
+
+
+class ReadyAnomalyFallbackTest(unittest.TestCase):
+    OLD = at(10)
+    NEW = at(20)
+
+    def _defective(self, kind: str):
+        if kind == "zero_links":
+            return ready("r-new", "AAA111", self.NEW, url=""), InventoryNote.CANDIDATE_AMBIGUOUS
+        if kind == "two_links":
+            body = _ready_body(_unsigned_url("AAA111")) + _ready_body(
+                _unsigned_url("AAA111").replace("/test/", "/other/")
+            )
+            return (
+                msg("r-new", READY.format(order_id="AAA111"), self.NEW, body=body),
+                InventoryNote.CANDIDATE_AMBIGUOUS,
+            )
+        if kind == "unparseable_body":
+            return (
+                msg(
+                    "r-new",
+                    READY.format(order_id="AAA111"),
+                    self.NEW,
+                    body=_ready_body(_unsigned_url("AAA111")),
+                    charset="no-such-charset",
+                ),
+                InventoryNote.CANDIDATE_AMBIGUOUS,
+            )
+        if kind == "order_id_mismatch":
+            return (
+                ready(
+                    "r-new",
+                    "AAA111",
+                    self.NEW,
+                    url=_unsigned_url("AAA111", name_id="ZZZ999"),
+                ),
+                InventoryNote.ORDER_ID_MISMATCH,
+            )
+        if kind == "safe_links":
+            return (
+                ready(
+                    "r-new",
+                    "AAA111",
+                    self.NEW,
+                    url=_safelinks_url(_unsigned_url("AAA111")),
+                ),
+                InventoryNote.CANDIDATE_AMBIGUOUS,
+            )
+        raise AssertionError(kind)
+
+    def test_each_defect_in_the_newest_message_falls_back_visibly(self):
+        for kind in (
+            "zero_links",
+            "two_links",
+            "unparseable_body",
+            "order_id_mismatch",
+            "safe_links",
+        ):
+            with self.subTest(defect=kind):
+                defective, note = self._defective(kind)
+                result, _ = scan([ready("r-old", "AAA111", self.OLD), defective])
+                older = ref("r-old", self.OLD)
+                newer = ref("r-new", self.NEW)
+                expected = downloadable_order(
+                    "AAA111",
+                    older,
+                    fallback_used=True,
+                    anomalies=(MessageNote(note, newer),),
+                    ready_count=2,
+                    evidence_message=newer,
+                )
+                self.assertEqual((expected,), result.orders)
+                self.assertEqual(
+                    ((OperatorAction.REVIEW_READY_MESSAGE_ANOMALY, newer),),
+                    required_actions(expected),
+                )
+
+    def test_every_ready_message_unusable_is_no_ready_notification_with_a_review_action(self):
+        for kind in (
+            "zero_links",
+            "two_links",
+            "unparseable_body",
+            "order_id_mismatch",
+            "safe_links",
+        ):
+            with self.subTest(defect=kind):
+                defective, note = self._defective(kind)
+                result, _ = scan([defective])
+                newer = ref("r-new", self.NEW)
+                expected = OrderInventory(
+                    order_id="AAA111",
+                    status=OrderStatus.NO_READY_NOTIFICATION,
+                    selected_message=None,
+                    link_expires_at=None,
+                    fallback_used=False,
+                    anomalies=(MessageNote(note, newer),),
+                    notes=(),
+                    ready_count=1,
+                    confirmation_count=0,
+                    order_issue_count=0,
+                    evidence_message=newer,
+                )
+                self.assertEqual((expected,), result.orders)
+                self.assertEqual(
+                    (
+                        (OperatorAction.FOLLOW_UP_NO_READY_NOTIFICATION, newer),
+                        (OperatorAction.REVIEW_READY_MESSAGE_ANOMALY, newer),
+                    ),
+                    required_actions(expected),
+                )
+
+    def test_safe_links_wrapper_is_never_unwrapped_even_when_it_wraps_the_right_file(self):
+        wrapped = _safelinks_url(_unsigned_url("AAA111"))
+        self.assertIn("aus01.safelinks.protection.outlook.com", wrapped)
+        result, _ = scan([ready("r-1", "AAA111", self.OLD, url=wrapped)])
+        order = order_map(result)["AAA111"]
+        self.assertEqual(OrderStatus.NO_READY_NOTIFICATION, order.status)
+        self.assertIsNone(order.selected_message)
+        self.assertEqual(
+            (InventoryNote.CANDIDATE_AMBIGUOUS,), tuple(n.note for n in order.anomalies)
+        )
+
+    def test_unusable_older_message_does_not_set_fallback_used(self):
+        older_bad = ready("r-bad", "AAA111", self.OLD, url="")
+        newer_ok = ready("r-ok", "AAA111", self.NEW)
+        result, _ = scan([older_bad, newer_ok])
+        order = order_map(result)["AAA111"]
+        self.assertFalse(order.fallback_used)
+        self.assertEqual("r-ok", order.selected_message.graph_message_id)
+        self.assertEqual(
+            (MessageNote(InventoryNote.CANDIDATE_AMBIGUOUS, ref("r-bad", self.OLD)),),
+            order.anomalies,
+        )
+
+    def test_fallback_to_an_expired_older_message_reports_expired_with_visible_fallback(self):
+        long_ago = REFERENCE_TIME - timedelta(days=30)
+        result, _ = scan(
+            [
+                ready("r-old", "AAA111", long_ago),
+                ready("r-new", "AAA111", long_ago + timedelta(hours=1), url=""),
+            ]
+        )
+        order = order_map(result)["AAA111"]
+        self.assertEqual(OrderStatus.EXPIRED, order.status)
+        self.assertTrue(order.fallback_used)
+        self.assertEqual(1, len(order.anomalies))
 
 
 if __name__ == "__main__":
