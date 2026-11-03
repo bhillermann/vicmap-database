@@ -27,6 +27,8 @@ _HOST = re.compile(
     r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
     r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 )
+# D-100: report.report_directory_name's exact shape (%Y%m%dT%H%M%S%fZ).
+_REPORT_DIRECTORY_NAME = re.compile(r"[0-9]{8}T[0-9]{12}Z")
 _MIN_FINGERPRINT_HEX_CHARS = 8
 _MAX_FINGERPRINT_HEX_CHARS = 64
 
@@ -90,6 +92,10 @@ class Stage(str, Enum):
     # value, never its "stage" -- no literal key collision in either
     # rendered JSON object.
     PUBLICATION_SUMMARY = "publication_summary"
+    # D-100/D-104: the inventory report write boundary (06). The success
+    # event SuccessEvent.inventory_report_written uses a different string
+    # as its "event" value, so the two never collide in a rendered object.
+    INVENTORY_REPORT = "inventory_report"
 
 
 class ReasonCode(str, Enum):
@@ -152,6 +158,9 @@ class ReasonCode(str, Enum):
     PUB_GENERATION_AMBIGUOUS = "pub_generation_ambiguous"
     DB_AUDIT_READ_FAILED = "db_audit_read_failed"
     PUB_SUMMARY_FAILED = "pub_summary_failed"
+    # Phase 6 (D-98/D-104): inventory-only run failures.
+    INVENTORY_REPORT_WRITE_FAILED = "inventory_report_write_failed"
+    BATCH_PROCESSING_NOT_IMPLEMENTED = "batch_processing_not_implemented"
 
 
 _FAILURE_POLICY = MappingProxyType(
@@ -404,6 +413,18 @@ _FAILURE_POLICY = MappingProxyType(
         ReasonCode.PUB_SUMMARY_FAILED: (
             Stage.PUBLICATION_SUMMARY,
             "review_the_run_directory_then_rerun_publish_to_resume",
+        ),
+        # D-104: the inventory report is the deliverable, so a failed write
+        # is a hard failure of the run, never a silent skip.
+        ReasonCode.INVENTORY_REPORT_WRITE_FAILED: (
+            Stage.INVENTORY_REPORT,
+            "review_the_report_directory_then_rerun_inventory",
+        ),
+        # D-98: a bare run_baseline.py invocation is refused rather than
+        # silently running inventory; Phase 9 adds the processing loop.
+        ReasonCode.BATCH_PROCESSING_NOT_IMPLEMENTED: (
+            Stage.CONFIGURATION,
+            "rerun_with_inventory_only",
         ),
     }
 )
@@ -894,6 +915,40 @@ class SuccessEvent(_SafeEvent):
                     validated_reader_spatial_query_row_count
                 ),
                 "reader_write_denied": reader_write_denied,
+            }
+        )
+
+    @classmethod
+    def inventory_report_written(
+        cls,
+        *,
+        report_directory: str,
+        order_count: int,
+        operator_action_count: int,
+        informational_count: int,
+        scan_reference_time: datetime,
+    ) -> "SuccessEvent":
+        """D-100: the one stdout event that points at the written report.
+
+        Carries only a validated timestamp directory name, the fixed report
+        file name, three counts and the scan reference time. It carries no
+        path, order ID, message identity or URL (D-100, RPT-03).
+        """
+
+        if (
+            not isinstance(report_directory, str)
+            or _REPORT_DIRECTORY_NAME.fullmatch(report_directory) is None
+        ):
+            raise ValueError("report_directory is not a report timestamp name")
+        return cls(
+            {
+                "event": "inventory_report_written",
+                "report_directory": report_directory,
+                "report_file": "inventory.json",
+                "order_count": _require_count(order_count),
+                "operator_action_count": _require_count(operator_action_count),
+                "informational_count": _require_count(informational_count),
+                "scan_reference_time": _require_utc_timestamp(scan_reference_time),
             }
         )
 

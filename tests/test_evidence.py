@@ -301,6 +301,8 @@ class EvidenceContractTest(unittest.TestCase):
             "pub_generation_ambiguous": "db_publish",
             "db_audit_read_failed": "db_audit",
             "pub_summary_failed": "publication_summary",
+            "inventory_report_write_failed": "inventory_report",
+            "batch_processing_not_implemented": "configuration",
         }
         self.assertEqual(expected, evidence.reason_stage_vocabulary())
         self.assertEqual(set(expected.values()), {stage.value for stage in evidence.Stage})
@@ -1820,9 +1822,9 @@ class Phase051VocabularyTest(unittest.TestCase):
             "publication_summary", evidence.Stage.PUBLICATION_SUMMARY.value
         )
 
-    def test_totals_are_21_stages_and_58_reasons(self):
-        self.assertEqual(21, len(list(evidence.Stage)))
-        self.assertEqual(58, len(list(evidence.ReasonCode)))
+    def test_totals_are_22_stages_and_60_reasons(self):
+        self.assertEqual(22, len(list(evidence.Stage)))
+        self.assertEqual(60, len(list(evidence.ReasonCode)))
 
     def test_each_new_reason_renders_exactly_event_stage_reason_hint(self):
         for reason in (
@@ -1847,6 +1849,153 @@ class Phase051VocabularyTest(unittest.TestCase):
         self.assertNotEqual(superseded_hint, ambiguous_hint)
         self.assertTrue(superseded_hint.endswith("stage_a_fresh_run"))
         self.assertTrue(ambiguous_hint.endswith("stage_a_fresh_run"))
+
+
+class Phase06VocabularyTest(unittest.TestCase):
+    """06-06: the inventory-only run-failure vocabulary and success event
+    (D-98, D-100, D-104). Mirrors Phase051VocabularyTest's shape."""
+
+    NEW_REASONS = {
+        "inventory_report_write_failed": ("inventory_report", "review_the_report_directory_then_rerun_inventory"),
+        "batch_processing_not_implemented": ("configuration", "rerun_with_inventory_only"),
+    }
+    DIRECTORY = "20260930T050000000000Z"
+    STAMP = datetime(2026, 9, 30, 5, tzinfo=timezone.utc)
+
+    def _event(self, **overrides):
+        fields = dict(
+            report_directory=self.DIRECTORY,
+            order_count=34,
+            operator_action_count=15,
+            informational_count=1,
+            scan_reference_time=self.STAMP,
+        )
+        fields.update(overrides)
+        return evidence.SuccessEvent.inventory_report_written(**fields)
+
+    def test_phase_6_reason_codes_extend_the_closed_vocabulary(self):
+        vocabulary = evidence.reason_stage_vocabulary()
+        for reason, (stage, _hint) in self.NEW_REASONS.items():
+            with self.subTest(reason=reason):
+                self.assertEqual(stage, vocabulary.get(reason))
+        self.assertLessEqual(set(self.NEW_REASONS), set(vocabulary))
+
+    def test_every_stage_is_reachable_and_the_vocabulary_is_total(self):
+        used_stages = {stage.value for stage, _ in evidence._FAILURE_POLICY.values()}
+        self.assertEqual({stage.value for stage in evidence.Stage}, used_stages)
+        self.assertEqual(
+            {reason for reason in evidence.ReasonCode}, set(evidence._FAILURE_POLICY)
+        )
+
+    def test_each_new_reason_renders_exactly_event_stage_reason_hint(self):
+        for reason, (stage, hint) in self.NEW_REASONS.items():
+            with self.subTest(reason=reason):
+                stream = io.StringIO()
+                evidence.render_failure(
+                    evidence.SafeFailure(evidence.ReasonCode(reason)), stream=stream
+                )
+                self.assertEqual(
+                    {"event": "failure", "hint": hint, "reason": reason, "stage": stage},
+                    json.loads(stream.getvalue()),
+                )
+
+    def test_write_failure_renders_the_exact_line(self):
+        stream = io.StringIO()
+        evidence.render_failure(
+            evidence.SafeFailure(evidence.ReasonCode.INVENTORY_REPORT_WRITE_FAILED),
+            stream=stream,
+        )
+        self.assertEqual(
+            '{"event":"failure","hint":"review_the_report_directory_then_rerun_inventory",'
+            '"reason":"inventory_report_write_failed","stage":"inventory_report"}\n',
+            stream.getvalue(),
+        )
+
+    def test_totals_are_22_stages_and_60_reasons(self):
+        self.assertEqual(22, len(list(evidence.Stage)))
+        self.assertEqual(60, len(list(evidence.ReasonCode)))
+
+    def test_success_event_renders_exactly_the_documented_keys(self):
+        stream = io.StringIO()
+        evidence.render_success(self._event(), stream=stream)
+        self.assertEqual(
+            {
+                "event": "inventory_report_written",
+                "report_directory": self.DIRECTORY,
+                "report_file": "inventory.json",
+                "order_count": 34,
+                "operator_action_count": 15,
+                "informational_count": 1,
+                "scan_reference_time": "2026-09-30T05:00:00.000000+00:00",
+            },
+            json.loads(stream.getvalue()),
+        )
+        self.assertEqual(1, stream.getvalue().count("\n"))
+
+    def test_success_event_rejects_unsafe_report_directories(self):
+        for value in (
+            "../x",
+            "20260930T050000Z",
+            "/abs",
+            self.DIRECTORY + "/inventory.json",
+            self.DIRECTORY + "\n",
+            "２０２６０９３０T050000000000Z",
+            "",
+            None,
+            20260930,
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    self._event(report_directory=value)
+
+    def test_success_event_rejects_bad_counts_and_naive_time(self):
+        for key in ("order_count", "operator_action_count", "informational_count"):
+            for value in (-1, True, 1.0, "3", None):
+                with self.subTest(key=key, value=value):
+                    with self.assertRaises(ValueError):
+                        self._event(**{key: value})
+        with self.assertRaises(ValueError):
+            self._event(scan_reference_time=datetime(2026, 9, 30, 5))
+        with self.assertRaises(ValueError):
+            self._event(scan_reference_time="2026-09-30T05:00:00+00:00")
+
+    def test_success_event_normalises_a_non_utc_time(self):
+        event = self._event(
+            scan_reference_time=datetime(
+                2026, 9, 30, 15, tzinfo=timezone(timedelta(hours=10))
+            )
+        )
+        self.assertEqual("2026-09-30T05:00:00.000000+00:00", event["scan_reference_time"])
+
+    def test_inventory_notes_equal_their_reason_code_values(self):
+        from vicmap_acquire import inventory
+
+        for note, reason in (
+            (inventory.InventoryNote.ORIGIN_UNAUTHENTICATED, evidence.ReasonCode.ORIGIN_UNAUTHENTICATED),
+            (inventory.InventoryNote.CANDIDATE_AMBIGUOUS, evidence.ReasonCode.CANDIDATE_AMBIGUOUS),
+            (inventory.InventoryNote.ORDER_ID_MISMATCH, evidence.ReasonCode.ORDER_ID_MISMATCH),
+        ):
+            with self.subTest(note=note.value):
+                self.assertEqual(reason.value, note.value)
+
+    def test_report_write_failure_code_equals_the_registered_reason(self):
+        from vicmap_acquire import report
+
+        self.assertEqual(
+            evidence.ReasonCode.INVENTORY_REPORT_WRITE_FAILED.value,
+            report.InventoryReportWriteFailed.code,
+        )
+
+    def test_report_directory_name_always_satisfies_the_event_pattern(self):
+        from vicmap_acquire import report
+
+        for moment in (
+            self.STAMP,
+            datetime(2026, 11, 2, 5, 0, 0, 123456, tzinfo=timezone.utc),
+            datetime(2026, 11, 2, 15, 0, tzinfo=timezone(timedelta(hours=10))),
+        ):
+            with self.subTest(moment=moment):
+                self._event(report_directory=report.report_directory_name(moment))
 
 
 class PublicationResumedEventTest(unittest.TestCase):
