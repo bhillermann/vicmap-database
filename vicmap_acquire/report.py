@@ -322,7 +322,7 @@ def write_inventory_report(
             canonical = json.dumps(
                 report, sort_keys=True, separators=(",", ":"), ensure_ascii=False
             )
-            # ensure_ascii=False means a non-ASCII leak would be visible in
+            # Serializing unescaped means a non-ASCII leak would be visible in
             # the bytes rather than hidden behind escaping; refuse to write it.
             if not canonical.isascii():
                 raise ValueError("report is not pure ASCII")
