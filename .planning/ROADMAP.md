@@ -43,7 +43,7 @@
   4. Operator can run an inventory-only mode that performs the full scan and classification and writes the report, without downloading or loading anything
   5. The operator receives one redacted report (no presigned URLs, credentials, or unredacted message content) listing every order's classification and outstanding operator actions — such as which orders need a supplied zip — after every run, including inventory-only runs
 
-**Plans**: 2/7 plans executed
+**Plans**: 3/7 plans executed
 
 Plans:
 **Wave 1**
@@ -51,7 +51,7 @@ Plans:
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [x] 06-02-PLAN.md — Full subject classifier from the D-105 verbatim templates + two-ID informational reference extraction, proven by an independent differential oracle
-- [ ] 06-07-PLAN.md — RFC 8601 authserv-id parse fix and pinned `[mailbox] trusted_authserv_ids` (D-106), also fixing v0.1 origin verification for post-2026-09-23 mail, proven by an independent differential oracle and a live re-measure
+- [x] 06-07-PLAN.md — RFC 8601 authserv-id parse fix and pinned `[mailbox] trusted_authserv_ids` (D-106), also fixing v0.1 origin verification for post-2026-09-23 mail, proven by an independent differential oracle and a live re-measure
 
 **Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 06-03-PLAN.md — Age-based offline link expiry (D-107) with signed-parameter tightening, `[inventory] link_retention_days`, wired to classification, proven by an independent differential oracle

@@ -5,16 +5,16 @@ milestone_name: Load All Layers
 current_phase: 06
 current_phase_name: Inbox Inventory, Classification and Report
 status: executing
-stopped_at: Completed 06-02-PLAN.md
-last_updated: "2026-11-02T05:51:13.544Z"
+stopped_at: Completed 06-07-PLAN.md
+last_updated: "2026-11-03T23:13:12.369Z"
 last_activity: 2026-11-02
 last_activity_desc: Phase 06 execution resumed (wave continue)
-state_head: b601fcc612ed10e6a9f770dd60f342d276a5cb33
+state_head: 6f84c0cbad1136e1afa037d5946d2ab205540364
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 7
-  completed_plans: 2
+  completed_plans: 3
   percent: 0
 ---
 
@@ -46,7 +46,7 @@ See: .planning/PROJECT.md (updated 2026-09-30)
 ## Current Position
 
 Phase: 06 (Inbox Inventory, Classification and Report) — EXECUTING
-Plan: 3 of 6
+Plan: 4 of 6
 Status: Ready to execute
 Last activity: 2026-11-02 — Phase 06 execution resumed (wave continue)
 
@@ -54,8 +54,8 @@ Progress: [░░░░░░░░░░] 0%
 
 ## Session
 
-**Last session:** 2026-11-02T05:51:13.516Z
-**Stopped at:** Completed 06-02-PLAN.md
+**Last session:** 2026-11-03T23:13:12.338Z
+**Stopped at:** Completed 06-07-PLAN.md
 **Resume file:** None
 
 Next: /gsd-plan-phase 6
@@ -100,6 +100,7 @@ Next: /gsd-plan-phase 6
 | Phase 05.1 P05 | 43min | 3 tasks | 2 files |
 | Phase 06 P01 | 50min | 3 tasks | 11 files |
 | Phase 06 P02 | 12min | 2 tasks | 3 files |
+| Phase 06 P07 | 25min | 3 tasks | 9 files |
 
 ## Decisions
 
@@ -197,6 +198,8 @@ Next: /gsd-plan-phase 6
 - [Phase 06]: 06-01: [inventory] report_dir validated on the raw string split on '/', since Path.parts drops '.' components
 - [Phase 06]: 06-02: extract_order_references returns a de-duplicated tuple (DEECA names two orders); DataShare templates take priority over the informational template
 - [Phase 06]: 06-02: differential generator carries a targeted look-alike mutation; untargeted swaps missed the dropped re.ASCII mutant (0 leaks vs 19 after)
+- [Phase 06]: 06-07 R1 (operator confirmed): an untrusted authserv-id fails the whole origin verification closed rather than being skipped
+- [Phase 06]: 06-07 R2: [mailbox] trusted_authserv_ids is optional with closed default mx.microsoft.com, shipped explicitly in vicmap.toml
 
 ### Pending Todos
 
