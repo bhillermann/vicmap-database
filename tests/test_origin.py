@@ -468,6 +468,7 @@ class TrustedAuthservPolicyTest(unittest.TestCase):
             required_authentication_results=REQUIRED,
             allow_order_id_mismatch=False,
             expiry_margin=timedelta(0),
+            link_retention=timedelta(days=7),
         )
         for policy in (origin, candidate, inventory):
             with self.subTest(policy=type(policy).__name__):

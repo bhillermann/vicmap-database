@@ -15,6 +15,7 @@ from unittest import mock
 import run_baseline
 from vicmap_acquire.evidence import fingerprint
 from vicmap_acquire.graph import GraphScanFailed, MessageMetadata
+from vicmap_acquire import inventory
 from vicmap_acquire.inventory import INVENTORY_CUTOFF_UTC
 
 
@@ -324,6 +325,154 @@ class InventoryTracerEndToEndTest(unittest.TestCase):
         self.assertEqual(2, raised.exception.code)
         self.assertEqual(0, graph.factory_calls)
         self.assertEqual([], self._report_dirs())
+
+
+SCAN_TIME = datetime(2026, 11, 2, 5, 0, tzinfo=timezone.utc)
+
+
+def _unsigned_url(order_id: str) -> str:
+    """The real DataShare shape: an unsigned S3 object URL with no query."""
+
+    return (
+        "https://s3.ap-southeast-2.amazonaws.com/cl-isd-prd-datashare-s3-delivery/"
+        f"test/Order_{order_id}.zip"
+    )
+
+
+class AgeBasedExpiryEndToEndTest(unittest.TestCase):
+    """D-107: downloadable/expired comes from received time plus retention."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.config_path = self.root / "vicmap.toml"
+
+    def _report(self, messages, *, retention_days: int = 7) -> dict:
+        # A fresh directory per call: the stubbed clock gives every run the
+        # same report timestamp.
+        self.runs = getattr(self, "runs", 0) + 1
+        self.root = Path(self._tmp.name) / f"run{self.runs}"
+        self.root.mkdir()
+        self.config_path = self.root / "vicmap.toml"
+        text = _config_text().replace(
+            "link_retention_days = 7", f"link_retention_days = {retention_days}"
+        )
+        self.config_path.write_text(text, encoding="utf-8")
+        graph = _FakeGraph(messages)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(
+            io.StringIO()
+        ):
+            code = run_baseline.main(
+                ["--config", str(self.config_path), "--inventory-only"],
+                graph_factory=graph.factory,
+                clock=lambda: SCAN_TIME,
+                environ={},
+            )
+        self.assertEqual(0, code)
+        (directory,) = sorted((self.root / "reports").iterdir())
+        return json.loads((directory / "inventory.json").read_text("utf-8"))
+
+    def _single(self, received, url, **kwargs) -> dict:
+        report = self._report([_message("graph-id-AAA111", "AAA111", received, url)], **kwargs)
+        (row,) = report["orders"]
+        return row
+
+    @staticmethod
+    def _stamp(moment: datetime) -> str:
+        return moment.isoformat(timespec="microseconds")
+
+    def test_link_received_six_days_ago_is_downloadable(self):
+        received = SCAN_TIME - timedelta(days=6)
+        row = self._single(received, _unsigned_url("AAA111"))
+        self.assertEqual("downloadable", row["status"])
+        self.assertEqual(self._stamp(received + timedelta(days=7)), row["link_expires_at"])
+
+    def test_link_received_eight_days_ago_is_expired(self):
+        received = SCAN_TIME - timedelta(days=8)
+        row = self._single(received, _unsigned_url("AAA111"))
+        self.assertEqual("expired", row["status"])
+        self.assertEqual(self._stamp(received + timedelta(days=7)), row["link_expires_at"])
+
+    def test_the_margin_boundary_is_exact_to_the_microsecond(self):
+        boundary = SCAN_TIME + timedelta(seconds=3600) - timedelta(days=7)
+        self.assertEqual(
+            "downloadable", self._single(boundary, _unsigned_url("AAA111"))["status"]
+        )
+        self.assertEqual(
+            "expired",
+            self._single(boundary - timedelta(microseconds=1), _unsigned_url("AAA111"))[
+                "status"
+            ],
+        )
+
+    def test_configured_retention_reaches_classification(self):
+        received = SCAN_TIME - timedelta(days=8)
+        self.assertEqual(
+            "expired", self._single(received, _unsigned_url("AAA111"))["status"]
+        )
+        row = self._single(received, _unsigned_url("AAA111"), retention_days=10)
+        self.assertEqual("downloadable", row["status"])
+        self.assertEqual(self._stamp(received + timedelta(days=10)), row["link_expires_at"])
+
+    def test_signed_expiry_earlier_than_the_estimate_tightens(self):
+        received = SCAN_TIME - timedelta(hours=1)
+        url = _presigned_url("AAA111", received, 5400)  # signed expiry T + 30 min
+        row = self._single(received, url)
+        self.assertEqual("expired", row["status"])
+        self.assertEqual(
+            self._stamp(received + timedelta(seconds=5400)), row["link_expires_at"]
+        )
+
+    def test_signed_expiry_later_than_the_estimate_never_extends(self):
+        received = SCAN_TIME - timedelta(days=8)
+        # Signed one day before the scan for 7 days: expires at T + 6 d.
+        url = _presigned_url("AAA111", SCAN_TIME - timedelta(days=1), 604800)
+        row = self._single(received, url)
+        self.assertEqual("expired", row["status"])
+        self.assertEqual(self._stamp(received + timedelta(days=7)), row["link_expires_at"])
+
+    def test_unreadable_query_is_expired_and_reported_unparseable(self):
+        received = SCAN_TIME - timedelta(hours=1)
+        row = self._single(received, _unsigned_url("AAA111") + "?versionId=abc")
+        self.assertEqual("expired", row["status"])
+        self.assertEqual("unparseable", row["link_expires_at"])
+
+    def test_inventory_result_records_the_configured_retention(self):
+        policy = inventory.InventoryPolicy(
+            allowed_senders=(SENDER,),
+            required_authentication_results=("dkim", "dmarc", "compauth"),
+            allow_order_id_mismatch=False,
+            expiry_margin=timedelta(hours=1),
+            link_retention=timedelta(days=10),
+        )
+        graph = _FakeGraph(
+            [
+                _message(
+                    "graph-id-AAA111",
+                    "AAA111",
+                    SCAN_TIME - timedelta(days=1),
+                    _unsigned_url("AAA111"),
+                )
+            ]
+        )
+        result = inventory.run_inventory(graph, policy, reference_time=SCAN_TIME)
+        self.assertEqual(timedelta(days=10), result.link_retention)
+
+    def test_run_inventory_rejects_a_bad_retention(self):
+        for retention in (timedelta(0), timedelta(days=-1), 7, 604800.0, None):
+            with self.subTest(retention=retention):
+                policy = inventory.InventoryPolicy(
+                    allowed_senders=(SENDER,),
+                    required_authentication_results=("dkim", "dmarc", "compauth"),
+                    allow_order_id_mismatch=False,
+                    expiry_margin=timedelta(hours=1),
+                    link_retention=retention,
+                )
+                with self.assertRaises(ValueError):
+                    inventory.run_inventory(
+                        _FakeGraph([]), policy, reference_time=SCAN_TIME
+                    )
 
 
 if __name__ == "__main__":

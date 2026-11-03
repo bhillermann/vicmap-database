@@ -16,6 +16,12 @@ Three per-message dispositions, never collapsed into each other:
   ready message, the scan continues.
 - D-102 (a Graph/MIME fetch failure): the whole run aborts. ``GraphFailure``
   is never caught here -- it propagates all the way to the caller.
+
+``OrderInventory.link_expires_at`` is the D-107 age-based estimate (received
+time plus the configured retention, tightened but never extended by any signed
+``X-Amz-*`` parameter), not a value read from the link. ``None`` means the
+link's query could not be read and the order is reported ``expired`` with a
+``link_expiry_unparseable`` anomaly.
 """
 
 from __future__ import annotations
@@ -26,7 +32,7 @@ from enum import Enum
 from typing import TYPE_CHECKING
 
 from vicmap_acquire.candidates import CandidateFailure, _mime_archive_links
-from vicmap_acquire.expiry import link_is_downloadable, presigned_expiry
+from vicmap_acquire.expiry import estimated_link_expiry, link_is_downloadable
 from vicmap_acquire.origin import (
     DEFAULT_TRUSTED_AUTHSERV_IDS,
     OriginPolicy,
@@ -75,6 +81,7 @@ class InventoryPolicy:
     required_authentication_results: tuple[str, ...]
     allow_order_id_mismatch: bool
     expiry_margin: timedelta
+    link_retention: timedelta
     trusted_authserv_ids: tuple[str, ...] = DEFAULT_TRUSTED_AUTHSERV_IDS
 
 
@@ -117,6 +124,7 @@ class InformationalReference:
 class InventoryResult:
     reference_time: datetime
     expiry_margin: timedelta
+    link_retention: timedelta
     messages_scanned: int
     orders: tuple[OrderInventory, ...]
     informational: tuple[InformationalReference, ...]
@@ -164,7 +172,8 @@ def run_inventory(
 ) -> InventoryResult:
     """Scan the whole Inbox once and classify every trusted order.
 
-    Raises ``ValueError`` unless ``reference_time`` is timezone-aware. Any
+    Raises ``ValueError`` unless ``reference_time`` is timezone-aware and
+    ``policy.link_retention`` is a positive ``timedelta`` (D-107). Any
     ``GraphFailure`` from ``graph.iter_message_metadata``/
     ``graph.get_message_mime`` is never caught here -- it propagates to
     abort the whole run (D-102). ``OriginUnauthenticated`` and malformed
@@ -177,6 +186,8 @@ def run_inventory(
         or reference_time.utcoffset() is None
     ):
         raise ValueError("reference_time must be timezone-aware")
+    if not isinstance(policy.link_retention, timedelta) or policy.link_retention <= timedelta(0):
+        raise ValueError("link_retention must be a positive timedelta")
 
     allowed_senders_cf = {sender.strip().casefold() for sender in policy.allowed_senders}
     origin_policy = OriginPolicy(
@@ -255,7 +266,13 @@ def run_inventory(
                         usable = False
                         note = InventoryNote.ORDER_ID_MISMATCH
                     else:
-                        expires_at = presigned_expiry(url)
+                        # D-107: age-based estimate; the URL is dropped
+                        # straight after and never stored or reported.
+                        expires_at = estimated_link_expiry(
+                            metadata.received_datetime_utc,
+                            url,
+                            retention=policy.link_retention,
+                        )
             ready_by_order.setdefault(match.order_id, []).append(
                 (message_ref, usable, note, expires_at)
             )
@@ -334,6 +351,7 @@ def run_inventory(
     return InventoryResult(
         reference_time=reference_time,
         expiry_margin=policy.expiry_margin,
+        link_retention=policy.link_retention,
         messages_scanned=messages_scanned,
         orders=tuple(orders),
         informational=tuple(informational),
