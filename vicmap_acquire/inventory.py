@@ -9,13 +9,15 @@ inventory never downloads or writes to a database.
 
 Three per-message dispositions, never collapsed into each other:
 
-- D-95 (auth-failed, or an untrusted sender under Plan 06-05's widening):
-  informational, the scan continues.
+- D-95 (auth-failed, or an untrusted sender): informational, the scan
+  continues. An untrusted sender's order references come from the subject
+  alone (D-101); its MIME is never fetched.
 - D-97 (malformed ready content -- 0/2+ links, filename/subject order-ID
   mismatch): a per-order anomaly with fallback to the next-newest valid
   ready message, the scan continues.
-- D-102 (a Graph/MIME fetch failure): the whole run aborts. ``GraphFailure``
-  is never caught here -- it propagates all the way to the caller.
+- D-102 (a Graph/MIME fetch failure, or two different records under one
+  message ID): the whole run aborts. ``GraphFailure`` is never caught here --
+  it propagates all the way to the caller.
 
 ``OrderInventory.link_expires_at`` is the D-107 age-based estimate (received
 time plus the configured retention, tightened but never extended by any signed
@@ -39,10 +41,15 @@ from vicmap_acquire.origin import (
     OriginUnauthenticated,
     verify_authenticated_origin,
 )
-from vicmap_acquire.subjects import MessageKind, classify_subject
+from vicmap_acquire.graph import GraphScanFailed
+from vicmap_acquire.subjects import (
+    MessageKind,
+    classify_subject,
+    extract_order_references,
+)
 
 if TYPE_CHECKING:
-    from vicmap_acquire.graph import GraphMailbox
+    from vicmap_acquire.graph import GraphMailbox, MessageMetadata
 
 
 # D-101: a fixed far-past, aware-UTC cutoff -- never None, never naive --
@@ -203,13 +210,37 @@ def run_inventory(
     confirmation_counts: dict[str, int] = {}
     order_issue_counts: dict[str, int] = {}
 
+    seen: dict[str, "MessageMetadata"] = {}
+
     for metadata in graph.iter_message_metadata(INVENTORY_CUTOFF_UTC):
+        previous = seen.get(metadata.graph_message_id)
+        if previous is not None:
+            if previous != metadata:
+                # Two different records under one ID mean the scan is
+                # inconsistent; it could mislabel an order's latest delivery.
+                raise GraphScanFailed()
+            continue
+        seen[metadata.graph_message_id] = metadata
         messages_scanned += 1
 
         sender_cf = metadata.sender.strip().casefold()
         if sender_cf not in allowed_senders_cf:
-            # D-95/INV-05: untrusted-sender informational extraction arrives
-            # in Plan 06-05. This plan simply skips the message.
+            # D-95/D-101/INV-05: an untrusted sender is display-only, built
+            # from metadata alone. MIME is never fetched on this branch, and
+            # nothing here can create or change an order row.
+            untrusted_message = MessageRef(
+                graph_message_id=metadata.graph_message_id,
+                received_datetime_utc=metadata.received_datetime_utc,
+                sender=metadata.sender,
+            )
+            for referenced_order_id in extract_order_references(metadata.subject):
+                informational.append(
+                    InformationalReference(
+                        order_id=referenced_order_id,
+                        note=InventoryNote.UNTRUSTED_SENDER,
+                        message=untrusted_message,
+                    )
+                )
             continue
 
         match = classify_subject(metadata.subject)
@@ -346,7 +377,13 @@ def run_inventory(
         )
 
     orders.sort(key=lambda order: order.order_id)
-    informational.sort(key=lambda reference: _selection_key(reference.message))
+    informational.sort(
+        key=lambda reference: (
+            _selection_key(reference.message),
+            reference.order_id,
+            reference.note.value,
+        )
+    )
 
     return InventoryResult(
         reference_time=reference_time,
