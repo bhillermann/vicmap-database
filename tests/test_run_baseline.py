@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import contextlib
 import io
 import json
@@ -11,10 +12,21 @@ from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
 from unittest import mock
+from urllib.parse import quote
 
 import run_baseline
 from vicmap_acquire.evidence import fingerprint
-from vicmap_acquire.graph import GraphScanFailed, MessageMetadata
+from vicmap_acquire.graph import (
+    GraphAuthenticationFailed,
+    GraphScanFailed,
+    MailboxAccessFailed,
+    MessageMetadata,
+)
+from vicmap_acquire.report import (
+    InventoryReportWriteFailed,
+    REPORT_FILENAME,
+    report_directory_name,
+)
 from vicmap_acquire import inventory
 from vicmap_acquire.inventory import INVENTORY_CUTOFF_UTC
 
@@ -213,9 +225,12 @@ class InventoryTracerEndToEndTest(unittest.TestCase):
         code, stdout, _stderr = self._run(graph)
 
         self.assertEqual(0, code)
-        self.assertEqual("", stdout)
         directories = self._report_dirs()
         self.assertEqual(1, len(directories))
+        self.assertEqual(
+            [directories[0].name],
+            [json.loads(line)["report_directory"] for line in stdout.splitlines()],
+        )
         report = json.loads((directories[0] / "inventory.json").read_text("utf-8"))
         self.assertEqual(
             ["AAA111", "BBB222", "CCC333"], [row["order_id"] for row in report["orders"]]
@@ -319,10 +334,15 @@ class InventoryTracerEndToEndTest(unittest.TestCase):
         self._write_config()
         graph = _FakeGraph(_three_order_inbox())
 
-        with self.assertRaises(SystemExit) as raised:
-            self._run(graph, argv=["--config", str(self.config_path)])
+        code, stdout, stderr = self._run(
+            graph, argv=["--config", str(self.config_path)]
+        )
 
-        self.assertEqual(2, raised.exception.code)
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        self.assertEqual(
+            "batch_processing_not_implemented", json.loads(stderr.strip())["reason"]
+        )
         self.assertEqual(0, graph.factory_calls)
         self.assertEqual([], self._report_dirs())
 
@@ -473,6 +493,599 @@ class AgeBasedExpiryEndToEndTest(unittest.TestCase):
                     inventory.run_inventory(
                         _FakeGraph([]), policy, reference_time=SCAN_TIME
                     )
+
+
+# --------------------------------------------------------------------------
+# Plan 06-06: the final CLI contract, INV-06 enforcement and end-to-end
+# redaction. The header, subject and link shapes below are the real ones
+# (D-105, D-106, D-107, D-108) and are re-declared here on purpose.
+# --------------------------------------------------------------------------
+
+UNTRUSTED_SENDER = "gis.helpdesk@deeca.vic.gov.au"
+_AUTH_BODY = (
+    "spf=pass (sender IP is 192.0.2.10) smtp.mailfrom=datashare.maps.vic.gov.au; "
+    "dkim=pass (signature was verified) header.d=datashare.maps.vic.gov.au;"
+    "dmarc=pass action=none header.from=datashare.maps.vic.gov.au;"
+    "compauth=pass reason=100"
+)
+TRUSTED_AUTH = "mx.microsoft.com 1; " + _AUTH_BODY
+READY_HASH_SUBJECT = "Your order #{order_id} is ready to download"
+CONFIRMATION_SUBJECT = "Your DataShare Order {order_id} is confirmed"
+ISSUE_SUBJECT = "There was an issue with your DataShare Order {order_id}"
+DEECA_SUBJECT = "OFFICIAL: DataShare Order ID: {first} and {second} Cancelled"
+CANARY_SIGNATURE = "deadbeef" * 8
+RUN_TIME = datetime(2026, 11, 2, 5, 0, 0, 123456, tzinfo=timezone.utc)
+FORBIDDEN_TEXT = ("CANARY", "safelinks", "amazonaws", "X-Amz", "cl-isd-prd")
+
+
+def _canary_url(order_id: str, tag: str) -> str:
+    return (
+        "https://s3.ap-southeast-2.amazonaws.com/cl-isd-prd-datashare-s3-delivery/"
+        f"CANARY-PATH-{tag}/Order_{order_id}.zip"
+    )
+
+
+def _safelinks_wrapper(wrapped: str) -> str:
+    return (
+        "https://aus01.safelinks.protection.outlook.com/?url="
+        + quote(wrapped, safe="")
+        + "&data=05%7C02%7CCANARY-SAFELINK-DATA&sdata=CANARY-SAFELINK-SDATA&reserved=0"
+    )
+
+
+def _mime(subject: str, body: str, *, sender: str = SENDER, auth: str = TRUSTED_AUTH):
+    message = EmailMessage()
+    message["From"] = sender
+    message["To"] = MAILBOX
+    message["Subject"] = subject
+    message["Authentication-Results"] = auth
+    message.set_content(body)
+    return message.as_bytes()
+
+
+def _entry(graph_id, subject, received, body, *, sender=SENDER, auth=TRUSTED_AUTH):
+    metadata = MessageMetadata(
+        graph_message_id=graph_id,
+        received_datetime_utc=received,
+        sender=sender,
+        subject=subject,
+    )
+    return metadata, _mime(subject, body, sender=sender, auth=auth)
+
+
+def _ready_entry(graph_id, order_id, received, url, *, template=READY_SUBJECT):
+    return _entry(
+        graph_id,
+        template.format(order_id=order_id),
+        received,
+        f"CANARY-BODY-{order_id}\n\nDownload: {url}\n",
+    )
+
+
+def _mixed_inbox(now: datetime = RUN_TIME):
+    """Downloadable, expired, order-issue, confirmation-only, Safe Links and DEECA."""
+
+    return [
+        _ready_entry("CANARY-ID-001", "DWN001", now - timedelta(days=1), _canary_url("DWN001", "1")),
+        _ready_entry(
+            "CANARY-ID-002",
+            "DWN002",
+            now - timedelta(hours=2),
+            _presigned_url_with("DWN002", now - timedelta(hours=2), 604800, CANARY_SIGNATURE),
+            template=READY_HASH_SUBJECT,
+        ),
+        _ready_entry("CANARY-ID-003", "EXP001", now - timedelta(days=30), _canary_url("EXP001", "3")),
+        _entry(
+            "CANARY-ID-004",
+            CONFIRMATION_SUBJECT.format(order_id="EXP002"),
+            now - timedelta(days=21),
+            "CANARY-BODY-confirmation\n",
+        ),
+        _ready_entry("CANARY-ID-005", "EXP002", now - timedelta(days=20), _canary_url("EXP002", "5")),
+        _ready_entry("CANARY-ID-006", "ISS001", now - timedelta(days=3), _canary_url("ISS001", "6")),
+        _entry(
+            "CANARY-ID-007",
+            ISSUE_SUBJECT.format(order_id="ISS001"),
+            now - timedelta(days=2),
+            "CANARY-BODY-issue\n",
+        ),
+        _entry(
+            "CANARY-ID-008",
+            CONFIRMATION_SUBJECT.format(order_id="CNF001"),
+            now - timedelta(days=4),
+            "CANARY-BODY-confirmation\n",
+        ),
+        _ready_entry(
+            "CANARY-ID-009",
+            "SAF001",
+            now - timedelta(days=40),
+            _safelinks_wrapper(_canary_url("SAF001", "SAFELINK-9")),
+        ),
+        _entry(
+            "CANARY-ID-010",
+            DEECA_SUBJECT.format(first="DEE001", second="DEE002"),
+            now - timedelta(days=5),
+            "CANARY-BODY-deeca\n",
+            sender=UNTRUSTED_SENDER,
+            auth=AUTH_RESULTS_PASS,
+        ),
+        # Unrecognised subjects are counted and never fetched or reported.
+        _entry(
+            "CANARY-ID-011",
+            "RE: CANARY-SUBJECT-trusted",
+            now - timedelta(days=6),
+            "CANARY-BODY-reply\n",
+        ),
+        _entry(
+            "CANARY-ID-012",
+            "Your verification code CANARY-SUBJECT-untrusted",
+            now - timedelta(days=7),
+            "CANARY-BODY-code\n",
+            sender=UNTRUSTED_SENDER,
+            auth=AUTH_RESULTS_PASS,
+        ),
+    ]
+
+
+def _presigned_url_with(order_id, signed_at, expires_seconds, signature):
+    return _presigned_url(order_id, signed_at, expires_seconds).replace(SIGNATURE, signature)
+
+
+class _CliCase(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.config_path = self.root / "vicmap.toml"
+        self.config_path.write_text(_config_text(), encoding="utf-8")
+
+    def _run(self, graph_factory, *, argv=None, clock=None):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        if argv is None:
+            argv = ["--config", str(self.config_path), "--inventory-only"]
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = run_baseline.main(
+                argv,
+                graph_factory=graph_factory,
+                clock=clock or (lambda: RUN_TIME),
+                environ={},
+            )
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def _report_dirs(self):
+        reports = self.root / "reports"
+        return sorted(reports.iterdir()) if reports.exists() else []
+
+    @staticmethod
+    def _single_line(text):
+        lines = [line for line in text.splitlines() if line.strip()]
+        assert len(lines) == 1, lines
+        return json.loads(lines[0])
+
+
+def _raising_factory(**_kwargs):
+    raise AssertionError("the graph factory must not be called")
+
+
+class InventoryOnlyCliContractTest(_CliCase):
+    def test_no_flag_refuses_without_config_graph_or_reports_directory(self):
+        code, stdout, stderr = self._run(
+            _raising_factory, argv=["--config", str(self.root / "nonexistent.toml")]
+        )
+
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        self.assertEqual(
+            {
+                "event": "failure",
+                "hint": "rerun_with_inventory_only",
+                "reason": "batch_processing_not_implemented",
+                "stage": "configuration",
+            },
+            self._single_line(stderr),
+        )
+        self.assertFalse((self.root / "reports").exists())
+
+    def test_no_flag_with_a_valid_config_still_does_nothing(self):
+        graph = _FakeGraph(_mixed_inbox())
+        code, stdout, stderr = self._run(
+            graph.factory, argv=["--config", str(self.config_path)]
+        )
+
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        self.assertEqual(
+            "batch_processing_not_implemented", self._single_line(stderr)["reason"]
+        )
+        self.assertEqual(0, graph.factory_calls)
+        self.assertEqual([], self._report_dirs())
+
+    def test_mixed_inbox_exits_zero_with_one_success_event_that_matches_the_report(self):
+        graph = _FakeGraph(_mixed_inbox())
+
+        code, stdout, stderr = self._run(graph.factory)
+
+        self.assertEqual(0, code)
+        self.assertEqual("", stderr)
+        event = self._single_line(stdout)
+        (directory,) = self._report_dirs()
+        report = json.loads((directory / REPORT_FILENAME).read_text("utf-8"))
+        self.assertEqual(
+            {
+                "event",
+                "report_directory",
+                "report_file",
+                "order_count",
+                "operator_action_count",
+                "informational_count",
+                "scan_reference_time",
+            },
+            set(event),
+        )
+        self.assertEqual("inventory_report_written", event["event"])
+        self.assertEqual(directory.name, event["report_directory"])
+        self.assertEqual("inventory.json", event["report_file"])
+        self.assertEqual(report["totals"]["orders"], event["order_count"])
+        self.assertEqual(report["totals"]["operator_actions"], event["operator_action_count"])
+        self.assertEqual(report["totals"]["informational"], event["informational_count"])
+        self.assertEqual(len(report["orders"]), event["order_count"])
+        self.assertEqual(len(report["operator_actions"]), event["operator_action_count"])
+        self.assertEqual(len(report["informational"]), event["informational_count"])
+        # Both DEECA references count, one per named order (D-105).
+        self.assertEqual(2, event["informational_count"])
+        self.assertEqual(report["scan_reference_time"], event["scan_reference_time"])
+
+    def test_mixed_inbox_classifies_every_state(self):
+        graph = _FakeGraph(_mixed_inbox())
+        self._run(graph.factory)
+
+        (directory,) = self._report_dirs()
+        report = json.loads((directory / REPORT_FILENAME).read_text("utf-8"))
+        statuses = {row["order_id"]: row["status"] for row in report["orders"]}
+        self.assertEqual(
+            {
+                "CNF001": "no_ready_notification",
+                "DWN001": "downloadable",
+                "DWN002": "downloadable",
+                "EXP001": "expired",
+                "EXP002": "expired",
+                "ISS001": "order_issue",
+                "SAF001": "no_ready_notification",
+            },
+            statuses,
+        )
+        saf = next(row for row in report["orders"] if row["order_id"] == "SAF001")
+        self.assertEqual(["candidate_ambiguous"], [a["reason"] for a in saf["anomalies"]])
+        self.assertEqual(
+            [("DEE001", "untrusted_sender"), ("DEE002", "untrusted_sender")],
+            [(row["order_id"], row["reason"]) for row in report["informational"]],
+        )
+        self.assertEqual(12, report["messages_scanned"])
+
+    def test_every_order_needing_action_still_exits_zero(self):
+        old = RUN_TIME - timedelta(days=60)
+        messages = [
+            _ready_entry(f"graph-id-{index}", f"OLD00{index}", old, _unsigned_url(f"OLD00{index}"))
+            for index in range(1, 4)
+        ]
+        graph = _FakeGraph(messages)
+
+        code, stdout, stderr = self._run(graph.factory)
+
+        self.assertEqual(0, code)
+        self.assertEqual("", stderr)
+        event = self._single_line(stdout)
+        self.assertEqual(3, event["order_count"])
+        self.assertEqual(3, event["operator_action_count"])
+        report = json.loads((self._report_dirs()[0] / REPORT_FILENAME).read_text("utf-8"))
+        self.assertEqual({"expired"}, {row["status"] for row in report["orders"]})
+
+    def test_empty_inbox_exits_zero_with_an_empty_report(self):
+        graph = _FakeGraph([])
+
+        code, stdout, stderr = self._run(graph.factory)
+
+        self.assertEqual(0, code)
+        self.assertEqual("", stderr)
+        event = self._single_line(stdout)
+        self.assertEqual(
+            (0, 0, 0),
+            (event["order_count"], event["operator_action_count"], event["informational_count"]),
+        )
+        report = json.loads((self._report_dirs()[0] / REPORT_FILENAME).read_text("utf-8"))
+        self.assertEqual(([], [], []), (report["orders"], report["operator_actions"], report["informational"]))
+
+    def test_the_clock_is_read_exactly_once_and_feeds_report_event_and_directory(self):
+        readings = []
+
+        def clock():
+            readings.append(1)
+            if len(readings) > 1:
+                raise AssertionError("the clock was read more than once")
+            return RUN_TIME
+
+        graph = _FakeGraph(_mixed_inbox())
+        code, stdout, _stderr = self._run(graph.factory, clock=clock)
+
+        self.assertEqual(0, code)
+        self.assertEqual(1, len(readings))
+        stamp = RUN_TIME.isoformat(timespec="microseconds")
+        event = self._single_line(stdout)
+        (directory,) = self._report_dirs()
+        report = json.loads((directory / REPORT_FILENAME).read_text("utf-8"))
+        self.assertEqual(stamp, report["scan_reference_time"])
+        self.assertEqual(stamp, event["scan_reference_time"])
+        self.assertEqual(report_directory_name(RUN_TIME), directory.name)
+        self.assertEqual(directory.name, event["report_directory"])
+
+    def _assert_fetch_failure(self, code, stdout, stderr, reason):
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        self.assertEqual(reason, self._single_line(stderr)["reason"])
+        self.assertEqual([], self._report_dirs())
+        self.assertFalse((self.root / "reports").exists())
+
+    def test_graph_authentication_failure_exits_one_and_writes_nothing(self):
+        def factory(**_kwargs):
+            raise GraphAuthenticationFailed()
+
+        self._assert_fetch_failure(*self._run(factory), "graph_auth_failed")
+
+    def test_mailbox_access_failure_exits_one_and_writes_nothing(self):
+        class Denied(_FakeGraph):
+            def iter_message_metadata(self, cutoff_utc):
+                raise MailboxAccessFailed()
+                yield  # pragma: no cover
+
+        self._assert_fetch_failure(
+            *self._run(Denied(_mixed_inbox()).factory), "mailbox_access_failed"
+        )
+
+    def test_scan_failure_on_the_second_mime_fetch_exits_one_and_writes_nothing(self):
+        graph = _FakeGraph(_mixed_inbox(), fail_on_fetch=2)
+
+        self._assert_fetch_failure(*self._run(graph.factory), "graph_scan_failed")
+        self.assertEqual(2, len(graph.fetched))
+
+    def test_report_write_failure_exits_one_with_the_registered_reason(self):
+        graph = _FakeGraph(_mixed_inbox())
+
+        with mock.patch.object(
+            run_baseline, "write_inventory_report", side_effect=InventoryReportWriteFailed()
+        ):
+            code, stdout, stderr = self._run(graph.factory)
+
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        self.assertEqual(
+            {
+                "event": "failure",
+                "hint": "review_the_report_directory_then_rerun_inventory",
+                "reason": "inventory_report_write_failed",
+                "stage": "inventory_report",
+            },
+            self._single_line(stderr),
+        )
+        self.assertEqual([], list(self.root.rglob("inventory.json")))
+
+    def test_a_real_write_collision_is_a_report_write_failure(self):
+        # An existing directory with this run's name makes the exclusive mkdir
+        # fail inside the real writer: no mocks, no overwrite.
+        existing = self.root / "reports" / report_directory_name(RUN_TIME)
+        existing.mkdir(parents=True)
+        graph = _FakeGraph(_mixed_inbox())
+
+        code, stdout, stderr = self._run(graph.factory)
+
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        self.assertEqual("inventory_report_write_failed", self._single_line(stderr)["reason"])
+        self.assertEqual([], list(self.root.rglob("inventory.json")))
+        self.assertEqual([existing], self._report_dirs())
+
+    def test_an_invalid_config_exits_one_before_any_graph_is_built(self):
+        for missing in (
+            "expiry_margin_seconds = 3600\n",
+            "link_retention_days = 7\n",
+            'report_dir = "reports"\n',
+        ):
+            with self.subTest(missing=missing.split(" ")[0]):
+                self.config_path.write_text(
+                    _config_text().replace(missing, ""), encoding="utf-8"
+                )
+                code, stdout, stderr = self._run(_raising_factory)
+
+                self.assertEqual(1, code)
+                self.assertEqual("", stdout)
+                self.assertEqual("config_invalid", self._single_line(stderr)["reason"])
+                self.assertFalse((self.root / "reports").exists())
+
+    def test_an_unexpected_exception_is_internal_failure(self):
+        graph = _FakeGraph(_mixed_inbox())
+        with mock.patch.object(
+            run_baseline, "run_inventory", side_effect=RuntimeError("CANARY-LEAK-oops")
+        ):
+            code, stdout, stderr = self._run(graph.factory)
+
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        self.assertEqual("internal_failure", self._single_line(stderr)["reason"])
+        self.assertNotIn("CANARY", stderr)
+
+    def test_configured_retention_and_trusted_ids_still_reach_the_policy(self):
+        graph = _FakeGraph([])
+        captured = {}
+        real = run_baseline.InventoryPolicy
+
+        def spy(**kwargs):
+            captured.update(kwargs)
+            return real(**kwargs)
+
+        with mock.patch.object(run_baseline, "InventoryPolicy", side_effect=spy):
+            code, _stdout, _stderr = self._run(graph.factory)
+
+        self.assertEqual(0, code)
+        self.assertEqual(timedelta(days=7), captured["link_retention"])
+        self.assertEqual(("mx.microsoft.com",), captured["trusted_authserv_ids"])
+
+    def test_the_flag_is_optional_in_argparse(self):
+        tree = ast.parse(Path(run_baseline.__file__).read_text(encoding="utf-8"))
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and any(isinstance(a, ast.Constant) and a.value == "--inventory-only" for a in node.args)
+        ]
+        self.assertEqual(1, len(calls))
+        self.assertTrue(all(k.arg != "required" for k in calls[0].keywords))
+
+
+_FORBIDDEN_MODULES = (
+    "vicmap_acquire.download",
+    "vicmap_acquire.staging",
+    "vicmap_acquire.publish",
+    "vicmap_acquire.extraction",
+    "vicmap_acquire.discovery",
+    "vicmap_acquire.manifest",
+    "psycopg",
+    "requests",
+    "subprocess",
+)
+_INVENTORY_PATHS = (
+    "run_baseline.py",
+    "vicmap_acquire/inventory.py",
+    "vicmap_acquire/report.py",
+    "vicmap_acquire/subjects.py",
+    "vicmap_acquire/expiry.py",
+)
+
+
+def _imported_modules(path: Path) -> set[str]:
+    modules: set[str] = set()
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            modules.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            base = node.module or ""
+            modules.add(base)
+            # "from vicmap_acquire import download" imports a submodule too.
+            modules.update(f"{base}.{alias.name}" for alias in node.names)
+    return modules
+
+
+class InventoryOnlyNoSideEffectsTest(_CliCase):
+    """INV-06 / PROHIB-15: no artifact request and no database connection."""
+
+    def test_inventory_modules_import_no_download_database_or_process_code(self):
+        project = Path(run_baseline.__file__).resolve().parent
+        for relative in _INVENTORY_PATHS:
+            imported = _imported_modules(project / relative)
+            for forbidden in _FORBIDDEN_MODULES:
+                with self.subTest(module=relative, forbidden=forbidden):
+                    self.assertFalse(
+                        any(m == forbidden or m.startswith(forbidden + ".") for m in imported),
+                        f"{relative} imports {forbidden}",
+                    )
+
+    def test_the_import_scanner_would_catch_a_forbidden_import(self):
+        path = Path(self._tmp.name) / "probe.py"
+        path.write_text(
+            "import subprocess\nfrom vicmap_acquire import download\n"
+            "from requests import Session\n",
+            encoding="utf-8",
+        )
+        imported = _imported_modules(path)
+        self.assertIn("subprocess", imported)
+        self.assertIn("vicmap_acquire.download", imported)
+        self.assertIn("requests", imported)
+
+    def test_a_full_run_succeeds_with_every_network_database_and_process_path_tripwired(self):
+        graph = _FakeGraph(_mixed_inbox())
+
+        with mock.patch(
+            "vicmap_acquire.download.download_artifact", side_effect=AssertionError
+        ), mock.patch(
+            "requests.Session.request", side_effect=AssertionError
+        ), mock.patch(
+            "psycopg.connect", side_effect=AssertionError
+        ), mock.patch(
+            "subprocess.run", side_effect=AssertionError
+        ):
+            code, stdout, stderr = self._run(graph.factory)
+
+        self.assertEqual(0, code)
+        self.assertEqual("", stderr)
+        self.assertEqual("inventory_report_written", self._single_line(stdout)["event"])
+
+    def test_the_only_artifact_urls_seen_are_message_bodies_fetched_by_id(self):
+        graph = _FakeGraph(_mixed_inbox())
+        self._run(graph.factory)
+
+        # Unrecognised, untrusted and non-ready-subject mail is never fetched.
+        for never_fetched in ("CANARY-ID-010", "CANARY-ID-011", "CANARY-ID-012"):
+            self.assertNotIn(never_fetched, graph.fetched)
+
+
+class InventoryRedactionEndToEndTest(_CliCase):
+    """RPT-03: canaries planted everywhere never reach the report or a stream."""
+
+    def test_canaries_are_present_in_the_inputs(self):
+        # Guards against a vacuous pass: the planted text really is there.
+        inbox = _mixed_inbox()
+        mime = b"".join(raw for _metadata, raw in inbox).decode("utf-8", "replace")
+        subjects = " ".join(metadata.subject for metadata, _raw in inbox)
+        ids = " ".join(metadata.graph_message_id for metadata, _raw in inbox)
+        for needle, haystack in (
+            ("CANARY-ID-", ids),
+            ("CANARY-SUBJECT-", subjects),
+            ("CANARY-BODY-", mime),
+            ("CANARY-PATH-", mime),
+            (CANARY_SIGNATURE, mime),
+            ("CANARY-SAFELINK-", mime),
+            ("safelinks.protection.outlook.com", mime),
+        ):
+            self.assertIn(needle, haystack)
+
+    def test_report_bytes_stdout_and_stderr_carry_no_canary_url_or_host(self):
+        graph = _FakeGraph(_mixed_inbox())
+
+        code, stdout, stderr = self._run(graph.factory)
+
+        self.assertEqual(0, code)
+        (directory,) = self._report_dirs()
+        raw = (directory / REPORT_FILENAME).read_bytes()
+        raw.decode("ascii")
+        text = raw.decode("ascii")
+        for label, haystack in (("report", text), ("stdout", stdout), ("stderr", stderr)):
+            for forbidden in FORBIDDEN_TEXT + (CANARY_SIGNATURE, "http://", "https://"):
+                with self.subTest(stream=label, forbidden=forbidden):
+                    self.assertNotIn(forbidden, haystack)
+
+    def test_the_safe_links_message_is_recorded_only_as_a_candidate_ambiguous_anomaly(self):
+        graph = _FakeGraph(_mixed_inbox())
+        self._run(graph.factory)
+
+        (directory,) = self._report_dirs()
+        report = json.loads((directory / REPORT_FILENAME).read_text("utf-8"))
+        row = next(r for r in report["orders"] if r["order_id"] == "SAF001")
+        self.assertEqual(["candidate_ambiguous"], [a["reason"] for a in row["anomalies"]])
+        self.assertEqual(
+            fingerprint("CANARY-ID-009", 16), row["anomalies"][0]["message_fingerprint"]
+        )
+        self.assertIn(
+            ("review_ready_message_anomaly", "SAF001"),
+            [(a["action"], a["order_id"]) for a in report["operator_actions"]],
+        )
+
+    def test_failure_streams_never_echo_canaries_either(self):
+        graph = _FakeGraph(_mixed_inbox(), fail_on_fetch=3)
+
+        code, stdout, stderr = self._run(graph.factory)
+
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        for forbidden in FORBIDDEN_TEXT:
+            self.assertNotIn(forbidden, stderr)
 
 
 if __name__ == "__main__":

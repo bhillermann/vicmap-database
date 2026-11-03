@@ -5,17 +5,21 @@ unchanged ``GraphMailbox``, classifies every trusted order, and writes one
 redacted ``reports/<UTC timestamp>/inventory.json``. It never downloads an
 artifact and never touches a database (INV-06).
 
-The flag is required for now (D-98): argparse refuses a bare invocation until
-the batch-processing path exists and replaces the refusal with a
-closed-vocabulary failure. The report is written only after the scan has
-returned, so a Graph failure part-way through leaves no report directory
-behind (D-102).
+Without the flag the command refuses with the closed-vocabulary failure
+``batch_processing_not_implemented`` before reading any config or touching the
+filesystem (D-98); Phase 9 adds the processing loop behind the same command.
+The report is written only after the scan has returned, so a Graph failure
+part-way through leaves no report directory behind (D-102). Exit 0 means the
+scan and the report write both succeeded, however many orders need operator
+action (D-103); a failed write is a hard failure (D-104). Stdout carries only
+the one ``inventory_report_written`` event and stderr only failure events.
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Mapping
@@ -26,10 +30,31 @@ from read_mailbox import (
     load_inventory_config,
     validate_inventory_policy,
 )
-from vicmap_acquire.evidence import ReasonCode, SafeFailure, render_failure
+from vicmap_acquire.evidence import (
+    ReasonCode,
+    SafeFailure,
+    SuccessEvent,
+    render_failure,
+    render_success,
+)
 from vicmap_acquire.graph import GraphFailure, GraphMailbox
 from vicmap_acquire.inventory import InventoryPolicy, run_inventory
-from vicmap_acquire.report import assemble_inventory_report, write_inventory_report
+from vicmap_acquire.report import (
+    InventoryReportWriteFailed,
+    assemble_inventory_report,
+    write_inventory_report,
+)
+
+
+@dataclass(frozen=True)
+class InventoryRunOutcome:
+    """What one successful inventory-only run produced (counts, never rows)."""
+
+    report_path: Path
+    scan_reference_time: datetime
+    order_count: int
+    operator_action_count: int
+    informational_count: int
 
 
 def _utc_now() -> datetime:
@@ -42,8 +67,12 @@ def run_inventory_only(
     *,
     graph_factory: Callable[..., object] = GraphMailbox,
     clock: Callable[[], datetime] = _utc_now,
-) -> Path:
-    """Run the read-only inventory and return the written report path."""
+) -> InventoryRunOutcome:
+    """Run the read-only inventory and report what was written.
+
+    The clock is read exactly once: that instant is the scan reference time
+    and the source of the report directory name.
+    """
 
     validate_inventory_policy(config)
     reference_time = clock()
@@ -64,8 +93,16 @@ def run_inventory_only(
     report = assemble_inventory_report(
         result, fingerprint_hex_chars=config.fingerprint_hex_chars
     )
-    return write_inventory_report(
+    report_path = write_inventory_report(
         config.report_root, report, reference_time=reference_time
+    )
+    totals = report["totals"]
+    return InventoryRunOutcome(
+        report_path=report_path,
+        scan_reference_time=reference_time,
+        order_count=totals["orders"],
+        operator_action_count=totals["operator_actions"],
+        informational_count=totals["informational"],
     )
 
 
@@ -93,24 +130,45 @@ def main(
     parser.add_argument(
         "--inventory-only",
         action="store_true",
-        required=True,
         help="Scan the whole Inbox and write a report; download nothing.",
     )
     args = parser.parse_args(argv)
 
+    if not args.inventory_only:
+        # D-98: refuse before any config read, graph construction or
+        # filesystem access. Never silently run inventory.
+        _render_failure_safely(SafeFailure(ReasonCode.BATCH_PROCESSING_NOT_IMPLEMENTED))
+        return 1
+
     try:
         config = load_inventory_config(args.config)
-        run_inventory_only(
+        outcome = run_inventory_only(
             config,
             os.environ if environ is None else environ,
             graph_factory=graph_factory,
             clock=clock,
         )
+        # Rendered only after the report is durably written (D-100); a
+        # rendering fault falls through to internal_failure below.
+        render_success(
+            SuccessEvent.inventory_report_written(
+                report_directory=outcome.report_path.parent.name,
+                order_count=outcome.order_count,
+                operator_action_count=outcome.operator_action_count,
+                informational_count=outcome.informational_count,
+                scan_reference_time=outcome.scan_reference_time,
+            )
+        )
     except AcquisitionFailure as error:
         _render_failure_safely(error.failure)
         return 1
     except GraphFailure as error:
+        # D-102: graph_auth_failed, mailbox_access_failed or graph_scan_failed.
         _render_failure_safely(AcquisitionFailure(error.code).failure)
+        return 1
+    except InventoryReportWriteFailed:
+        # D-104: the report is the deliverable.
+        _render_failure_safely(SafeFailure(ReasonCode.INVENTORY_REPORT_WRITE_FAILED))
         return 1
     except (KeyboardInterrupt, SystemExit):
         raise
