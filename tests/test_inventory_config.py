@@ -15,6 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SHIPPED = (REPO_ROOT / "vicmap.toml").read_text(encoding="utf-8")
 
 _MARGIN_LINE = "expiry_margin_seconds = 3600"
+_RETENTION_LINE = "link_retention_days = 7"
 _REPORT_DIR_LINE = 'report_dir = "reports"'
 _LOOKBACK_LINE = "lookback_days = 15"
 _ORDER_IDS_LINE = 'allowed_order_ids = ["OK0VUZ"]'
@@ -73,6 +74,7 @@ class SharedConfigRegressionTest(_ConfigCase):
         self.assertEqual(200, discovery.max_compression_ratio)
         self.assertEqual("vicmap_reader", database.reader_user)
         self.assertEqual(3600, inventory.expiry_margin_seconds)
+        self.assertEqual(7, inventory.link_retention_days)
         self.assertEqual("reports", inventory.report_root.name)
         self.assertEqual(REPO_ROOT.resolve(), inventory.report_root.parent)
 
@@ -111,9 +113,12 @@ class InventoryConfigValidationTest(_ConfigCase):
     def test_expiry_margin_accepts_the_bounds(self):
         for value in (0, 3600, 604800):
             with self.subTest(value=value):
+                # D-107: retention must exceed the margin, so widen it for the
+                # 7-day margin bound.
                 text = _replace_once(
                     SHIPPED, _MARGIN_LINE, f"expiry_margin_seconds = {value}"
                 )
+                text = _replace_once(text, _RETENTION_LINE, "link_retention_days = 8")
                 self.assertEqual(value, self._load_inventory(text).expiry_margin_seconds)
 
     def test_expiry_margin_rejects_out_of_range_and_wrong_types(self):
@@ -171,6 +176,7 @@ class InventoryConfigValidationTest(_ConfigCase):
             fingerprint_hex_chars=16,
             expiry_margin_seconds=3600,
             report_root=self.root.resolve() / "reports",
+            link_retention_days=7,
         )
         values.update(overrides)
         return InventoryRunConfig(**values)
@@ -187,6 +193,64 @@ class InventoryConfigValidationTest(_ConfigCase):
             "margin above ceiling": {"expiry_margin_seconds": 604801},
             "non-Inbox folder": {"folder": "Archive"},
             "no senders": {"allowed_senders": ()},
+        }
+        for label, overrides in cases.items():
+            with self.subTest(case=label):
+                with self.assertRaises(AcquisitionFailure) as caught:
+                    read_mailbox.validate_inventory_policy(self._valid(**overrides))
+                self.assertEqual("config_invalid", caught.exception.code)
+
+
+class LinkRetentionConfigTest(_ConfigCase):
+    def _load(self, text: str) -> InventoryRunConfig:
+        return read_mailbox.load_inventory_config(self.write(text))
+
+    def _valid(self, **overrides) -> InventoryRunConfig:
+        return dataclasses.replace(self._load(SHIPPED), **overrides)
+
+    def test_shipped_value_is_seven_and_v01_loaders_still_load(self):
+        path = self.write(SHIPPED)
+        self.assertEqual(7, read_mailbox.load_inventory_config(path).link_retention_days)
+        for loader in _V01_LOADERS:
+            with self.subTest(loader=loader.__name__):
+                loader(path)
+
+    def test_accepts_the_bounds(self):
+        for value in (1, 7, 90):
+            with self.subTest(value=value):
+                text = _replace_once(SHIPPED, _RETENTION_LINE, f"link_retention_days = {value}")
+                self.assertEqual(value, self._load(text).link_retention_days)
+
+    def test_rejects_out_of_range_and_wrong_types(self):
+        for literal in ("0", "91", "-1", "true", "7.0", '"7"'):
+            with self.subTest(literal=literal):
+                text = _replace_once(SHIPPED, _RETENTION_LINE, f"link_retention_days = {literal}")
+                self.assertConfigInvalid(read_mailbox.load_inventory_config, text)
+
+    def test_retention_must_exceed_the_margin(self):
+        tight = _replace_once(SHIPPED, _RETENTION_LINE, "link_retention_days = 1")
+        refused = _replace_once(tight, _MARGIN_LINE, "expiry_margin_seconds = 86400")
+        self.assertConfigInvalid(read_mailbox.load_inventory_config, refused)
+        accepted = _replace_once(tight, _MARGIN_LINE, "expiry_margin_seconds = 86399")
+        self.assertEqual(86399, self._load(accepted).expiry_margin_seconds)
+
+    def test_missing_key_is_config_invalid(self):
+        text = _replace_once(SHIPPED, _RETENTION_LINE + "\n", "")
+        self.assertConfigInvalid(read_mailbox.load_inventory_config, text)
+
+    def test_extra_key_is_still_config_invalid(self):
+        text = _replace_once(SHIPPED, _RETENTION_LINE, _RETENTION_LINE + "\nextra_key = 1")
+        self.assertConfigInvalid(read_mailbox.load_inventory_config, text)
+
+    def test_validate_inventory_policy_rejects_direct_construction_bypasses(self):
+        read_mailbox.validate_inventory_policy(self._valid())
+        cases = {
+            "zero": {"link_retention_days": 0},
+            "above ceiling": {"link_retention_days": 91},
+            "bool": {"link_retention_days": True},
+            "float": {"link_retention_days": 7.0},
+            "equal to margin": {"link_retention_days": 1, "expiry_margin_seconds": 86400},
+            "below margin": {"link_retention_days": 1, "expiry_margin_seconds": 604800},
         }
         for label, overrides in cases.items():
             with self.subTest(case=label):

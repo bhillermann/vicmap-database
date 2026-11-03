@@ -81,6 +81,7 @@ reader_user = "vicmap_reader"
 
 [inventory]
 expiry_margin_seconds = 3600
+link_retention_days = 7
 report_dir = "reports"
 """
 

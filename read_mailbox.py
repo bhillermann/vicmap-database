@@ -101,7 +101,10 @@ _HOSTNAME = re.compile(
     r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
     r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 )
-_INVENTORY_KEYS = {"expiry_margin_seconds", "report_dir"}
+_INVENTORY_KEYS = {"expiry_margin_seconds", "link_retention_days", "report_dir"}
+# D-107: link_retention_days is bounded 1..90. The upper bound is a typo guard,
+# not a claim about the vendor's real retention (measured in Phase 9).
+_LINK_RETENTION_DAYS_BOUNDS = (1, 90)
 _ALLOWED_OUTPUT_NAMES = frozenset({"artifacts"})
 _ALLOWED_RUN_DIR_NAMES = frozenset({"runs"})
 _ALLOWED_REPORT_DIR_NAMES = frozenset({"reports"})
@@ -195,6 +198,7 @@ class InventoryRunConfig:
     fingerprint_hex_chars: int
     expiry_margin_seconds: int
     report_root: Path
+    link_retention_days: int
     trusted_authserv_ids: tuple[str, ...] = DEFAULT_TRUSTED_AUTHSERV_IDS
 
 
@@ -621,6 +625,13 @@ def validate_inventory_policy(config: InventoryRunConfig) -> None:
 
     _bounded_integer(config.fingerprint_hex_chars, 8, 64)
     _bounded_integer(config.expiry_margin_seconds, 0, 604800)
+    # D-107: a retention no longer than the margin would make nothing ever
+    # downloadable, so it is a configuration error rather than a quiet state.
+    retention_days = _bounded_integer(
+        config.link_retention_days, *_LINK_RETENTION_DAYS_BOUNDS
+    )
+    if retention_days * 86400 <= config.expiry_margin_seconds:
+        raise AcquisitionFailure("config_invalid")
 
     if (
         not isinstance(config.report_root, Path)
@@ -1148,6 +1159,9 @@ def load_inventory_config(path: Path) -> InventoryRunConfig:
                 inventory["expiry_margin_seconds"], 0, 604800
             ),
             report_root=report_root,
+            link_retention_days=_bounded_integer(
+                inventory["link_retention_days"], *_LINK_RETENTION_DAYS_BOUNDS
+            ),
             trusted_authserv_ids=acquisition_config.trusted_authserv_ids,
         )
         validate_inventory_policy(config)

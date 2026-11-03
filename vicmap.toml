@@ -55,6 +55,18 @@ reader_user = "vicmap_reader"
 # never starts a download the link cannot outlast. D-99: the inventory ignores
 # [mailbox] lookback_days and allowed_order_ids, which stay for the four v0.1
 # CLIs. D-100: reports go to timestamped, git-ignored directories.
+#
+# D-107: DataShare links are unsigned S3 object URLs with no expiry in them, so
+# a link is estimated to stay live for link_retention_days after the ready
+# notification was received, less expiry_margin_seconds. Older than that, the
+# order is "expired" and needs an operator-supplied zip. Signed parameters, if
+# a link ever carries them, can only shorten that window.
+# ASSUMPTION [ASSUMED]: the true retention is unmeasured; Phase 9 measures it.
+# 7 equals the weekly re-notification cadence seen in the 2026-11-02 live run,
+# the shortest window consistent with the vendor's behaviour. An under-estimate
+# only costs an unnecessary operator zip; an over-estimate would let Phase 9
+# try a dead link (which download.py still fails closed on).
 [inventory]
 expiry_margin_seconds = 3600
+link_retention_days = 7
 report_dir = "reports"
