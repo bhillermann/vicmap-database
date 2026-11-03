@@ -48,7 +48,7 @@ Requirements for this milestone. Each maps to roadmap phases.
 
 - [ ] **RPT-01**: After each run (including inventory-only), operator receives one redacted report listing every order with its classification, layers, target tables, status, and last-published delivery
 - [ ] **RPT-02**: The report lists outstanding operator actions — orders needing a zip (with the evidencing message), and collisions to resolve
-- [ ] **RPT-03**: The report contains no presigned URLs, credentials, or unredacted message content, following the closed-vocabulary evidence conventions
+- [x] **RPT-03**: The report contains no presigned URLs, credentials, or unredacted message content, following the closed-vocabulary evidence conventions
 - [ ] **RPT-04**: Operator can confirm baseline completion: every downloadable or expired order has its layers published and readable by `vicmap_reader`
 
 ## Future Requirements
@@ -102,7 +102,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | ADOPT-02 | Phase 7 | Pending |
 | RPT-01 | Phase 6 | Pending |
 | RPT-02 | Phase 6 | Pending |
-| RPT-03 | Phase 6 | Pending |
+| RPT-03 | Phase 6 | Complete |
 | RPT-04 | Phase 10 | Pending |
 
 **Coverage:**
