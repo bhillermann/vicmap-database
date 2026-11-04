@@ -61,12 +61,11 @@ reader_user = "vicmap_reader"
 # notification was received, less expiry_margin_seconds. Older than that, the
 # order is "expired" and needs an operator-supplied zip. Signed parameters, if
 # a link ever carries them, can only shorten that window.
-# ASSUMPTION [ASSUMED]: the true retention is unmeasured; Phase 9 measures it.
-# 7 equals the weekly re-notification cadence seen in the 2026-11-02 live run,
-# the shortest window consistent with the vendor's behaviour. An under-estimate
-# only costs an unnecessary operator zip; an over-estimate would let Phase 9
-# try a dead link (which download.py still fails closed on).
+# D-109: DataShare download links are valid for 15 days (operator-confirmed,
+# 2026-11-04), replacing the earlier 7-day assumption. An under-estimate only
+# costs an unnecessary operator zip; an over-estimate would let Phase 9 try a
+# dead link (which download.py still fails closed on).
 [inventory]
 expiry_margin_seconds = 3600
-link_retention_days = 7
+link_retention_days = 15
 report_dir = "reports"

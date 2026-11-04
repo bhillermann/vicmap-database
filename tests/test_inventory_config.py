@@ -15,7 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SHIPPED = (REPO_ROOT / "vicmap.toml").read_text(encoding="utf-8")
 
 _MARGIN_LINE = "expiry_margin_seconds = 3600"
-_RETENTION_LINE = "link_retention_days = 7"
+_RETENTION_LINE = "link_retention_days = 15"
 _REPORT_DIR_LINE = 'report_dir = "reports"'
 _LOOKBACK_LINE = "lookback_days = 15"
 _ORDER_IDS_LINE = 'allowed_order_ids = ["OK0VUZ"]'
@@ -74,7 +74,7 @@ class SharedConfigRegressionTest(_ConfigCase):
         self.assertEqual(200, discovery.max_compression_ratio)
         self.assertEqual("vicmap_reader", database.reader_user)
         self.assertEqual(3600, inventory.expiry_margin_seconds)
-        self.assertEqual(7, inventory.link_retention_days)
+        self.assertEqual(15, inventory.link_retention_days)
         self.assertEqual("reports", inventory.report_root.name)
         self.assertEqual(REPO_ROOT.resolve(), inventory.report_root.parent)
 
@@ -208,9 +208,9 @@ class LinkRetentionConfigTest(_ConfigCase):
     def _valid(self, **overrides) -> InventoryRunConfig:
         return dataclasses.replace(self._load(SHIPPED), **overrides)
 
-    def test_shipped_value_is_seven_and_v01_loaders_still_load(self):
+    def test_shipped_value_is_fifteen_and_v01_loaders_still_load(self):
         path = self.write(SHIPPED)
-        self.assertEqual(7, read_mailbox.load_inventory_config(path).link_retention_days)
+        self.assertEqual(15, read_mailbox.load_inventory_config(path).link_retention_days)
         for loader in _V01_LOADERS:
             with self.subTest(loader=loader.__name__):
                 loader(path)
