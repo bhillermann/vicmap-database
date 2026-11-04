@@ -1,8 +1,7 @@
 """One-scan whole-Inbox order inventory and per-order classification.
 
 Reuses ``graph.iter_message_metadata``/``get_message_mime`` unchanged
-(D-101), ``origin.verify_authenticated_origin`` (given each message's Graph
-received time, D-110), and
+(D-101), ``origin.verify_authenticated_origin`` unchanged, and
 ``candidates._mime_archive_links`` unchanged for ``ready``-kind link
 extraction. Never imports ``read_mailbox``, ``download``, ``staging``,
 ``publish`` or any database driver, and never calls ``requests`` itself --
@@ -303,10 +302,7 @@ def run_inventory(
 
         try:
             authenticated_sender = verify_authenticated_origin(
-                mime,
-                metadata.sender,
-                origin_policy,
-                received_datetime_utc=metadata.received_datetime_utc,
+                mime, metadata.sender, origin_policy
             )
         except OriginUnauthenticated:
             unauthenticated_message = MessageRef(

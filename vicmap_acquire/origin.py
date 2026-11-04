@@ -10,7 +10,6 @@ infrastructure, that binds it to an allowlisted sender domain?
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from email import policy as email_policy
 from email.parser import BytesParser
 
@@ -31,36 +30,10 @@ class OriginUnauthenticated(RuntimeError):
 
 
 # D-106: the RFC 8601 authserv-id Exchange Online has stamped at the start of
-# every Authentication-Results header since 2026-09-23. This is the only place
-# the literal may appear in Python code; every other module imports it.
+# Authentication-Results headers since 2026-09-23 -- not every one: it still
+# emits the legacy shape with no id intermittently (D-112). This is the only
+# place the literal may appear in Python code; every other module imports it.
 DEFAULT_TRUSTED_AUTHSERV_IDS = ("mx.microsoft.com",)
-
-# D-110 (amends D-106): a legacy-shape header (no authserv-id segment) counts
-# only for mail Graph received before this instant. Exchange Online began
-# stamping the authserv-id on 2026-09-23 but kept emitting the legacy shape
-# intermittently until 2026-10-06 22:30Z (measured live, 2026-11-04), so the
-# cutoff sits just after the last legacy header actually seen. Mail received
-# on or after it must carry only headers under a trusted authserv-id.
-LEGACY_AUTHENTICATION_RESULTS_CUTOFF_UTC = datetime(2026, 10, 7, tzinfo=timezone.utc)
-
-
-def _legacy_shape_allowed(received_datetime_utc: object) -> bool | None:
-    """D-110: True before the cutoff, False on/after it, None when unusable.
-
-    ``None`` (not a timezone-aware ``datetime``) makes every verdict fail
-    closed, whatever header shape the message carries.
-    """
-
-    if (
-        not isinstance(received_datetime_utc, datetime)
-        or received_datetime_utc.tzinfo is None
-        or received_datetime_utc.utcoffset() is None
-    ):
-        return None
-    return (
-        received_datetime_utc.astimezone(timezone.utc)
-        < LEGACY_AUTHENTICATION_RESULTS_CUTOFF_UTC
-    )
 
 
 @dataclass(frozen=True)
@@ -113,7 +86,7 @@ def parse_authentication_results_entries(
     The leading ``;``-segment is read as an RFC 8601 authserv-id only when it
     is one bare token plus an optional all-ASCII-digit version and holds no
     ``name=value`` token. When every token of the first segment is
-    ``name=value`` the header is the legacy (pre-2026-10-07) shape and
+    ``name=value`` the header has the legacy shape (no authserv-id) and
     ``authserv_id`` / ``version`` are ``None``. Anything else raises
     ``ValueError``. The id is returned ASCII-lowercased; whether it is
     trusted is the caller's decision.
@@ -233,33 +206,36 @@ def authentication_results_pass(
     from_domain: str,
     required_authentication_results: tuple[str, ...],
     trusted_authserv_ids: tuple[str, ...],
-    received_datetime_utc: datetime,
 ) -> bool:
     """Total verdict over a whole set of Authentication-Results header values.
 
-    True only when ``received_datetime_utc`` (Graph's received time) is
-    timezone-aware, there is at least one header, and every header (a)
-    parses, (b) is stamped by a trusted authserv-id at version 1 -- or, only
-    for mail received before ``LEGACY_AUTHENTICATION_RESULTS_CUTOFF_UTC``,
-    has the legacy shape (D-110) -- and (c) carries at least one result for
-    every required method, with *every* result for a required method a
-    ``pass`` (review WR-03: a later pass never masks an earlier failure).
-    Each dkim result's own ``header.d`` must align with ``from_domain`` and
-    each dmarc result's own ``header.from`` must equal it; a property in
-    another result's segment never counts.
+    True only when there is at least one header and every header (a) parses,
+    (b) is either stamped by a trusted authserv-id (version 1 when one is
+    given) or has the legacy shape with no authserv-id at all, and (c)
+    carries at least one result for every required method, with *every*
+    result for a required method a ``pass`` (review WR-03: a later pass
+    never masks an earlier failure). Each dkim result's own ``header.d``
+    must align with ``from_domain`` and each dmarc result's own
+    ``header.from`` must equal it; a property in another result's segment
+    never counts.
 
-    A header under any other authserv-id makes the result False rather than
-    being skipped (resolution R1), and so does a legacy-shape header on mail
-    received on or after the cutoff. The R1 rule alone cannot stop a forged
-    legacy header: an attacker chooses the legacy shape, and it would be the
-    only counted header on any delivery path where Exchange added none. The
-    D-110 cutoff is what closes that path for current mail. Never raises.
+    D-112 (supersedes the D-110/D-111 date cutoff): the legacy shape counts
+    on any date. Exchange Online emits both shapes for genuine mail, seconds
+    apart, so the shape is a per-front-end artefact and the receive time
+    carries no signal; the verdict does not take one. A header under any
+    other authserv-id still makes the result False rather than being skipped
+    (resolution R1), so a forged header cannot hide behind a foreign id.
+
+    Accepted residual risk (D-112): a sender can forge a legacy-shape header,
+    and R1 cannot reject it because it names no id. Because every header
+    must pass, the forgery only decides the verdict on an inbound path where
+    Exchange adds no Authentication-Results header of its own; wherever
+    Exchange stamps a header, that header must pass too. Every one of the
+    413 observed messages carried exactly one Exchange-stamped header.
+    Never raises.
     """
 
     try:
-        legacy_allowed = _legacy_shape_allowed(received_datetime_utc)
-        if legacy_allowed is None:
-            return False
         if not isinstance(header_values, tuple) or not header_values:
             return False
         if not all(isinstance(value, str) for value in header_values):
@@ -275,10 +251,8 @@ def authentication_results_pass(
 
         for value in header_values:
             authserv_id, version, results = parse_authentication_results_entries(value)
-            if authserv_id is None:
-                if not legacy_allowed:
-                    return False
-            else:
+            # D-112: a legacy-shape header (authserv_id None) counts on any date.
+            if authserv_id is not None:
                 if authserv_id not in trusted:
                     return False
                 if version is not None and version != "1":
@@ -351,16 +325,14 @@ def verify_authenticated_origin(
     mime_content: bytes,
     metadata_sender: str,
     policy: OriginPolicy,
-    *,
-    received_datetime_utc: datetime,
 ) -> str:
     """Return the authenticated ``From`` address, or raise ``OriginUnauthenticated``.
 
-    ``received_datetime_utc`` is the message's Graph received time; it
-    decides whether a legacy-shape header may count (D-110), and a missing
-    or naive value fails closed. Total with respect to its inputs: any
-    exception raised while parsing or evaluating the message is converted to
-    ``OriginUnauthenticated`` and nothing else escapes.
+    The Authentication-Results verdict is ``authentication_results_pass``
+    over the raw header values; under D-112 it depends on header content
+    only, never on when the message was received. Total with respect to its
+    inputs: any exception raised while parsing or evaluating the message is
+    converted to ``OriginUnauthenticated`` and nothing else escapes.
     """
 
     try:
@@ -401,7 +373,6 @@ def verify_authenticated_origin(
             from_domain=from_domain,
             required_authentication_results=policy.required_authentication_results,
             trusted_authserv_ids=policy.trusted_authserv_ids,
-            received_datetime_utc=received_datetime_utc,
         ):
             raise ValueError(
                 "Authentication-Results did not authenticate the From domain"

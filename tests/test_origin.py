@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import inspect
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 from email.message import EmailMessage
 
 from vicmap_acquire.candidates import CandidatePolicy
 from vicmap_acquire.inventory import InventoryPolicy
+from vicmap_acquire import origin as origin_module
 from vicmap_acquire.origin import (
     DEFAULT_TRUSTED_AUTHSERV_IDS,
-    LEGACY_AUTHENTICATION_RESULTS_CUTOFF_UTC,
     OriginPolicy,
     OriginUnauthenticated,
     authentication_results_pass,
@@ -40,36 +41,37 @@ TRUSTED_REAL_SHAPE = "mx.microsoft.com 1; " + _LEGACY_BODY
 LEGACY_REAL_SHAPE = _LEGACY_BODY
 BESTGUESS_LEGACY = _LEGACY_BODY.replace("dmarc=pass", "dmarc=bestguesspass")
 
+# D-112: the two shapes Exchange Online stamped on genuine DataShare mail four
+# seconds apart on 2026-11-04 (~01:36Z), verbatim apart from the RFC 5737 IP.
+# The legacy one was rejected by the old D-111 cutoff; both must now pass.
+LIVE_2026_11_04_LEGACY = (
+    "spf=pass (sender IP is 192.0.2.1) smtp.mailfrom=em418246.datashare.maps.vic.gov.au; "
+    "dkim=pass (signature was verified) header.d=datashare.maps.vic.gov.au;"
+    "dmarc=pass action=none header.from=datashare.maps.vic.gov.au;"
+    "compauth=pass reason=100"
+)
+LIVE_2026_11_04_TRUSTED = "mx.microsoft.com 1; " + LIVE_2026_11_04_LEGACY
+
 FROM_DOMAIN = "datashare.maps.vic.gov.au"
 REQUIRED = ("dkim", "dmarc", "compauth")
 TRUSTED = ("mx.microsoft.com",)
 
 
-# D-110: Graph received times either side of the legacy-header cutoff.
-PRE_CUTOFF = datetime(2026, 9, 7, 1, 2, 3, tzinfo=timezone.utc)
-POST_CUTOFF = datetime(2026, 10, 15, 1, 2, 3, tzinfo=timezone.utc)
-
-
-def _passes(
-    *values: str, trusted: tuple[str, ...] = TRUSTED, received: object = PRE_CUTOFF
-) -> bool:
+def _passes(*values: str, trusted: tuple[str, ...] = TRUSTED) -> bool:
     return authentication_results_pass(
         tuple(values),
         from_domain=FROM_DOMAIN,
         required_authentication_results=REQUIRED,
         trusted_authserv_ids=trusted,
-        received_datetime_utc=received,
     )
 
 
-def _passes_with(values, *, received: object = PRE_CUTOFF, **kwargs) -> bool:
-    return authentication_results_pass(values, received_datetime_utc=received, **kwargs)
+def _passes_with(values, **kwargs) -> bool:
+    return authentication_results_pass(values, **kwargs)
 
 
-def _verify(mime_content, sender, policy, *, received: object = PRE_CUTOFF) -> str:
-    return verify_authenticated_origin(
-        mime_content, sender, policy, received_datetime_utc=received
-    )
+def _verify(mime_content, sender, policy) -> str:
+    return verify_authenticated_origin(mime_content, sender, policy)
 
 
 def _policy(**overrides) -> OriginPolicy:
@@ -496,7 +498,6 @@ class PerResultPairingTest(unittest.TestCase):
         for value in probes:
             with self.subTest(value=value):
                 self.assertFalse(_passes(value))
-                self.assertFalse(_passes(value, received=POST_CUTOFF))
                 with self.assertRaises(OriginUnauthenticated):
                     _verify(_mime(auth_results=value), SENDER, _policy())
 
@@ -538,7 +539,7 @@ class PerResultPairingTest(unittest.TestCase):
             f"dmarc=pass header.from={d}; compauth=pass"
         )
         self.assertTrue(_passes(value))
-        self.assertTrue(_passes(TRUSTED_REAL_SHAPE, received=POST_CUTOFF))
+        self.assertTrue(_passes(TRUSTED_REAL_SHAPE))
 
     def test_entries_parser_keeps_every_result_with_its_own_properties(self):
         d = self.D
@@ -579,26 +580,22 @@ class OneMethodPerSegmentTest(unittest.TestCase):
     def test_reviewer_probe_inputs_fail(self):
         for value in self.PROBES:
             with self.subTest(value=value):
-                self.assertFalse(_passes(value, received=POST_CUTOFF))
-                self.assertFalse(_passes(value, received=PRE_CUTOFF))
+                self.assertFalse(_passes(value))
                 self.assertFalse(
                     _passes_with(
                         (value,),
-                        received=POST_CUTOFF,
                         from_domain=FROM_DOMAIN,
                         required_authentication_results=("dkim", "dmarc"),
                         trusted_authserv_ids=TRUSTED,
                     )
                 )
                 with self.assertRaises(OriginUnauthenticated):
-                    _verify(
-                        _mime(auth_results=value), SENDER, _policy(), received=POST_CUTOFF
-                    )
+                    _verify(_mime(auth_results=value), SENDER, _policy())
 
     def test_the_probes_differ_from_a_passing_header_only_by_the_extra_method(self):
         for value, extra in zip(self.PROBES, (" dkim=fail", " dmarc=fail", " compauth=fail")):
             with self.subTest(extra=extra):
-                self.assertTrue(_passes(value.replace(extra, "", 1), received=POST_CUTOFF))
+                self.assertTrue(_passes(value.replace(extra, "", 1)))
 
     def test_two_methods_in_either_order_or_both_passing_still_fail(self):
         d = self.D
@@ -613,7 +610,7 @@ class OneMethodPerSegmentTest(unittest.TestCase):
                     f"mx.microsoft.com 1; {segment}; "
                     f"dmarc=pass header.from={d}; compauth=pass"
                 )
-                self.assertFalse(_passes(value, received=POST_CUTOFF))
+                self.assertFalse(_passes(value))
 
     def test_the_entries_parser_raises_on_a_segment_naming_two_methods(self):
         with self.assertRaises(ValueError):
@@ -624,83 +621,93 @@ class OneMethodPerSegmentTest(unittest.TestCase):
             parse_authentication_results_entries("spf=pass compauth=fail")
 
     def test_one_method_per_segment_including_exchanges_real_shape_still_passes(self):
-        self.assertTrue(_passes(TRUSTED_REAL_SHAPE, received=POST_CUTOFF))
-        self.assertTrue(_passes(LEGACY_REAL_SHAPE, received=PRE_CUTOFF))
+        self.assertTrue(_passes(TRUSTED_REAL_SHAPE))
+        self.assertTrue(_passes(LEGACY_REAL_SHAPE))
 
 
-class LegacyHeaderCutoffTest(unittest.TestCase):
-    """D-110 (review WR-02): legacy-shape headers count only before 2026-10-07Z."""
+class LegacyShapeAcceptedTest(unittest.TestCase):
+    """D-112 (supersedes D-110/D-111): the legacy shape counts on any date."""
 
-    def test_the_cutoff_is_the_day_exchange_began_stamping_the_authserv_id(self):
+    def test_the_live_2026_11_04_legacy_shape_passes(self):
+        # Regression: this exact header was rejected by the D-111 cutoff.
+        self.assertTrue(_passes(LIVE_2026_11_04_LEGACY))
         self.assertEqual(
-            datetime(2026, 10, 7, 0, 0, tzinfo=timezone.utc),
-            LEGACY_AUTHENTICATION_RESULTS_CUTOFF_UTC,
+            (None, None), parse_authentication_results_field(LIVE_2026_11_04_LEGACY)[:2]
+        )
+        self.assertEqual(
+            SENDER, _verify(_mime(auth_results=LIVE_2026_11_04_LEGACY), SENDER, _policy())
+        )
+        self.assertEqual(
+            SENDER,
+            _verify(_raw_mime(LIVE_2026_11_04_LEGACY.encode("ascii")), SENDER, _policy()),
         )
 
-    def test_a_forged_legacy_header_alone_no_longer_passes_current_mail(self):
-        self.assertTrue(_passes(LEGACY_REAL_SHAPE, received=PRE_CUTOFF))
-        self.assertFalse(_passes(LEGACY_REAL_SHAPE, received=POST_CUTOFF))
-        legacy_mime = _mime(auth_results=LEGACY_REAL_SHAPE)
-        self.assertEqual(SENDER, _verify(legacy_mime, SENDER, _policy(), received=PRE_CUTOFF))
-        with self.assertRaises(OriginUnauthenticated):
-            _verify(legacy_mime, SENDER, _policy(), received=POST_CUTOFF)
+    def test_the_live_trusted_shape_from_four_seconds_earlier_passes(self):
+        self.assertTrue(_passes(LIVE_2026_11_04_TRUSTED))
+        self.assertEqual(
+            SENDER, _verify(_mime(auth_results=LIVE_2026_11_04_TRUSTED), SENDER, _policy())
+        )
 
-    def test_a_legacy_header_beside_a_trusted_one_fails_current_mail(self):
+    def test_a_legacy_header_beside_a_trusted_one_passes_in_either_order(self):
         for values in (
             (TRUSTED_REAL_SHAPE, LEGACY_REAL_SHAPE),
             (LEGACY_REAL_SHAPE, TRUSTED_REAL_SHAPE),
+            (LIVE_2026_11_04_TRUSTED, LIVE_2026_11_04_LEGACY),
         ):
             with self.subTest(values=values):
-                self.assertTrue(_passes(*values, received=PRE_CUTOFF))
-                self.assertFalse(_passes(*values, received=POST_CUTOFF))
-                with self.assertRaises(OriginUnauthenticated):
-                    _verify(
-                        _mime(auth_results=values), SENDER, _policy(), received=POST_CUTOFF
-                    )
-
-    def test_trusted_headers_pass_on_both_sides_of_the_cutoff(self):
-        for received in (PRE_CUTOFF, POST_CUTOFF):
-            with self.subTest(received=received):
-                self.assertTrue(_passes(TRUSTED_REAL_SHAPE, received=received))
+                self.assertTrue(_passes(*values))
                 self.assertEqual(
-                    SENDER,
-                    _verify(
-                        _mime(auth_results=TRUSTED_REAL_SHAPE),
-                        SENDER,
-                        _policy(),
-                        received=received,
-                    ),
+                    SENDER, _verify(_mime(auth_results=values), SENDER, _policy())
                 )
 
-    def test_the_boundary_is_exact_and_offset_independent(self):
-        cutoff = LEGACY_AUTHENTICATION_RESULTS_CUTOFF_UTC
-        plus_ten = timezone(timedelta(hours=10))
-        cases = (
-            (cutoff - timedelta(microseconds=1), True),
-            (cutoff, False),
-            (cutoff + timedelta(microseconds=1), False),
-            # 2026-10-07T09:59:59+10:00 is still 2026-10-06 in UTC.
-            (datetime(2026, 10, 7, 9, 59, 59, tzinfo=plus_ten), True),
-            (datetime(2026, 10, 7, 10, 0, 0, tzinfo=plus_ten), False),
-        )
-        for received, expected in cases:
-            with self.subTest(received=received):
-                self.assertEqual(expected, _passes(LEGACY_REAL_SHAPE, received=received))
-
-    def test_a_missing_or_naive_received_time_fails_closed_for_every_shape(self):
-        for received in (
-            None,
-            datetime(2026, 9, 7, 1, 2, 3),
-            "2026-09-07T01:02:03Z",
-            1788224523,
+    def test_every_header_must_still_pass_beside_a_legacy_one(self):
+        # A passing forged legacy header cannot rescue a failing Exchange
+        # header, and a failing legacy one fails a passing trusted one.
+        for values in (
+            (LIVE_2026_11_04_LEGACY, LIVE_2026_11_04_TRUSTED.replace("dkim=pass", "dkim=fail")),
+            (LIVE_2026_11_04_TRUSTED, LIVE_2026_11_04_LEGACY.replace("dkim=pass", "dkim=fail")),
+            (LIVE_2026_11_04_LEGACY, "evil.example 1; " + LIVE_2026_11_04_LEGACY),
+            (LIVE_2026_11_04_TRUSTED, BESTGUESS_LEGACY),
         ):
-            for value in (TRUSTED_REAL_SHAPE, LEGACY_REAL_SHAPE):
-                with self.subTest(received=received, value=value):
-                    self.assertFalse(_passes(value, received=received))
-                    with self.assertRaises(OriginUnauthenticated):
-                        _verify(
-                            _mime(auth_results=value), SENDER, _policy(), received=received
-                        )
+            with self.subTest(values=values):
+                self.assertFalse(_passes(*values))
+                with self.assertRaises(OriginUnauthenticated):
+                    _verify(_mime(auth_results=values), SENDER, _policy())
+
+    def test_r1_an_untrusted_authserv_id_still_fails_closed(self):
+        for value in (
+            "evil.example 1; " + LIVE_2026_11_04_LEGACY,
+            "mx.microsoft.com.evil.example 1; " + LIVE_2026_11_04_LEGACY,
+        ):
+            with self.subTest(value=value):
+                self.assertFalse(_passes(value))
+                with self.assertRaises(OriginUnauthenticated):
+                    _verify(_mime(auth_results=value), SENDER, _policy())
+
+    def test_a_legacy_header_must_still_pass_and_align_on_its_own_terms(self):
+        for value in (
+            LIVE_2026_11_04_LEGACY.replace("dmarc=pass", "dmarc=bestguesspass"),
+            LIVE_2026_11_04_LEGACY.replace("compauth=pass", "compauth=fail"),
+            LIVE_2026_11_04_LEGACY.replace(
+                "header.d=datashare.maps.vic.gov.au", "header.d=evil.example"
+            ),
+            LIVE_2026_11_04_LEGACY.replace(
+                "header.from=datashare.maps.vic.gov.au", "header.from=evil.example"
+            ),
+            LIVE_2026_11_04_LEGACY.replace("dkim=pass", "dkim=pass dkim=fail"),
+        ):
+            with self.subTest(value=value):
+                self.assertFalse(_passes(value))
+
+    def test_the_verdict_takes_no_received_time(self):
+        # D-112: nothing about the receive date can change the verdict.
+        self.assertFalse(hasattr(origin_module, "LEGACY_AUTHENTICATION_RESULTS_CUTOFF_UTC"))
+        self.assertFalse(hasattr(origin_module, "_legacy_shape_allowed"))
+        for function in (authentication_results_pass, verify_authenticated_origin):
+            with self.subTest(function=function.__name__):
+                self.assertNotIn(
+                    "received_datetime_utc", inspect.signature(function).parameters
+                )
 
 
 def _raw_mime(*auth_values: bytes) -> bytes:

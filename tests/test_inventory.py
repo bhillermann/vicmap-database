@@ -47,8 +47,17 @@ _BODY = (
     "dmarc=pass action=none header.from=datashare.maps.vic.gov.au;"
     "compauth=pass reason=100"
 )
-TRUSTED_AUTH = "mx.microsoft.com 1; " + _BODY  # mail after 2026-10-07
-LEGACY_AUTH = _BODY  # mail before 2026-10-07
+# D-112: Exchange emits both shapes on any date; both count.
+TRUSTED_AUTH = "mx.microsoft.com 1; " + _BODY
+LEGACY_AUTH = _BODY
+# The legacy shape a live run saw on genuine mail at 2026-11-04 ~01:36Z, which
+# the old D-111 cutoff rejected (IP is RFC 5737).
+LIVE_LEGACY_AUTH = (
+    "spf=pass (sender IP is 192.0.2.1) smtp.mailfrom=em418246.datashare.maps.vic.gov.au; "
+    "dkim=pass (signature was verified) header.d=datashare.maps.vic.gov.au;"
+    "dmarc=pass action=none header.from=datashare.maps.vic.gov.au;"
+    "compauth=pass reason=100"
+)
 DKIM_FAIL_AUTH = TRUSTED_AUTH.replace("dkim=pass", "dkim=fail")
 BESTGUESS_AUTH = TRUSTED_AUTH.replace("dmarc=pass", "dmarc=bestguesspass")
 OTHER_AUTHSERV_AUTH = "evil.example.net 1; " + _BODY
@@ -312,19 +321,53 @@ class ScanDispositionTest(unittest.TestCase):
         self.assertEqual(["NEW222", "OLD111"], [o.order_id for o in result.orders])
         self.assertEqual((), result.informational)
 
-    def test_a_legacy_header_on_mail_received_after_the_cutoff_is_unauthenticated(self):
-        # D-110: the message's own Graph received time decides, not the scan time.
-        result, _ = scan(
-            [
-                ready("old", "OLD111", datetime(2026, 10, 6, 23, 59, tzinfo=timezone.utc), auth=LEGACY_AUTH),
-                ready("new", "NEW222", datetime(2026, 10, 7, 0, 0, tzinfo=timezone.utc), auth=LEGACY_AUTH),
-            ]
+    def test_a_legacy_header_counts_whatever_the_received_time(self):
+        # D-112 (supersedes D-110/D-111): no date cutoff. The live 2026-11-04
+        # pair -- trusted shape, then legacy shape four seconds later -- both
+        # join their orders, as does legacy mail on the old cutoff instant.
+        live = datetime(2026, 11, 4, 1, 36, 0, tzinfo=timezone.utc)
+        result = run_inventory(
+            FakeGraph(
+                [
+                    ready("old", "OLD111", datetime(2026, 10, 6, 23, 59, tzinfo=timezone.utc), auth=LEGACY_AUTH),
+                    ready("mid", "MID222", datetime(2026, 10, 7, 0, 0, tzinfo=timezone.utc), auth=LEGACY_AUTH),
+                    ready("trs", "TRS333", live, auth=TRUSTED_AUTH),
+                    ready("lgc", "LGC444", live + timedelta(seconds=4), auth=LIVE_LEGACY_AUTH),
+                ]
+            ),
+            policy(),
+            reference_time=live + timedelta(minutes=10),
         )
-        self.assertEqual(["OLD111"], [o.order_id for o in result.orders])
         self.assertEqual(
-            [("NEW222", InventoryNote.ORIGIN_UNAUTHENTICATED)],
-            [(row.order_id, row.note) for row in result.informational],
+            ["LGC444", "MID222", "OLD111", "TRS333"],
+            sorted(o.order_id for o in result.orders),
         )
+        self.assertEqual(
+            ref("lgc", live + timedelta(seconds=4)),
+            order_map(result)["LGC444"].selected_message,
+        )
+        self.assertEqual((), order_map(result)["LGC444"].notes)
+        self.assertEqual((), result.informational)
+
+    def test_a_newer_live_legacy_header_is_selected_not_flagged(self):
+        # The WR-02 note must not fire for genuine legacy-shape mail any more.
+        older = datetime(2026, 11, 3, 1, 0, tzinfo=timezone.utc)
+        newer = datetime(2026, 11, 4, 1, 36, 4, tzinfo=timezone.utc)
+        result = run_inventory(
+            FakeGraph(
+                [
+                    ready("r-old", "AAA111", older, auth=TRUSTED_AUTH),
+                    ready("r-new", "AAA111", newer, auth=LIVE_LEGACY_AUTH),
+                ]
+            ),
+            policy(),
+            reference_time=newer + timedelta(minutes=10),
+        )
+        order = order_map(result)["AAA111"]
+        self.assertEqual(ref("r-new", newer), order.selected_message)
+        self.assertEqual(2, order.ready_count)
+        self.assertEqual((), order.notes)
+        self.assertEqual((), result.informational)
 
     def test_untrusted_authserv_id_and_bestguesspass_stay_unauthenticated(self):
         result, _ = scan(
@@ -899,10 +942,16 @@ class ClassificationRulesTest(unittest.TestCase):
 
 
 class NewerUnauthenticatedMessageTest(unittest.TestCase):
-    """Review iteration 2 WR-02: a rejected newer message is never silent."""
+    """Review iteration 2 WR-02: a rejected newer message is never silent.
 
-    # Either side of the D-111 cutoff, both inside the 7-day test retention
-    # of a reference time just after the cutoff.
+    D-112 removed the date cutoff, so a legacy-shape header no longer makes
+    mail unauthenticated. The rejected messages below are genuinely
+    unauthenticated instead: ``dmarc=bestguesspass``, an untrusted
+    authserv-id (R1) or a failing dkim result.
+    """
+
+    # Two deliveries 4.5 hours apart, both inside the 7-day test retention
+    # of the reference time.
     REFERENCE = datetime(2026, 10, 9, 0, 0, tzinfo=timezone.utc)
     OLDER = datetime(2026, 10, 6, 22, 30, tzinfo=timezone.utc)
     NEWER = datetime(2026, 10, 7, 3, 0, tzinfo=timezone.utc)
@@ -910,32 +959,35 @@ class NewerUnauthenticatedMessageTest(unittest.TestCase):
     def _scan(self, messages):
         return run_inventory(FakeGraph(messages), policy(), reference_time=self.REFERENCE)
 
-    def test_a_legacy_header_after_the_cutoff_flags_an_in_window_fallback(self):
-        result = self._scan(
-            [
-                ready("r-old", "AAA111", self.OLDER, auth=LEGACY_AUTH),
-                ready("r-new", "AAA111", self.NEWER, auth=LEGACY_AUTH),
-            ]
-        )
-        order = order_map(result)["AAA111"]
-        older, newer = ref("r-old", self.OLDER), ref("r-new", self.NEWER)
-        # The classification is unchanged: the older delivery is still in-window.
-        self.assertEqual(OrderStatus.DOWNLOADABLE, order.status)
-        self.assertEqual(older, order.selected_message)
-        self.assertEqual(1, order.ready_count)
-        self.assertEqual(older, order.evidence_message)
-        # The row and the operator actions both say a newer message was rejected.
-        self.assertEqual(
-            (MessageNote(InventoryNote.NEWER_UNAUTHENTICATED_MESSAGE, newer),), order.notes
-        )
-        self.assertEqual(
-            ((OperatorAction.REVIEW_NEWER_UNAUTHENTICATED_MESSAGE, newer),),
-            required_actions(order),
-        )
-        self.assertEqual(
-            [("AAA111", InventoryNote.ORIGIN_UNAUTHENTICATED, newer)],
-            [(row.order_id, row.note, row.message) for row in result.informational],
-        )
+    def test_an_unauthenticated_newer_ready_flags_an_in_window_fallback(self):
+        for rejected_auth in (BESTGUESS_AUTH, OTHER_AUTHSERV_AUTH):
+            with self.subTest(rejected_auth=rejected_auth):
+                result = self._scan(
+                    [
+                        ready("r-old", "AAA111", self.OLDER, auth=LEGACY_AUTH),
+                        ready("r-new", "AAA111", self.NEWER, auth=rejected_auth),
+                    ]
+                )
+                order = order_map(result)["AAA111"]
+                older, newer = ref("r-old", self.OLDER), ref("r-new", self.NEWER)
+                # The classification is unchanged: the older delivery is in-window.
+                self.assertEqual(OrderStatus.DOWNLOADABLE, order.status)
+                self.assertEqual(older, order.selected_message)
+                self.assertEqual(1, order.ready_count)
+                self.assertEqual(older, order.evidence_message)
+                # The row and the operator actions both say a newer one was rejected.
+                self.assertEqual(
+                    (MessageNote(InventoryNote.NEWER_UNAUTHENTICATED_MESSAGE, newer),),
+                    order.notes,
+                )
+                self.assertEqual(
+                    ((OperatorAction.REVIEW_NEWER_UNAUTHENTICATED_MESSAGE, newer),),
+                    required_actions(order),
+                )
+                self.assertEqual(
+                    [("AAA111", InventoryNote.ORIGIN_UNAUTHENTICATED, newer)],
+                    [(row.order_id, row.note, row.message) for row in result.informational],
+                )
 
     def test_an_older_rejected_message_adds_no_note(self):
         result = self._scan(
@@ -974,9 +1026,9 @@ class NewerUnauthenticatedMessageTest(unittest.TestCase):
         result = self._scan(
             [
                 ready("r-old", "AAA111", self.OLDER, auth=LEGACY_AUTH),
-                msg("i-bad", ORDER_ISSUE.format(order_id="AAA111"), self.NEWER, auth=LEGACY_AUTH),
+                msg("i-bad", ORDER_ISSUE.format(order_id="AAA111"), self.NEWER, auth=BESTGUESS_AUTH),
                 ready("b-old", "BBB222", self.OLDER, auth=LEGACY_AUTH),
-                msg("c-bad", CONFIRMATION.format(order_id="BBB222"), self.NEWER, auth=LEGACY_AUTH),
+                msg("c-bad", CONFIRMATION.format(order_id="BBB222"), self.NEWER, auth=BESTGUESS_AUTH),
             ]
         )
         orders = order_map(result)
@@ -992,7 +1044,7 @@ class NewerUnauthenticatedMessageTest(unittest.TestCase):
         result = self._scan(
             [
                 msg("c-1", CONFIRMATION.format(order_id="AAA111"), self.OLDER, auth=LEGACY_AUTH),
-                ready("r-bad", "AAA111", self.NEWER, auth=LEGACY_AUTH),
+                ready("r-bad", "AAA111", self.NEWER, auth=OTHER_AUTHSERV_AUTH),
             ]
         )
         order = order_map(result)["AAA111"]
@@ -1007,7 +1059,7 @@ class NewerUnauthenticatedMessageTest(unittest.TestCase):
         )
 
     def test_an_order_with_only_rejected_mail_still_has_no_row(self):
-        result = self._scan([ready("r-bad", "AAA111", self.NEWER, auth=LEGACY_AUTH)])
+        result = self._scan([ready("r-bad", "AAA111", self.NEWER, auth=BESTGUESS_AUTH)])
         self.assertEqual((), result.orders)
         self.assertEqual(1, len(result.informational))
 

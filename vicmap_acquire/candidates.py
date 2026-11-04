@@ -298,7 +298,6 @@ def recognize_candidate(
             required_authentication_results=candidate_policy.required_authentication_results,
             trusted_authserv_ids=candidate_policy.trusted_authserv_ids,
         ),
-        received_datetime_utc=metadata.received_datetime_utc,
     )
     links = _mime_archive_links(loaded_mime)
     if len(links) != 1:

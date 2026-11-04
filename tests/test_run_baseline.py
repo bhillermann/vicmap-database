@@ -35,10 +35,10 @@ from vicmap_acquire.inventory import INVENTORY_CUTOFF_UTC
 
 SENDER = "noreply@datashare.maps.vic.gov.au"
 MAILBOX = "automations@vegetationlink.com.au"
-# D-110/D-111: every fixture carries the trusted authserv-id shape, which
-# counts on both sides of the 2026-10-07T00:00Z legacy-header cutoff. The
-# fixtures fall on both sides of it too; a legacy-shape header would still
-# count for the earlier ones and would fail closed for the later ones.
+# D-112: these fixtures carry the trusted authserv-id shape. A legacy-shape
+# header (no authserv-id) would count just the same on any of their dates, as
+# there is no date cutoff; test_a_live_legacy_shape_header_authenticates_end_to_end
+# pins that through the CLI.
 AUTH_RESULTS_PASS = (
     "mx.microsoft.com 1; "
     "spf=pass smtp.mailfrom=maps.vic.gov.au;"
@@ -542,6 +542,14 @@ _AUTH_BODY = (
     "compauth=pass reason=100"
 )
 TRUSTED_AUTH = "mx.microsoft.com 1; " + _AUTH_BODY
+# D-112: the legacy shape seen on genuine mail at 2026-11-04 ~01:36Z, four
+# seconds after a trusted-shape one; the old D-111 cutoff rejected it.
+LIVE_LEGACY_AUTH = (
+    "spf=pass (sender IP is 192.0.2.1) smtp.mailfrom=em418246.datashare.maps.vic.gov.au; "
+    "dkim=pass (signature was verified) header.d=datashare.maps.vic.gov.au;"
+    "dmarc=pass action=none header.from=datashare.maps.vic.gov.au;"
+    "compauth=pass reason=100"
+)
 READY_HASH_SUBJECT = "Your order #{order_id} is ready to download"
 CONFIRMATION_SUBJECT = "Your DataShare Order {order_id} is confirmed"
 ISSUE_SUBJECT = "There was an issue with your DataShare Order {order_id}"
@@ -796,6 +804,43 @@ class InventoryOnlyCliContractTest(_CliCase):
         self.assertEqual(12, report["messages_scanned"])
         # Review WR-05: the trusted "RE:" reply is counted, never described.
         self.assertEqual(1, report["totals"]["allowlisted_unrecognised_subject"])
+
+    def test_a_live_legacy_shape_header_authenticates_end_to_end(self):
+        # D-112: the live 2026-11-04 pair, trusted shape then legacy shape
+        # four seconds later. Both orders are downloadable; nothing is
+        # reported as origin_unauthenticated.
+        live = datetime(2026, 11, 4, 1, 36, 0, tzinfo=timezone.utc)
+        graph = _FakeGraph(
+            [
+                _entry(
+                    "CANARY-ID-TRS",
+                    READY_SUBJECT.format(order_id="TRS001"),
+                    live,
+                    f"Download: {_canary_url('TRS001', 'T')}\n",
+                ),
+                _entry(
+                    "CANARY-ID-LGC",
+                    READY_SUBJECT.format(order_id="LGC001"),
+                    live + timedelta(seconds=4),
+                    f"Download: {_canary_url('LGC001', 'L')}\n",
+                    auth=LIVE_LEGACY_AUTH,
+                ),
+            ]
+        )
+
+        code, _stdout, stderr = self._run(
+            graph.factory, clock=lambda: live + timedelta(minutes=10)
+        )
+
+        self.assertEqual(0, code)
+        self.assertEqual("", stderr)
+        (directory,) = self._report_dirs()
+        report = json.loads((directory / REPORT_FILENAME).read_text("utf-8"))
+        self.assertEqual(
+            {"LGC001": "downloadable", "TRS001": "downloadable"},
+            {row["order_id"]: row["status"] for row in report["orders"]},
+        )
+        self.assertEqual([], report["informational"])
 
     def test_every_order_needing_action_still_exits_zero(self):
         old = RUN_TIME - timedelta(days=60)

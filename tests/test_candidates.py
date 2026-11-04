@@ -71,12 +71,14 @@ def _bare_email_head() -> str:
     )
 
 
-def _mime(*, plain: str | None = None, html: str | None = None) -> bytes:
+def _mime(
+    *, plain: str | None = None, html: str | None = None, auth: str = AUTH_RESULTS_PASS
+) -> bytes:
     message = EmailMessage()
     message["From"] = SENDER
     message["To"] = "automations@vegetationlink.com.au"
     message["Subject"] = READY.format(order_id="OK0VUZ")
-    message["Authentication-Results"] = AUTH_RESULTS_PASS
+    message["Authentication-Results"] = auth
     if plain is not None:
         message.set_content(plain)
         if html is not None:
@@ -415,12 +417,27 @@ class CandidateRecognitionTest(unittest.TestCase):
 
         self.assertEqual("candidate_ambiguous", caught.exception.code)
 
-    def test_legacy_header_counts_only_for_mail_received_before_the_cutoff(self):
-        # D-110: the v0.1 path passes the message's Graph received time through.
-        mime_bytes = _mime(plain=f"Download {_url()}")  # legacy-shape header
-        for received, accepted in (
-            (datetime(2026, 10, 6, 23, 59, 59, tzinfo=timezone.utc), True),
-            (datetime(2026, 10, 7, 0, 0, 0, tzinfo=timezone.utc), False),
+    def test_legacy_header_counts_whatever_the_received_time(self):
+        # D-112 (supersedes D-110/D-111): the v0.1 path accepts a legacy-shape
+        # header on any date, including the live 2026-11-04 shape the old
+        # cutoff stranded. An untrusted authserv-id still fails closed (R1).
+        live_legacy = (
+            "spf=pass (sender IP is 192.0.2.1) "
+            "smtp.mailfrom=em418246.datashare.maps.vic.gov.au; "
+            "dkim=pass (signature was verified) header.d=datashare.maps.vic.gov.au;"
+            "dmarc=pass action=none header.from=datashare.maps.vic.gov.au;"
+            "compauth=pass reason=100"
+        )
+        body = f"Download {_url()}"
+        accepted = (
+            _mime(plain=body),  # the fixture's own legacy-shape header
+            _mime(plain=body, auth=live_legacy),
+        )
+        rejected = _mime(plain=body, auth="evil.example 1; " + live_legacy)
+        for received in (
+            datetime(2026, 9, 7, 1, 2, 3, tzinfo=timezone.utc),
+            datetime(2026, 10, 7, 0, 0, 0, tzinfo=timezone.utc),
+            datetime(2026, 11, 4, 1, 36, 0, tzinfo=timezone.utc),
         ):
             metadata = MessageMetadata(
                 graph_message_id="opaque-candidate-id",
@@ -429,11 +446,10 @@ class CandidateRecognitionTest(unittest.TestCase):
                 subject=READY.format(order_id="OK0VUZ"),
             )
             with self.subTest(received=received):
-                if accepted:
+                for mime_bytes in accepted:
                     self.assertEqual("OK0VUZ", _recognize(metadata, mime_bytes).order_id)
-                else:
-                    with self.assertRaises(OriginUnauthenticated):
-                        _recognize(metadata, mime_bytes)
+                with self.assertRaises(OriginUnauthenticated):
+                    _recognize(metadata, rejected)
 
     def test_empty_bytes_mime_fails_closed_before_any_link_extraction(self):
         with self.assertRaises(OriginUnauthenticated) as caught:
