@@ -76,11 +76,11 @@ Plans:
 
 *Premise corrected 2026-11-05 (07-CONTEXT.md D-113): a fresh OK0VUZ publish never failed as UNPROVEN; the real gap was that publishing silently replaced any live table no order owns.*
 
-**Plans**: 6 plans
+**Plans**: 1/6 plans executed
 
 Plans:
 **Wave 1**
-- [ ] 07-01-PLAN.md — Tracer: v2 audit DDL (six tables, SELECT+INSERT only) and `audit.py` ownership claim proven live in a rolled-back transaction; ownership oracle; append-only record/read helpers for the Phase 9 tables
+- [x] 07-01-PLAN.md — Tracer: v2 audit DDL (six tables, SELECT+INSERT only) and `audit.py` ownership claim proven live in a rolled-back transaction; ownership oracle; append-only record/read helpers for the Phase 9 tables
 - [ ] 07-02-PLAN.md — Driver-free `adoption.py`: schema digest (server-side oracle) and owner suggestion from run manifests, live sequence name and inventory annotation (independent differential oracle)
 
 **Wave 2** *(blocked on Wave 1 completion)*
