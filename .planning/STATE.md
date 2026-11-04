@@ -4,17 +4,17 @@ milestone: v0.2
 milestone_name: Load All Layers
 current_phase: 06
 current_phase_name: Inbox Inventory, Classification and Report
-status: executing
-stopped_at: Completed 06-05-PLAN.md
-last_updated: "2026-11-03T23:38:37.699Z"
+status: verifying
+stopped_at: Completed 06-06-PLAN.md
+last_updated: "2026-11-04T00:37:55.903Z"
 last_activity: 2026-11-02
 last_activity_desc: Phase 06 execution resumed (wave continue)
-state_head: 45d69a82071fafbc56be73f637ddd50a31fbfa78
+state_head: 9b1ed2d7aa79f50bc37f9543ff784c19717a869a
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 7
-  completed_plans: 6
+  completed_plans: 7
   percent: 0
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-09-30)
 
 **Milestone:** v0.2 Load All Layers
 **Current phase:** 06
-**Status:** Ready to execute
+**Status:** Phase complete — ready for verification
 
 ## Session Log
 
@@ -47,15 +47,15 @@ See: .planning/PROJECT.md (updated 2026-09-30)
 
 Phase: 06 (Inbox Inventory, Classification and Report) — EXECUTING
 Plan: 6 of 6
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-11-02 — Phase 06 execution resumed (wave continue)
 
 Progress: [░░░░░░░░░░] 0%
 
 ## Session
 
-**Last session:** 2026-11-03T23:38:37.655Z
-**Stopped at:** Completed 06-05-PLAN.md
+**Last session:** 2026-11-04T00:37:55.864Z
+**Stopped at:** Completed 06-06-PLAN.md
 **Resume file:** None
 
 Next: /gsd-plan-phase 6
@@ -104,6 +104,7 @@ Next: /gsd-plan-phase 6
 | Phase 06 P03 | 15min | 3 tasks | 10 files |
 | Phase 06 P04 | 15min | 2 tasks | 2 files |
 | Phase 06 P05 | 20min | 2 tasks | 2 files |
+| Phase 06 P06 | 2 sessions | 2 tasks | 6 files |
 
 ## Decisions
 
@@ -209,6 +210,8 @@ Next: /gsd-plan-phase 6
 - [Phase 06]: 06-04: write_inventory_report refuses non-ASCII canonical JSON and removes only the directory it created, also on KeyboardInterrupt
 - [Phase 06]: 06-05: only usable ready messages compete with order-issue messages for the latest event; a malformed newer ready message stays in anomalies
 - [Phase 06]: 06-05: allow_order_id_mismatch true makes a mismatched ready message usable under the subject ID and records an order_id_mismatch note; false makes it unusable
+- [Phase 06]: D-109: DataShare links valid 15 days; link_retention_days ships as 15
+- [Phase 06]: RPT-01/RPT-02 withheld at 06-06 close: layers, target tables, last-published and collisions are not_yet_known until Phases 9/10
 
 ### Pending Todos
 

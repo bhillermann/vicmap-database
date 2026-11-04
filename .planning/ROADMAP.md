@@ -43,7 +43,7 @@
   4. Operator can run an inventory-only mode that performs the full scan and classification and writes the report, without downloading or loading anything
   5. The operator receives one redacted report (no presigned URLs, credentials, or unredacted message content) listing every order's classification and outstanding operator actions — such as which orders need a supplied zip — after every run, including inventory-only runs
 
-**Plans**: 6/7 plans executed
+**Plans**: 7/7 plans executed
 
 Plans:
 **Wave 1**
@@ -61,7 +61,7 @@ Plans:
 - [x] 06-05-PLAN.md — Per-message dispositions (D-95/D-101/D-102) and per-order classification rules (D-94/D-97/D-107/D-108/INV-03)
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 06-06-PLAN.md — Closed vocabulary + final CLI exit contract (D-98/D-100/D-102–D-104), INV-06 enforcement, end-to-end canaries, live end-of-phase check
+- [x] 06-06-PLAN.md — Closed vocabulary + final CLI exit contract (D-98/D-100/D-102–D-104), INV-06 enforcement, end-to-end canaries, live end-of-phase check
 
 ### Phase 7: Audit Foundation and Legacy Adoption
 
