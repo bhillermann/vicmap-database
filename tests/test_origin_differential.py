@@ -43,6 +43,7 @@ from __future__ import annotations
 import ast
 import random
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from vicmap_acquire.origin import (
@@ -59,6 +60,8 @@ MIME_SEED = 20261104
 MIME_CASE_COUNT = 3000
 MIME_STRAND_BASELINE = 0
 SENDER = "noreply@datashare.maps.vic.gov.au"
+PRE = datetime(2026, 9, 7, 1, 2, 3, tzinfo=timezone.utc)
+POST = datetime(2026, 10, 1, 1, 2, 3, tzinfo=timezone.utc)
 
 FROM_DOMAIN = "datashare.maps.vic.gov.au"
 REQUIRED = ("dkim", "dmarc", "compauth")
@@ -82,7 +85,27 @@ BESTGUESS_LEGACY = _LEGACY_BODY.replace("dmarc=pass", "dmarc=bestguesspass")
 
 _ORACLE_LOWER = {code: code + 32 for code in range(65, 91)}
 
-_ALLOWED_ORIGIN_IMPORT_ROOTS = frozenset({"__future__", "dataclasses", "email", "typing"})
+# D-110, re-typed as a naive UTC wall-clock instant (not imported): the legacy
+# header shape counts only for mail received strictly before this.
+_ORACLE_LEGACY_CUTOFF_NAIVE_UTC = datetime(2026, 9, 23, 0, 0, 0)
+
+# Received times the generator draws from, either side of the D-110 cutoff.
+_UTC = timezone.utc
+_AEST = timezone(timedelta(hours=10))
+_RECEIVED_TIMES = (
+    (("pre", datetime(2026, 9, 7, 1, 2, 3, tzinfo=_UTC)), 44),
+    (("post", datetime(2026, 10, 1, 1, 2, 3, tzinfo=_UTC)), 40),
+    (("post", datetime(2026, 9, 23, 0, 0, 0, tzinfo=_UTC)), 4),
+    (("pre", datetime(2026, 9, 22, 23, 59, 59, 999999, tzinfo=_UTC)), 4),
+    (("pre", datetime(2026, 9, 23, 9, 59, 59, tzinfo=_AEST)), 2),
+    (("post", datetime(2026, 9, 23, 10, 0, 0, tzinfo=_AEST)), 2),
+    (("bad_time", datetime(2026, 9, 7, 1, 2, 3)), 2),
+    (("bad_time", None), 2),
+)
+
+_ALLOWED_ORIGIN_IMPORT_ROOTS = frozenset(
+    {"__future__", "dataclasses", "datetime", "email", "typing"}
+)
 _ALLOWED_DIFFERENTIAL_IMPORTS = frozenset(
     {
         "authentication_results_pass",
@@ -138,7 +161,14 @@ def _drop_quotes(text: str) -> str:
     return text
 
 
-def _oracle_pass(values, *, from_domain, required, trusted) -> bool:
+def _oracle_pass(values, *, from_domain, required, trusted, received) -> bool:
+    if not isinstance(received, datetime):
+        return False
+    offset = received.utcoffset()
+    if offset is None:
+        return False
+    legacy_counts = (received - offset).replace(tzinfo=None) < _ORACLE_LEGACY_CUTOFF_NAIVE_UTC
+
     if not isinstance(values, tuple) or len(values) == 0:
         return False
     for value in values:
@@ -178,6 +208,8 @@ def _oracle_pass(values, *, from_domain, required, trusted) -> bool:
                 with_equals += 1
 
         if with_equals == len(first):
+            if not legacy_counts:
+                return False
             result_segments = segments
         elif with_equals == 0 and len(first) <= 2:
             if _ascii_lower(first[0]) not in trusted_ids:
@@ -283,11 +315,17 @@ def _oracle_raw_values(mime: bytes):
     return tuple(values)
 
 
-def _oracle_mime_pass(mime: bytes, *, trusted) -> bool:
+def _oracle_mime_pass(mime: bytes, *, trusted, received) -> bool:
     values = _oracle_raw_values(mime)
     if values is None:
         return False
-    return _oracle_pass(values, from_domain=FROM_DOMAIN, required=REQUIRED, trusted=trusted)
+    return _oracle_pass(
+        values,
+        from_domain=FROM_DOMAIN,
+        required=REQUIRED,
+        trusted=trusted,
+        received=received,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -494,7 +532,9 @@ def _generate_case(rng: random.Random):
             for _ in range(rng.randrange(1, 4)):
                 value = _mutate(rng, value, labels)
         values.append(value)
-    return tuple(values), policy, labels
+    when, received = _weighted(rng, _RECEIVED_TIMES)
+    labels.add(when)
+    return tuple(values), policy, labels, received
 
 
 def run_differential():
@@ -509,22 +549,31 @@ def run_differential():
         stats[key] = stats.get(key, 0) + 1
 
     for _ in range(CASE_COUNT):
-        values, policy, labels = _generate_case(rng)
+        values, policy, labels, received = _generate_case(rng)
         expected = _oracle_pass(
-            values, from_domain=FROM_DOMAIN, required=REQUIRED, trusted=policy
+            values,
+            from_domain=FROM_DOMAIN,
+            required=REQUIRED,
+            trusted=policy,
+            received=received,
         )
         actual = authentication_results_pass(
             values,
             from_domain=FROM_DOMAIN,
             required_authentication_results=REQUIRED,
             trusted_authserv_ids=policy,
+            received_datetime_utc=received,
         )
         bump(f"policy{POLICIES.index(policy)}_{'accept' if expected else 'reject'}")
         if "trusted" in labels and expected:
             bump("trusted_accepted")
-        if labels == {"legacy"} and expected:
+        if labels == {"legacy", "pre"} and expected:
             bump("legacy_only_accepted")
-        for label in ("bestguess", "untrusted", "bad_version", "non_ascii"):
+        if "legacy" in labels and "post" in labels and not expected:
+            bump("legacy_after_cutoff_rejected")
+        if "trusted" in labels and "post" in labels and expected:
+            bump("trusted_after_cutoff_accepted")
+        for label in ("bestguess", "untrusted", "bad_version", "non_ascii", "bad_time"):
             if label in labels and not expected:
                 bump(f"{label}_rejected")
         if actual and not expected:
@@ -614,7 +663,7 @@ def _build_mime(values: tuple[str, ...]) -> bytes:
     return b"\r\n".join(lines) + b"\r\n\r\nSee the archive link.\r\n"
 
 
-def _decoded_view_passes(mime: bytes, trusted) -> bool:
+def _decoded_view_passes(mime: bytes, trusted, received) -> bool:
     """Attack model only, never the oracle: would the RFC 2047-decoded form pass?
 
     Proves the corpus holds encoded-words that a decoding implementation
@@ -629,7 +678,13 @@ def _decoded_view_passes(mime: bytes, trusted) -> bool:
         str(value).replace("\r", " ").replace("\n", " ")
         for value in message.get_all("Authentication-Results") or ()
     )
-    return _oracle_pass(decoded, from_domain=FROM_DOMAIN, required=REQUIRED, trusted=trusted)
+    return _oracle_pass(
+        decoded,
+        from_domain=FROM_DOMAIN,
+        required=REQUIRED,
+        trusted=trusted,
+        received=received,
+    )
 
 
 def run_mime_differential():
@@ -644,7 +699,7 @@ def run_mime_differential():
         stats[key] = stats.get(key, 0) + 1
 
     for _ in range(MIME_CASE_COUNT):
-        values, policy, labels = _generate_case(rng)
+        values, policy, labels, received = _generate_case(rng)
         if rng.random() < 0.35:
             index = rng.randrange(len(values))
             values = (
@@ -654,7 +709,7 @@ def run_mime_differential():
             )
             labels.add("encoded_word")
         mime = _build_mime(values)
-        expected = _oracle_mime_pass(mime, trusted=policy)
+        expected = _oracle_mime_pass(mime, trusted=policy, received=received)
         try:
             verify_authenticated_origin(
                 mime,
@@ -664,6 +719,7 @@ def run_mime_differential():
                     required_authentication_results=REQUIRED,
                     trusted_authserv_ids=policy,
                 ),
+                received_datetime_utc=received,
             )
             actual = True
         except OriginUnauthenticated:
@@ -672,7 +728,7 @@ def run_mime_differential():
         if "encoded_word" in labels:
             if not expected:
                 bump("encoded_word_rejected")
-            if _decoded_view_passes(mime, policy):
+            if _decoded_view_passes(mime, policy, received):
                 bump("encoded_word_passes_when_decoded")
         if expected and any("\n" in value for value in values):
             bump("folded_accepted")
@@ -725,12 +781,16 @@ class RawMimeDifferentialTest(unittest.TestCase):
         for value in (injected, whole_value):
             with self.subTest(value=value):
                 mime = _build_mime((value,))
-                self.assertFalse(_oracle_mime_pass(mime, trusted=("mx.microsoft.com",)))
+                self.assertFalse(
+                    _oracle_mime_pass(mime, trusted=("mx.microsoft.com",), received=POST)
+                )
         self.assertTrue(
-            _decoded_view_passes(_build_mime((whole_value,)), ("mx.microsoft.com",))
+            _decoded_view_passes(_build_mime((whole_value,)), ("mx.microsoft.com",), POST)
         )
         self.assertTrue(
-            _oracle_mime_pass(_build_mime((TRUSTED_REAL_SHAPE,)), trusted=("mx.microsoft.com",))
+            _oracle_mime_pass(
+                _build_mime((TRUSTED_REAL_SHAPE,)), trusted=("mx.microsoft.com",), received=POST
+            )
         )
 
 
@@ -756,13 +816,19 @@ class AuthenticationResultsDifferentialTest(unittest.TestCase):
     def test_corpus_is_not_vacuous(self):
         _, _, stats = run_differential()
 
-        for key in ("trusted_accepted", "legacy_only_accepted"):
+        for key in (
+            "trusted_accepted",
+            "legacy_only_accepted",
+            "trusted_after_cutoff_accepted",
+        ):
             self.assertGreaterEqual(stats.get(key, 0), 1, key)
         for key in (
             "bestguess_rejected",
             "untrusted_rejected",
             "bad_version_rejected",
             "non_ascii_rejected",
+            "legacy_after_cutoff_rejected",
+            "bad_time_rejected",
         ):
             self.assertGreaterEqual(stats.get(key, 0), 1, key)
         for index in range(len(POLICIES)):
@@ -770,16 +836,21 @@ class AuthenticationResultsDifferentialTest(unittest.TestCase):
             self.assertGreaterEqual(stats.get(f"policy{index}_reject", 0), 1, index)
 
     def test_real_shapes_have_their_fixed_verdicts(self):
-        def verdict(values, trusted=("mx.microsoft.com",)):
+        def verdict(values, trusted=("mx.microsoft.com",), received=PRE):
             return (
                 _oracle_pass(
-                    values, from_domain=FROM_DOMAIN, required=REQUIRED, trusted=trusted
+                    values,
+                    from_domain=FROM_DOMAIN,
+                    required=REQUIRED,
+                    trusted=trusted,
+                    received=received,
                 ),
                 authentication_results_pass(
                     values,
                     from_domain=FROM_DOMAIN,
                     required_authentication_results=REQUIRED,
                     trusted_authserv_ids=trusted,
+                    received_datetime_utc=received,
                 ),
             )
 
@@ -789,6 +860,13 @@ class AuthenticationResultsDifferentialTest(unittest.TestCase):
         self.assertEqual((False, False), verdict((TRUSTED_REAL_SHAPE,), ("mx.example.net",)))
         self.assertEqual((True, True), verdict((LEGACY_REAL_SHAPE,), ()))
         self.assertEqual((False, False), verdict(()))
+        # D-110: a legacy shape no longer counts for mail received after the cutoff.
+        self.assertEqual((True, True), verdict((TRUSTED_REAL_SHAPE,), received=POST))
+        self.assertEqual((False, False), verdict((LEGACY_REAL_SHAPE,), received=POST))
+        self.assertEqual(
+            (False, False), verdict((TRUSTED_REAL_SHAPE, LEGACY_REAL_SHAPE), received=POST)
+        )
+        self.assertEqual((False, False), verdict((TRUSTED_REAL_SHAPE,), received=None))
 
 
 class OriginPurityTest(unittest.TestCase):

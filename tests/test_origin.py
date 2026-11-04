@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 
 from vicmap_acquire.candidates import CandidatePolicy
 from vicmap_acquire.inventory import InventoryPolicy
 from vicmap_acquire.origin import (
     DEFAULT_TRUSTED_AUTHSERV_IDS,
+    LEGACY_AUTHENTICATION_RESULTS_CUTOFF_UTC,
     OriginPolicy,
     OriginUnauthenticated,
     authentication_results_pass,
@@ -43,12 +44,30 @@ REQUIRED = ("dkim", "dmarc", "compauth")
 TRUSTED = ("mx.microsoft.com",)
 
 
-def _passes(*values: str, trusted: tuple[str, ...] = TRUSTED) -> bool:
+# D-110: Graph received times either side of the legacy-header cutoff.
+PRE_CUTOFF = datetime(2026, 9, 7, 1, 2, 3, tzinfo=timezone.utc)
+POST_CUTOFF = datetime(2026, 10, 1, 1, 2, 3, tzinfo=timezone.utc)
+
+
+def _passes(
+    *values: str, trusted: tuple[str, ...] = TRUSTED, received: object = PRE_CUTOFF
+) -> bool:
     return authentication_results_pass(
         tuple(values),
         from_domain=FROM_DOMAIN,
         required_authentication_results=REQUIRED,
         trusted_authserv_ids=trusted,
+        received_datetime_utc=received,
+    )
+
+
+def _passes_with(values, *, received: object = PRE_CUTOFF, **kwargs) -> bool:
+    return authentication_results_pass(values, received_datetime_utc=received, **kwargs)
+
+
+def _verify(mime_content, sender, policy, *, received: object = PRE_CUTOFF) -> str:
+    return verify_authenticated_origin(
+        mime_content, sender, policy, received_datetime_utc=received
     )
 
 
@@ -108,13 +127,13 @@ class ParseAuthenticationResultsTest(unittest.TestCase):
 
 class VerifyAuthenticatedOriginTest(unittest.TestCase):
     def test_passing_dkim_dmarc_compauth_returns_the_authenticated_from_address(self):
-        address = verify_authenticated_origin(_mime(), SENDER, _policy())
+        address = _verify(_mime(), SENDER, _policy())
 
         self.assertEqual(SENDER, address)
 
     def test_from_address_not_in_allowlist_is_rejected(self):
         with self.assertRaises(OriginUnauthenticated) as caught:
-            verify_authenticated_origin(
+            _verify(
                 _mime(from_header="noreply@attacker.example"),
                 "noreply@attacker.example",
                 _policy(),
@@ -124,11 +143,11 @@ class VerifyAuthenticatedOriginTest(unittest.TestCase):
 
     def test_metadata_sender_disagreement_is_rejected(self):
         with self.assertRaises(OriginUnauthenticated):
-            verify_authenticated_origin(_mime(), "someone-else@example.test", _policy())
+            _verify(_mime(), "someone-else@example.test", _policy())
 
     def test_missing_authentication_results_header_is_rejected(self):
         with self.assertRaises(OriginUnauthenticated):
-            verify_authenticated_origin(
+            _verify(
                 _mime(auth_results=None), SENDER, _policy()
             )
 
@@ -140,7 +159,7 @@ class VerifyAuthenticatedOriginTest(unittest.TestCase):
             "compauth=pass reason=100"
         )
         with self.assertRaises(OriginUnauthenticated):
-            verify_authenticated_origin(_mime(auth_results=failing), SENDER, _policy())
+            _verify(_mime(auth_results=failing), SENDER, _policy())
 
 
 class HardenedOriginParserTest(unittest.TestCase):
@@ -148,7 +167,7 @@ class HardenedOriginParserTest(unittest.TestCase):
         for auth_results in ("", "   ", "dkim=pass (unterminated comment"):
             with self.subTest(auth_results=auth_results):
                 with self.assertRaises(OriginUnauthenticated):
-                    verify_authenticated_origin(
+                    _verify(
                         _mime(auth_results=auth_results), SENDER, _policy()
                     )
 
@@ -159,7 +178,7 @@ class HardenedOriginParserTest(unittest.TestCase):
             "dmarc=pass action=none header.from=datashare.maps.vic.gov.au"
         )
         with self.assertRaises(OriginUnauthenticated):
-            verify_authenticated_origin(_mime(auth_results=header), SENDER, _policy())
+            _verify(_mime(auth_results=header), SENDER, _policy())
 
     def test_non_pass_verdicts_are_all_rejected(self):
         for verdict in (
@@ -174,17 +193,17 @@ class HardenedOriginParserTest(unittest.TestCase):
             with self.subTest(verdict=verdict):
                 header = _auth_header(dkim=verdict)
                 with self.assertRaises(OriginUnauthenticated):
-                    verify_authenticated_origin(
+                    _verify(
                         _mime(auth_results=header), SENDER, _policy()
                     )
 
     def test_sibling_domain_sharing_a_suffix_is_rejected_but_true_parent_is_accepted(self):
         header = _auth_header(header_d="evilmaps.vic.gov.au")
         with self.assertRaises(OriginUnauthenticated):
-            verify_authenticated_origin(_mime(auth_results=header), SENDER, _policy())
+            _verify(_mime(auth_results=header), SENDER, _policy())
 
         accepted_header = _auth_header(header_d="maps.vic.gov.au")
-        address = verify_authenticated_origin(
+        address = _verify(
             _mime(auth_results=accepted_header), SENDER, _policy()
         )
         self.assertEqual(SENDER, address)
@@ -192,7 +211,7 @@ class HardenedOriginParserTest(unittest.TestCase):
     def test_header_from_disagreeing_with_from_domain_is_rejected(self):
         header = _auth_header(header_from="attacker.example")
         with self.assertRaises(OriginUnauthenticated):
-            verify_authenticated_origin(_mime(auth_results=header), SENDER, _policy())
+            _verify(_mime(auth_results=header), SENDER, _policy())
 
     def test_dmarc_header_from_absent_entirely_is_rejected(self):
         # Unlike the mismatched-value case above, this DMARC part carries
@@ -205,7 +224,7 @@ class HardenedOriginParserTest(unittest.TestCase):
             "compauth=pass reason=100"
         )
         with self.assertRaises(OriginUnauthenticated) as caught:
-            verify_authenticated_origin(_mime(auth_results=header), SENDER, _policy())
+            _verify(_mime(auth_results=header), SENDER, _policy())
         self.assertEqual("origin_unauthenticated", caught.exception.code)
 
     def test_dmarc_header_from_blank_or_whitespace_only_is_rejected(self):
@@ -229,7 +248,7 @@ class HardenedOriginParserTest(unittest.TestCase):
         for header in blank_headers:
             with self.subTest(header=header):
                 with self.assertRaises(OriginUnauthenticated) as caught:
-                    verify_authenticated_origin(
+                    _verify(
                         _mime(auth_results=header), SENDER, _policy()
                     )
                 self.assertEqual("origin_unauthenticated", caught.exception.code)
@@ -237,7 +256,7 @@ class HardenedOriginParserTest(unittest.TestCase):
     def test_dmarc_header_from_unparseable_as_a_domain_is_rejected(self):
         header = _auth_header(header_from="not_a_domain###")
         with self.assertRaises(OriginUnauthenticated) as caught:
-            verify_authenticated_origin(_mime(auth_results=header), SENDER, _policy())
+            _verify(_mime(auth_results=header), SENDER, _policy())
         self.assertEqual("origin_unauthenticated", caught.exception.code)
 
     def test_dmarc_header_from_present_and_aligned_is_still_accepted(self):
@@ -248,7 +267,7 @@ class HardenedOriginParserTest(unittest.TestCase):
             header_d="datashare.maps.vic.gov.au",
             header_from="datashare.maps.vic.gov.au",
         )
-        address = verify_authenticated_origin(
+        address = _verify(
             _mime(auth_results=header), SENDER, _policy()
         )
         self.assertEqual(SENDER, address)
@@ -270,13 +289,13 @@ class HardenedOriginParserTest(unittest.TestCase):
         for mime_content in (two_from, zero_from, two_addresses):
             with self.subTest(mime_content=mime_content[:40]):
                 with self.assertRaises(OriginUnauthenticated):
-                    verify_authenticated_origin(mime_content, SENDER, _policy())
+                    _verify(mime_content, SENDER, _policy())
 
     def test_non_bytes_empty_and_unparseable_mime_content_is_rejected(self):
         for mime_content in (None, "not-bytes", b"", 12345):
             with self.subTest(mime_content=mime_content):
                 with self.assertRaises(OriginUnauthenticated):
-                    verify_authenticated_origin(mime_content, SENDER, _policy())
+                    _verify(mime_content, SENDER, _policy())
 
     def test_verdict_and_property_comparison_is_casefolded(self):
         header = (
@@ -285,7 +304,7 @@ class HardenedOriginParserTest(unittest.TestCase):
             "DMARC=Pass action=none header.From=Datashare.Maps.Vic.Gov.AU;"
             "COMPAUTH=Pass reason=100"
         )
-        address = verify_authenticated_origin(
+        address = _verify(
             _mime(auth_results=header), SENDER, _policy()
         )
         self.assertEqual(SENDER, address)
@@ -300,7 +319,7 @@ class HardenedOriginParserTest(unittest.TestCase):
         mime_content = message.as_bytes()
 
         with self.assertRaises(OriginUnauthenticated) as caught:
-            verify_authenticated_origin(mime_content, SENDER, _policy())
+            _verify(mime_content, SENDER, _policy())
 
         for marker in (
             "private-seeded-subject-marker",
@@ -317,7 +336,7 @@ class AuthservIdRegressionTest(unittest.TestCase):
 
     def test_real_trusted_shape_authenticates_the_allowlisted_sender(self):
         self.assertTrue(_passes(TRUSTED_REAL_SHAPE))
-        address = verify_authenticated_origin(
+        address = _verify(
             _mime(auth_results=TRUSTED_REAL_SHAPE), SENDER, _policy()
         )
         self.assertEqual(SENDER, address)
@@ -325,14 +344,14 @@ class AuthservIdRegressionTest(unittest.TestCase):
     def test_legacy_shapes_still_authenticate(self):
         self.assertTrue(_passes(LEGACY_REAL_SHAPE))
         self.assertTrue(
-            authentication_results_pass(
+            _passes_with(
                 (_auth_header(header_d=FROM_DOMAIN, header_from=FROM_DOMAIN),),
                 from_domain=FROM_DOMAIN,
                 required_authentication_results=REQUIRED,
                 trusted_authserv_ids=TRUSTED,
             )
         )
-        address = verify_authenticated_origin(
+        address = _verify(
             _mime(auth_results=AUTH_RESULTS_PASS), SENDER, _policy()
         )
         self.assertEqual(SENDER, address)
@@ -343,7 +362,7 @@ class AuthservIdRegressionTest(unittest.TestCase):
             _passes(TRUSTED_REAL_SHAPE.replace("dmarc=pass", "dmarc=bestguesspass"))
         )
         with self.assertRaises(OriginUnauthenticated):
-            verify_authenticated_origin(
+            _verify(
                 _mime(auth_results=BESTGUESS_LEGACY), SENDER, _policy()
             )
 
@@ -385,7 +404,7 @@ class AuthservIdRegressionTest(unittest.TestCase):
             with self.subTest(prefix=prefix):
                 self.assertFalse(_passes(prefix + body))
                 with self.assertRaises(OriginUnauthenticated):
-                    verify_authenticated_origin(
+                    _verify(
                         _mime(auth_results=prefix + body), SENDER, _policy()
                     )
 
@@ -418,7 +437,7 @@ class AuthservIdRegressionTest(unittest.TestCase):
     def test_empty_and_non_str_sets_fail_and_nothing_raises(self):
         self.assertFalse(_passes())
         self.assertFalse(
-            authentication_results_pass(
+            _passes_with(
                 (TRUSTED_REAL_SHAPE, 5),
                 from_domain=FROM_DOMAIN,
                 required_authentication_results=REQUIRED,
@@ -455,6 +474,81 @@ class AuthservIdRegressionTest(unittest.TestCase):
         )
 
 
+class LegacyHeaderCutoffTest(unittest.TestCase):
+    """D-110 (review WR-02): legacy-shape headers count only before 2026-09-23Z."""
+
+    def test_the_cutoff_is_the_day_exchange_began_stamping_the_authserv_id(self):
+        self.assertEqual(
+            datetime(2026, 9, 23, 0, 0, tzinfo=timezone.utc),
+            LEGACY_AUTHENTICATION_RESULTS_CUTOFF_UTC,
+        )
+
+    def test_a_forged_legacy_header_alone_no_longer_passes_current_mail(self):
+        self.assertTrue(_passes(LEGACY_REAL_SHAPE, received=PRE_CUTOFF))
+        self.assertFalse(_passes(LEGACY_REAL_SHAPE, received=POST_CUTOFF))
+        legacy_mime = _mime(auth_results=LEGACY_REAL_SHAPE)
+        self.assertEqual(SENDER, _verify(legacy_mime, SENDER, _policy(), received=PRE_CUTOFF))
+        with self.assertRaises(OriginUnauthenticated):
+            _verify(legacy_mime, SENDER, _policy(), received=POST_CUTOFF)
+
+    def test_a_legacy_header_beside_a_trusted_one_fails_current_mail(self):
+        for values in (
+            (TRUSTED_REAL_SHAPE, LEGACY_REAL_SHAPE),
+            (LEGACY_REAL_SHAPE, TRUSTED_REAL_SHAPE),
+        ):
+            with self.subTest(values=values):
+                self.assertTrue(_passes(*values, received=PRE_CUTOFF))
+                self.assertFalse(_passes(*values, received=POST_CUTOFF))
+                with self.assertRaises(OriginUnauthenticated):
+                    _verify(
+                        _mime(auth_results=values), SENDER, _policy(), received=POST_CUTOFF
+                    )
+
+    def test_trusted_headers_pass_on_both_sides_of_the_cutoff(self):
+        for received in (PRE_CUTOFF, POST_CUTOFF):
+            with self.subTest(received=received):
+                self.assertTrue(_passes(TRUSTED_REAL_SHAPE, received=received))
+                self.assertEqual(
+                    SENDER,
+                    _verify(
+                        _mime(auth_results=TRUSTED_REAL_SHAPE),
+                        SENDER,
+                        _policy(),
+                        received=received,
+                    ),
+                )
+
+    def test_the_boundary_is_exact_and_offset_independent(self):
+        cutoff = LEGACY_AUTHENTICATION_RESULTS_CUTOFF_UTC
+        plus_ten = timezone(timedelta(hours=10))
+        cases = (
+            (cutoff - timedelta(microseconds=1), True),
+            (cutoff, False),
+            (cutoff + timedelta(microseconds=1), False),
+            # 2026-09-23T09:59:59+10:00 is still 2026-09-22 in UTC.
+            (datetime(2026, 9, 23, 9, 59, 59, tzinfo=plus_ten), True),
+            (datetime(2026, 9, 23, 10, 0, 0, tzinfo=plus_ten), False),
+        )
+        for received, expected in cases:
+            with self.subTest(received=received):
+                self.assertEqual(expected, _passes(LEGACY_REAL_SHAPE, received=received))
+
+    def test_a_missing_or_naive_received_time_fails_closed_for_every_shape(self):
+        for received in (
+            None,
+            datetime(2026, 9, 7, 1, 2, 3),
+            "2026-09-07T01:02:03Z",
+            1788224523,
+        ):
+            for value in (TRUSTED_REAL_SHAPE, LEGACY_REAL_SHAPE):
+                with self.subTest(received=received, value=value):
+                    self.assertFalse(_passes(value, received=received))
+                    with self.assertRaises(OriginUnauthenticated):
+                        _verify(
+                            _mime(auth_results=value), SENDER, _policy(), received=received
+                        )
+
+
 def _raw_mime(*auth_values: bytes) -> bytes:
     """Build MIME bytes by hand so no header value is encoded or folded for us."""
 
@@ -481,7 +575,7 @@ class RawAuthenticationResultsTest(unittest.TestCase):
         ):
             with self.subTest(value=value):
                 self.assertEqual(
-                    SENDER, verify_authenticated_origin(_raw_mime(value), SENDER, _policy())
+                    SENDER, _verify(_raw_mime(value), SENDER, _policy())
                 )
 
     def test_reviewer_probe_inputs_are_refused(self):
@@ -505,7 +599,7 @@ class RawAuthenticationResultsTest(unittest.TestCase):
         for value in probes:
             with self.subTest(value=value):
                 with self.assertRaises(OriginUnauthenticated):
-                    verify_authenticated_origin(_raw_mime(value), SENDER, _policy())
+                    _verify(_raw_mime(value), SENDER, _policy())
 
     def test_reflected_header_from_cannot_inject_passing_results(self):
         # Decoded, this value would read "... dmarc=fail header.from=evil.example;
@@ -520,7 +614,7 @@ class RawAuthenticationResultsTest(unittest.TestCase):
         for required in (("dkim", "dmarc", "compauth"), ("dkim", "dmarc")):
             with self.subTest(required=required):
                 with self.assertRaises(OriginUnauthenticated):
-                    verify_authenticated_origin(
+                    _verify(
                         _raw_mime(injected),
                         SENDER,
                         _policy(required_authentication_results=required),
@@ -531,7 +625,7 @@ class RawAuthenticationResultsTest(unittest.TestCase):
             b"signature was verified", b"signature was v\xc3\xa9rified"
         )
         with self.assertRaises(OriginUnauthenticated):
-            verify_authenticated_origin(_raw_mime(value), SENDER, _policy())
+            _verify(_raw_mime(value), SENDER, _policy())
 
 
 class TrustedAuthservPolicyTest(unittest.TestCase):
@@ -555,19 +649,19 @@ class TrustedAuthservPolicyTest(unittest.TestCase):
                     DEFAULT_TRUSTED_AUTHSERV_IDS, policy.trusted_authserv_ids
                 )
 
-    def test_origin_policy_pins_the_id_in_verify_authenticated_origin(self):
+    def test_origin_policy_pins_the_id_in__verify(self):
         mime = _mime(auth_results=TRUSTED_REAL_SHAPE)
-        self.assertEqual(SENDER, verify_authenticated_origin(mime, SENDER, _policy()))
+        self.assertEqual(SENDER, _verify(mime, SENDER, _policy()))
         for trusted in (("mx.example.net",), ()):
             with self.subTest(trusted=trusted):
                 with self.assertRaises(OriginUnauthenticated):
-                    verify_authenticated_origin(
+                    _verify(
                         mime, SENDER, _policy(trusted_authserv_ids=trusted)
                     )
         legacy_mime = _mime(auth_results=LEGACY_REAL_SHAPE)
         self.assertEqual(
             SENDER,
-            verify_authenticated_origin(
+            _verify(
                 legacy_mime, SENDER, _policy(trusted_authserv_ids=("mx.example.net",))
             ),
         )
@@ -575,7 +669,7 @@ class TrustedAuthservPolicyTest(unittest.TestCase):
     def test_injected_trusted_header_cannot_rescue_a_failing_legacy_one(self):
         failing_legacy = BESTGUESS_LEGACY
         with self.assertRaises(OriginUnauthenticated):
-            verify_authenticated_origin(
+            _verify(
                 _mime(auth_results=(failing_legacy, TRUSTED_REAL_SHAPE)),
                 SENDER,
                 _policy(),

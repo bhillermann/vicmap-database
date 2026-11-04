@@ -10,6 +10,7 @@ infrastructure, that binds it to an allowlisted sender domain?
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from email import policy as email_policy
 from email.parser import BytesParser
 
@@ -33,6 +34,31 @@ class OriginUnauthenticated(RuntimeError):
 # every Authentication-Results header since 2026-09-23. This is the only place
 # the literal may appear in Python code; every other module imports it.
 DEFAULT_TRUSTED_AUTHSERV_IDS = ("mx.microsoft.com",)
+
+# D-110 (amends D-106): a legacy-shape header (no authserv-id segment) counts
+# only for mail Graph received before this instant, the day Exchange Online
+# began stamping the authserv-id. Mail received on or after it must carry
+# only headers under a trusted authserv-id.
+LEGACY_AUTHENTICATION_RESULTS_CUTOFF_UTC = datetime(2026, 9, 23, tzinfo=timezone.utc)
+
+
+def _legacy_shape_allowed(received_datetime_utc: object) -> bool | None:
+    """D-110: True before the cutoff, False on/after it, None when unusable.
+
+    ``None`` (not a timezone-aware ``datetime``) makes every verdict fail
+    closed, whatever header shape the message carries.
+    """
+
+    if (
+        not isinstance(received_datetime_utc, datetime)
+        or received_datetime_utc.tzinfo is None
+        or received_datetime_utc.utcoffset() is None
+    ):
+        return None
+    return (
+        received_datetime_utc.astimezone(timezone.utc)
+        < LEGACY_AUTHENTICATION_RESULTS_CUTOFF_UTC
+    )
 
 
 @dataclass(frozen=True)
@@ -168,20 +194,30 @@ def authentication_results_pass(
     from_domain: str,
     required_authentication_results: tuple[str, ...],
     trusted_authserv_ids: tuple[str, ...],
+    received_datetime_utc: datetime,
 ) -> bool:
     """Total verdict over a whole set of Authentication-Results header values.
 
-    True only when there is at least one header and every header (a) parses,
-    (b) is either legacy or stamped by a trusted authserv-id at version 1,
-    and (c) carries ``pass`` for every required method with an aligned dkim
-    ``header.d`` and a dmarc ``header.from`` equal to ``from_domain``.
+    True only when ``received_datetime_utc`` (Graph's received time) is
+    timezone-aware, there is at least one header, and every header (a)
+    parses, (b) is stamped by a trusted authserv-id at version 1 -- or, only
+    for mail received before ``LEGACY_AUTHENTICATION_RESULTS_CUTOFF_UTC``,
+    has the legacy shape (D-110) -- and (c) carries ``pass`` for every
+    required method with an aligned dkim ``header.d`` and a dmarc
+    ``header.from`` equal to ``from_domain``.
 
     A header under any other authserv-id makes the result False rather than
-    being skipped (resolution R1): otherwise an injected trusted-looking or
-    legacy header could become the only counted header. Never raises.
+    being skipped (resolution R1), and so does a legacy-shape header on mail
+    received on or after the cutoff. The R1 rule alone cannot stop a forged
+    legacy header: an attacker chooses the legacy shape, and it would be the
+    only counted header on any delivery path where Exchange added none. The
+    D-110 cutoff is what closes that path for current mail. Never raises.
     """
 
     try:
+        legacy_allowed = _legacy_shape_allowed(received_datetime_utc)
+        if legacy_allowed is None:
+            return False
         if not isinstance(header_values, tuple) or not header_values:
             return False
         if not all(isinstance(value, str) for value in header_values):
@@ -199,7 +235,10 @@ def authentication_results_pass(
             authserv_id, version, verdicts, properties = (
                 parse_authentication_results_field(value)
             )
-            if authserv_id is not None:
+            if authserv_id is None:
+                if not legacy_allowed:
+                    return False
+            else:
                 if authserv_id not in trusted:
                     return False
                 if version is not None and version != "1":
@@ -267,13 +306,19 @@ def _raw_authentication_results(mime_content: bytes) -> tuple[str, ...]:
 
 
 def verify_authenticated_origin(
-    mime_content: bytes, metadata_sender: str, policy: OriginPolicy
+    mime_content: bytes,
+    metadata_sender: str,
+    policy: OriginPolicy,
+    *,
+    received_datetime_utc: datetime,
 ) -> str:
     """Return the authenticated ``From`` address, or raise ``OriginUnauthenticated``.
 
-    Total with respect to its inputs: any exception raised while parsing or
-    evaluating the message is converted to ``OriginUnauthenticated`` and
-    nothing else escapes.
+    ``received_datetime_utc`` is the message's Graph received time; it
+    decides whether a legacy-shape header may count (D-110), and a missing
+    or naive value fails closed. Total with respect to its inputs: any
+    exception raised while parsing or evaluating the message is converted to
+    ``OriginUnauthenticated`` and nothing else escapes.
     """
 
     try:
@@ -314,6 +359,7 @@ def verify_authenticated_origin(
             from_domain=from_domain,
             required_authentication_results=policy.required_authentication_results,
             trusted_authserv_ids=policy.trusted_authserv_ids,
+            received_datetime_utc=received_datetime_utc,
         ):
             raise ValueError(
                 "Authentication-Results did not authenticate the From domain"

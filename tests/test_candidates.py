@@ -415,6 +415,26 @@ class CandidateRecognitionTest(unittest.TestCase):
 
         self.assertEqual("candidate_ambiguous", caught.exception.code)
 
+    def test_legacy_header_counts_only_for_mail_received_before_the_cutoff(self):
+        # D-110: the v0.1 path passes the message's Graph received time through.
+        mime_bytes = _mime(plain=f"Download {_url()}")  # legacy-shape header
+        for received, accepted in (
+            (datetime(2026, 9, 22, 23, 59, 59, tzinfo=timezone.utc), True),
+            (datetime(2026, 9, 23, 0, 0, 0, tzinfo=timezone.utc), False),
+        ):
+            metadata = MessageMetadata(
+                graph_message_id="opaque-candidate-id",
+                received_datetime_utc=received,
+                sender=SENDER,
+                subject=READY.format(order_id="OK0VUZ"),
+            )
+            with self.subTest(received=received):
+                if accepted:
+                    self.assertEqual("OK0VUZ", _recognize(metadata, mime_bytes).order_id)
+                else:
+                    with self.assertRaises(OriginUnauthenticated):
+                        _recognize(metadata, mime_bytes)
+
     def test_empty_bytes_mime_fails_closed_before_any_link_extraction(self):
         with self.assertRaises(OriginUnauthenticated) as caught:
             _recognize(_metadata(), b"")

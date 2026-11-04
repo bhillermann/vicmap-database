@@ -285,6 +285,20 @@ class ScanDispositionTest(unittest.TestCase):
         self.assertEqual(["NEW222", "OLD111"], [o.order_id for o in result.orders])
         self.assertEqual((), result.informational)
 
+    def test_a_legacy_header_on_mail_received_after_the_cutoff_is_unauthenticated(self):
+        # D-110: the message's own Graph received time decides, not the scan time.
+        result, _ = scan(
+            [
+                ready("old", "OLD111", datetime(2026, 9, 22, 23, 59, tzinfo=timezone.utc), auth=LEGACY_AUTH),
+                ready("new", "NEW222", datetime(2026, 9, 23, 0, 0, tzinfo=timezone.utc), auth=LEGACY_AUTH),
+            ]
+        )
+        self.assertEqual(["OLD111"], [o.order_id for o in result.orders])
+        self.assertEqual(
+            [("NEW222", InventoryNote.ORIGIN_UNAUTHENTICATED)],
+            [(row.order_id, row.note) for row in result.informational],
+        )
+
     def test_untrusted_authserv_id_and_bestguesspass_stay_unauthenticated(self):
         result, _ = scan(
             [

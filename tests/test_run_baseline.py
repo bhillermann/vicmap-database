@@ -33,7 +33,10 @@ from vicmap_acquire.inventory import INVENTORY_CUTOFF_UTC
 
 SENDER = "noreply@datashare.maps.vic.gov.au"
 MAILBOX = "automations@vegetationlink.com.au"
+# D-110: every fixture here is received after 2026-09-23, so it carries the
+# trusted authserv-id; a legacy-shape header would no longer count.
 AUTH_RESULTS_PASS = (
+    "mx.microsoft.com 1; "
     "spf=pass smtp.mailfrom=maps.vic.gov.au;"
     "dkim=pass (signature was verified) header.d=maps.vic.gov.au;"
     "dmarc=pass action=none header.from=datashare.maps.vic.gov.au;"
