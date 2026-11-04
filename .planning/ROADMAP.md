@@ -138,3 +138,13 @@ Plans:
 
 Plans:
 - [ ] TBD (promote with /gsd-review-backlog when ready)
+
+### Phase 999.3: Operator can mark inventory orders as resolved (BACKLOG)
+
+**Goal:** The operator can record that an order needs no further action, so the inventory report stops listing it under operator actions. Examples: cancelled (E5H4XZ, L8I5KJ), a phantom ID whose mail belongs to another order (SFVT7C → 93UG5K), or a zip already held (the nine 2026-08-19 one-offs).
+**Source:** Phase 6 live verification, 2026-11-04 (06-CONTEXT.md D-109).
+**Constraint:** Resolution must stay visible and auditable. It annotates rows and never hides or rewrites the evidence. It also must not let an untrusted sender drive processing (D-95).
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (promote with /gsd-review-backlog when ready)
