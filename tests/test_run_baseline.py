@@ -314,6 +314,21 @@ class InventoryTracerEndToEndTest(unittest.TestCase):
         self.assertEqual([], self._report_dirs())
         self.assertFalse((self.root / "reports").exists() and any((self.root / "reports").iterdir()))
 
+    def test_an_empty_mime_body_exits_one_and_writes_nothing(self):
+        # D-102 (review WR-04): an empty fetch aborts like any failed fetch.
+        self._write_config()
+        graph = _FakeGraph(_three_order_inbox())
+        graph._mime["graph-id-AAA111"] = b""
+
+        code, stdout, stderr = self._run(graph)
+
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        lines = [line for line in stderr.splitlines() if line.strip()]
+        self.assertEqual(1, len(lines))
+        self.assertEqual("graph_scan_failed", json.loads(lines[0])["reason"])
+        self.assertEqual([], self._report_dirs())
+
     def test_report_bytes_carry_no_message_id_subject_url_or_signature(self):
         self._write_config()
         graph = _FakeGraph(_three_order_inbox())

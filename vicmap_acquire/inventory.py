@@ -247,6 +247,12 @@ def run_inventory(
             continue
 
         mime = graph.get_message_mime(metadata.graph_message_id)
+        if not isinstance(mime, bytes) or not mime:
+            # D-102 (review WR-04): an empty or non-bytes body is a failed
+            # fetch, not an unauthenticated message. Recording it as
+            # origin_unauthenticated would quietly fall back to an older
+            # delivery and exit 0 with a plausible but wrong status.
+            raise GraphScanFailed()
 
         try:
             authenticated_sender = verify_authenticated_origin(

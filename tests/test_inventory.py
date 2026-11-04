@@ -412,6 +412,16 @@ class ScanAbortTest(unittest.TestCase):
         self.assertEqual([], outcome)
         self.assertEqual(3, len(graph.fetched))
 
+    def test_an_empty_or_non_bytes_mime_body_aborts_the_run(self):
+        # D-102 (review WR-04): never an origin_unauthenticated fallback.
+        for body in (b"", None, "not-bytes", bytearray(b"x")):
+            with self.subTest(body=body):
+                inbox = [ready("a-old", "AAA111", at(1)), ready("a-new", "AAA111", at(2))]
+                graph = FakeGraph(inbox)
+                graph._mime["a-new"] = body
+                with self.assertRaises(GraphScanFailed):
+                    run_inventory(graph, policy(), reference_time=REFERENCE_TIME)
+
     def test_origin_failure_does_not_stop_the_scan(self):
         inbox = [
             ready("a-bad", "AAA111", at(1), auth=DKIM_FAIL_AUTH),
