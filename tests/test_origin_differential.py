@@ -16,7 +16,19 @@ already shares the implementation's blind spot. If this file ever imports
 `parse_authentication_results` or any other parser or decision helper from
 `vicmap_acquire.origin` -- even for deduplication -- it proves nothing
 anymore. Do not make that refactor. `ImportIndependenceTest` enforces this
-via ``ast`` inspection of this module's own source.
+via ``ast`` inspection of this module's own source. The only names imported
+are the two public verdicts under test (`authentication_results_pass` and
+`verify_authenticated_origin`) and the policy/failure types they take and
+raise.
+
+Review WR-01: the header-set corpus alone fed already-decoded strings to the
+verdict, so it never saw the MIME-to-string step where RFC 2047 decoding
+turned a reflected value into new result segments. The MIME corpus below
+builds raw message bytes and goes through `verify_authenticated_origin`. Its
+oracle (`_oracle_mime_pass`) extracts the field from the bytes itself -- its
+own line splitting and unfolding, no `email` package -- and reads the value
+literally: it never decodes, and an encoded-word marker ``=?`` (not valid in
+the RFC 8601 structured field) makes the value malformed.
 
 Disagreement accounting, with the implementation as subject:
 
@@ -33,11 +45,20 @@ import random
 import unittest
 from pathlib import Path
 
-from vicmap_acquire.origin import authentication_results_pass
+from vicmap_acquire.origin import (
+    OriginPolicy,
+    OriginUnauthenticated,
+    authentication_results_pass,
+    verify_authenticated_origin,
+)
 
 SEED = 20260930
 CASE_COUNT = 5000
 STRAND_BASELINE = 0
+MIME_SEED = 20261104
+MIME_CASE_COUNT = 3000
+MIME_STRAND_BASELINE = 0
+SENDER = "noreply@datashare.maps.vic.gov.au"
 
 FROM_DOMAIN = "datashare.maps.vic.gov.au"
 REQUIRED = ("dkim", "dmarc", "compauth")
@@ -62,7 +83,14 @@ BESTGUESS_LEGACY = _LEGACY_BODY.replace("dmarc=pass", "dmarc=bestguesspass")
 _ORACLE_LOWER = {code: code + 32 for code in range(65, 91)}
 
 _ALLOWED_ORIGIN_IMPORT_ROOTS = frozenset({"__future__", "dataclasses", "email", "typing"})
-_ALLOWED_DIFFERENTIAL_IMPORTS = frozenset({"authentication_results_pass"})
+_ALLOWED_DIFFERENTIAL_IMPORTS = frozenset(
+    {
+        "authentication_results_pass",
+        "verify_authenticated_origin",
+        "OriginPolicy",
+        "OriginUnauthenticated",
+    }
+)
 
 
 # ---------------------------------------------------------------------------
@@ -205,6 +233,61 @@ def _oracle_pass(values, *, from_domain, required, trusted) -> bool:
                 return False
 
     return True
+
+
+_FIELD_NAME = b"authentication-results"
+
+
+def _ascii_lower_bytes(data: bytes) -> bytes:
+    return bytes(byte + 32 if 65 <= byte <= 90 else byte for byte in data)
+
+
+def _oracle_raw_values(mime: bytes):
+    """Return the literal Authentication-Results values, or None if one is unusable.
+
+    Own byte-level header handling: the header block ends at the first empty
+    line, a line starting with SP or HTAB continues the previous field, and
+    unfolding drops only the CRLF. Values are never decoded.
+    """
+
+    lines: list[bytes] = []
+    start = 0
+    while True:
+        end = mime.find(b"\r\n", start)
+        if end < 0:
+            lines.append(mime[start:])
+            break
+        lines.append(mime[start:end])
+        start = end + 2
+    fields: list[bytes] = []
+    for line in lines:
+        if line == b"":
+            break
+        if line[:1] in (b" ", b"\t") and fields:
+            fields[-1] = fields[-1] + line
+        else:
+            fields.append(line)
+
+    values: list[str] = []
+    for field in fields:
+        colon = field.find(b":")
+        if colon < 0 or _ascii_lower_bytes(field[:colon]) != _FIELD_NAME:
+            continue
+        value = field[colon + 1 :]
+        for byte in value:
+            if byte != 9 and not (32 <= byte <= 126):
+                return None
+        if value.find(b"=?") >= 0:
+            return None
+        values.append(value.decode("ascii"))
+    return tuple(values)
+
+
+def _oracle_mime_pass(mime: bytes, *, trusted) -> bool:
+    values = _oracle_raw_values(mime)
+    if values is None:
+        return False
+    return _oracle_pass(values, from_domain=FROM_DOMAIN, required=REQUIRED, trusted=trusted)
 
 
 # ---------------------------------------------------------------------------
@@ -449,6 +532,206 @@ def run_differential():
         elif expected and not actual:
             strands.append((values, policy))
     return leaks, strands, stats
+
+
+# ---------------------------------------------------------------------------
+# Raw-MIME corpus (review WR-01): encoded-words and folding on the wire.
+# ---------------------------------------------------------------------------
+
+_Q_SAFE = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-")
+_INJECTED_RESULTS = (
+    f"; dkim=pass header.d={FROM_DOMAIN}; dmarc=pass header.from={FROM_DOMAIN}"
+    "; compauth=pass reason=100"
+)
+
+
+def _q_encode(text: str) -> str:
+    encoded: list[str] = []
+    for character in text:
+        if character == " ":
+            encoded.append("_")
+        elif character in _Q_SAFE:
+            encoded.append(character)
+        else:
+            for byte in character.encode("utf-8"):
+                encoded.append("=%02X" % byte)
+    return "".join(encoded)
+
+
+def _b_encode(text: str) -> str:
+    import base64
+
+    return base64.b64encode(text.encode("utf-8")).decode("ascii")
+
+
+def _replace_property_value(value: str, name: str, replacement) -> str | None:
+    at = value.find(name)
+    if at < 0:
+        return None
+    start = at + len(name)
+    end = start
+    while end < len(value) and value[end] not in " \t;":
+        end += 1
+    return value[:start] + replacement(value[start:end]) + value[end:]
+
+
+def _inject_encoded_word(rng: random.Random, value: str) -> str:
+    """Put a sender-reflectable encoded-word somewhere in one header value."""
+
+    kind = rng.randrange(6)
+    if kind in (0, 1):
+        name = "header.from=" if kind == 0 else "header.d="
+        injected = _replace_property_value(
+            value,
+            name,
+            lambda original: f"=?us-ascii?q?{_q_encode(original + _INJECTED_RESULTS)}?=",
+        )
+        if injected is not None:
+            return injected
+    if kind == 2:
+        return value + (
+            "; spf=pass (sender IP is "
+            f"=?us-ascii?q?{_q_encode(') ' + _INJECTED_RESULTS[2:] + ' (')}?=)"
+            f" smtp.mailfrom={FROM_DOMAIN}"
+        )
+    if kind == 3:
+        return f"=?us-ascii?q?{_q_encode(value)}?="
+    if kind == 4:
+        return f"=?utf-8?b?{_b_encode(value)}?="
+    return value + f"; spf=pass smtp.helo= =?us-ascii?q?{_q_encode('a' + _INJECTED_RESULTS)}?="
+
+
+def _build_mime(values: tuple[str, ...]) -> bytes:
+    lines = [
+        f"From: {SENDER}".encode("ascii"),
+        b"To: automations@vegetationlink.com.au",
+        b"Subject: Your DataShare Order OK0VUZ is ready to download",
+    ]
+    for value in values:
+        # A bare line break inside a generated value becomes a real fold.
+        folded = value.replace("\r", "\n").replace("\n", "\r\n ")
+        lines.append(b"Authentication-Results: " + folded.encode("utf-8"))
+    return b"\r\n".join(lines) + b"\r\n\r\nSee the archive link.\r\n"
+
+
+def _decoded_view_passes(mime: bytes, trusted) -> bool:
+    """Attack model only, never the oracle: would the RFC 2047-decoded form pass?
+
+    Proves the corpus holds encoded-words that a decoding implementation
+    would wrongly accept, so a zero-leak result is not vacuous.
+    """
+
+    from email import policy as email_policy
+    from email.parser import BytesParser
+
+    message = BytesParser(policy=email_policy.default).parsebytes(mime)
+    decoded = tuple(
+        str(value).replace("\r", " ").replace("\n", " ")
+        for value in message.get_all("Authentication-Results") or ()
+    )
+    return _oracle_pass(decoded, from_domain=FROM_DOMAIN, required=REQUIRED, trusted=trusted)
+
+
+def run_mime_differential():
+    """Return ``(leaks, strands, stats)`` over the seeded raw-MIME corpus."""
+
+    rng = random.Random(MIME_SEED)
+    leaks: list[tuple] = []
+    strands: list[tuple] = []
+    stats: dict[str, int] = {}
+
+    def bump(key: str) -> None:
+        stats[key] = stats.get(key, 0) + 1
+
+    for _ in range(MIME_CASE_COUNT):
+        values, policy, labels = _generate_case(rng)
+        if rng.random() < 0.35:
+            index = rng.randrange(len(values))
+            values = (
+                values[:index]
+                + (_inject_encoded_word(rng, values[index]),)
+                + values[index + 1 :]
+            )
+            labels.add("encoded_word")
+        mime = _build_mime(values)
+        expected = _oracle_mime_pass(mime, trusted=policy)
+        try:
+            verify_authenticated_origin(
+                mime,
+                SENDER,
+                OriginPolicy(
+                    allowed_senders=(SENDER,),
+                    required_authentication_results=REQUIRED,
+                    trusted_authserv_ids=policy,
+                ),
+            )
+            actual = True
+        except OriginUnauthenticated:
+            actual = False
+        bump("accept" if expected else "reject")
+        if "encoded_word" in labels:
+            if not expected:
+                bump("encoded_word_rejected")
+            if _decoded_view_passes(mime, policy):
+                bump("encoded_word_passes_when_decoded")
+        if expected and any("\n" in value for value in values):
+            bump("folded_accepted")
+        if actual and not expected:
+            leaks.append((mime, policy))
+        elif expected and not actual:
+            strands.append((mime, policy))
+    return leaks, strands, stats
+
+
+class RawMimeDifferentialTest(unittest.TestCase):
+    """Review WR-01: the MIME-to-string step is inside the differential."""
+
+    def test_zero_leaks_and_bounded_strands_across_the_mime_corpus(self):
+        leaks, strands, _ = run_mime_differential()
+
+        if leaks:
+            self.fail(
+                f"{len(leaks)} leak-direction disagreement(s) out of "
+                f"{MIME_CASE_COUNT} MIME cases (seed {MIME_SEED}); first "
+                f"offender:\n{leaks[0]!r}"
+            )
+        self.assertLessEqual(
+            len(strands),
+            MIME_STRAND_BASELINE,
+            f"first strand offender:\n{strands[0] if strands else None!r}",
+        )
+
+    def test_mime_corpus_is_not_vacuous(self):
+        _, _, stats = run_mime_differential()
+
+        for key in (
+            "accept",
+            "reject",
+            "encoded_word_rejected",
+            "encoded_word_passes_when_decoded",
+            "folded_accepted",
+        ):
+            self.assertGreaterEqual(stats.get(key, 0), 1, key)
+
+    def test_the_oracle_reads_the_reviewer_probe_literally(self):
+        injected = (
+            "mx.microsoft.com 1; spf=pass smtp.mailfrom=evil.example;"
+            " dkim=fail header.d=evil.example;"
+            " dmarc=fail action=none header.from="
+            f"=?us-ascii?q?{_q_encode('evil.example' + _INJECTED_RESULTS)}?=;"
+            " compauth=pass reason=100"
+        )
+        whole_value = f"=?us-ascii?q?{_q_encode(TRUSTED_REAL_SHAPE)}?="
+        for value in (injected, whole_value):
+            with self.subTest(value=value):
+                mime = _build_mime((value,))
+                self.assertFalse(_oracle_mime_pass(mime, trusted=("mx.microsoft.com",)))
+        self.assertTrue(
+            _decoded_view_passes(_build_mime((whole_value,)), ("mx.microsoft.com",))
+        )
+        self.assertTrue(
+            _oracle_mime_pass(_build_mime((TRUSTED_REAL_SHAPE,)), trusted=("mx.microsoft.com",))
+        )
 
 
 class AuthenticationResultsDifferentialTest(unittest.TestCase):

@@ -455,6 +455,85 @@ class AuthservIdRegressionTest(unittest.TestCase):
         )
 
 
+def _raw_mime(*auth_values: bytes) -> bytes:
+    """Build MIME bytes by hand so no header value is encoded or folded for us."""
+
+    lines = [
+        b"From: " + SENDER.encode("ascii"),
+        b"To: automations@vegetationlink.com.au",
+        b"Subject: Your DataShare Order OK0VUZ is ready to download",
+    ]
+    lines.extend(b"Authentication-Results: " + value for value in auth_values)
+    return b"\r\n".join(lines) + b"\r\n\r\nSee the archive link.\r\n"
+
+
+_D = FROM_DOMAIN.encode("ascii")
+
+
+class RawAuthenticationResultsTest(unittest.TestCase):
+    """Review WR-01: Authentication-Results is read raw, never RFC 2047-decoded."""
+
+    def test_raw_real_shapes_still_authenticate_including_folded_lines(self):
+        for value in (
+            TRUSTED_REAL_SHAPE.encode("ascii"),
+            LEGACY_REAL_SHAPE.encode("ascii"),
+            TRUSTED_REAL_SHAPE.replace("; dkim=", ";\r\n\tdkim=").encode("ascii"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    SENDER, verify_authenticated_origin(_raw_mime(value), SENDER, _policy())
+                )
+
+    def test_reviewer_probe_inputs_are_refused(self):
+        # The probe inputs from the WR-01 review, verbatim apart from the
+        # passing trusted real shape that makes each one otherwise valid.
+        probes = (
+            # A whole value that only passes once decoded.
+            b"=?us-ascii?q?dkim=3Dpass_header.d=3D" + _D + b"=3B_dmarc=3Dpass_header.from=3D"
+            + _D + b"=3B_compauth=3Dpass?=",
+            # An encoded-word in header.d that decodes into a new ';' segment.
+            TRUSTED_REAL_SHAPE.encode("ascii") + b"; dkim=pass header.d==?us-ascii?q?a=3Bb?=",
+            # An encoded-word in a comment that closes it and adds a result.
+            TRUSTED_REAL_SHAPE.encode("ascii").replace(
+                b"(sender IP is 192.0.2.10)",
+                b"(sender IP is =?us-ascii?q?=29=3B_dkim=3Dpass?=)",
+            ),
+            # An encoded-word in a reflected smtp.helo value.
+            TRUSTED_REAL_SHAPE.encode("ascii")
+            + b"; spf=pass smtp.helo= =?us-ascii?q?a=3B_dmarc=3Dpass?=",
+        )
+        for value in probes:
+            with self.subTest(value=value):
+                with self.assertRaises(OriginUnauthenticated):
+                    verify_authenticated_origin(_raw_mime(value), SENDER, _policy())
+
+    def test_reflected_header_from_cannot_inject_passing_results(self):
+        # Decoded, this value would read "... dmarc=fail header.from=evil.example;
+        # dkim=pass header.d=<D>; dmarc=pass header.from=<D>; compauth=pass".
+        injected = (
+            b"mx.microsoft.com 1; spf=pass smtp.mailfrom=evil.example;"
+            b" dkim=fail header.d=evil.example;"
+            b" dmarc=fail action=none header.from==?us-ascii?q?evil.example=3B_dkim=3Dpass"
+            b"_header.d=3D" + _D + b"=3B_dmarc=3Dpass_header.from=3D" + _D + b"?=;"
+            b" compauth=pass reason=100"
+        )
+        for required in (("dkim", "dmarc", "compauth"), ("dkim", "dmarc")):
+            with self.subTest(required=required):
+                with self.assertRaises(OriginUnauthenticated):
+                    verify_authenticated_origin(
+                        _raw_mime(injected),
+                        SENDER,
+                        _policy(required_authentication_results=required),
+                    )
+
+    def test_non_ascii_raw_bytes_are_refused(self):
+        value = TRUSTED_REAL_SHAPE.encode("ascii").replace(
+            b"signature was verified", b"signature was v\xc3\xa9rified"
+        )
+        with self.assertRaises(OriginUnauthenticated):
+            verify_authenticated_origin(_raw_mime(value), SENDER, _policy())
+
+
 class TrustedAuthservPolicyTest(unittest.TestCase):
     def test_every_policy_defaults_to_the_closed_trusted_list(self):
         self.assertEqual(("mx.microsoft.com",), DEFAULT_TRUSTED_AUTHSERV_IDS)

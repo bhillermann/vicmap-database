@@ -235,6 +235,37 @@ def _domain_aligned(domain: str, header_d: str) -> bool:
     return domain == header_d or domain.endswith("." + header_d)
 
 
+def _raw_authentication_results(mime_content: bytes) -> tuple[str, ...]:
+    """Return every Authentication-Results value exactly as it is on the wire.
+
+    Review WR-01: ``email.policy.default`` RFC 2047-decodes header values,
+    even inside a token, so a sender-chosen value that Exchange reflects
+    into its own trusted header (``header.d``, ``header.from``,
+    ``smtp.mailfrom``, ``smtp.helo``) could decode into new ``;`` segments,
+    comments or ``name=value`` tokens. RFC 8601 Authentication-Results is a
+    structured field, so these values are read raw (``compat32`` never
+    decodes) and a value that still holds an encoded-word marker ``=?`` is
+    refused outright. A value with non-ASCII bytes comes back from
+    ``compat32`` as a ``Header`` object, not a ``str``, and is refused too.
+    Folding line breaks become spaces; nothing else is changed.
+    """
+
+    raw_message = BytesParser(policy=email_policy.compat32).parsebytes(
+        mime_content, headersonly=True
+    )
+    raw_values = raw_message.get_all("Authentication-Results")
+    if not raw_values:
+        raise ValueError("Authentication-Results header is required")
+    header_values: list[str] = []
+    for raw_value in raw_values:
+        if not isinstance(raw_value, str) or "=?" in raw_value:
+            raise ValueError(
+                "Authentication-Results must be raw ASCII without encoded-words"
+            )
+        header_values.append(raw_value.replace("\r", " ").replace("\n", " "))
+    return tuple(header_values)
+
+
 def verify_authenticated_origin(
     mime_content: bytes, metadata_sender: str, policy: OriginPolicy
 ) -> str:
@@ -273,18 +304,11 @@ def verify_authenticated_origin(
                 "metadata sender disagrees with the authenticated From address"
             )
 
-        auth_results_headers = message.get_all("Authentication-Results")
-        if not auth_results_headers:
-            raise ValueError("Authentication-Results header is required")
-
         from_domain = from_address_cf.rsplit("@", 1)[-1]
         if not from_domain:
             raise ValueError("From address must include a domain")
 
-        header_values = tuple(
-            str(raw_header).replace("\r", " ").replace("\n", " ")
-            for raw_header in auth_results_headers
-        )
+        header_values = _raw_authentication_results(mime_content)
         if not authentication_results_pass(
             header_values,
             from_domain=from_domain,
