@@ -46,8 +46,10 @@ Requirements for this milestone. Each maps to roadmap phases.
 
 ### Baseline Report
 
-- [ ] **RPT-01**: After each run (including inventory-only), operator receives one redacted report listing every order with its classification, layers, target tables, status, and last-published delivery
-- [ ] **RPT-02**: The report lists outstanding operator actions — orders needing a zip (with the evidencing message), and collisions to resolve
+- [x] **RPT-01a**: After each run (including inventory-only), operator receives one redacted report listing every order with its classification and status
+- [ ] **RPT-01b**: The per-run report also lists each order's layers, target tables, load status, and last-published delivery
+- [x] **RPT-02a**: The report lists outstanding operator actions, including orders needing a zip (with the evidencing message)
+- [ ] **RPT-02b**: The report's operator actions also list target-table collisions to resolve
 - [x] **RPT-03**: The report contains no presigned URLs, credentials, or unredacted message content, following the closed-vocabulary evidence conventions
 - [ ] **RPT-04**: Operator can confirm baseline completion: every downloadable or expired order has its layers published and readable by `vicmap_reader`
 
@@ -100,16 +102,18 @@ Which phases cover which requirements. Updated during roadmap creation.
 | OPS-02 | Phase 9 | Pending |
 | ADOPT-01 | Phase 7 | Pending |
 | ADOPT-02 | Phase 7 | Pending |
-| RPT-01 | Phase 6 | Pending |
-| RPT-02 | Phase 6 | Pending |
+| RPT-01a | Phase 6 | Complete |
+| RPT-01b | Phase 9 | Pending |
+| RPT-02a | Phase 6 | Complete |
+| RPT-02b | Phase 9 | Pending |
 | RPT-03 | Phase 6 | Complete |
 | RPT-04 | Phase 10 | Pending |
 
 **Coverage:**
-- v0.2 requirements: 25 total
-- Mapped to phases: 25
+- v0.2 requirements: 27 total (RPT-01 and RPT-02 split into a/b, 2026-11-04)
+- Mapped to phases: 27
 - Unmapped: 0 ✓
 
 ---
 *Requirements defined: 2026-09-30*
-*Last updated: 2026-11-02 — INV-04 amended to the age-based expiry rule (D-107); ID and mapping unchanged*
+*Last updated: 2026-11-04 — RPT-01/RPT-02 split: the a-parts are complete in Phase 6, the b-parts move to Phase 9 (operator decision at Phase 6 verification)*

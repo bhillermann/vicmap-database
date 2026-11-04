@@ -23,7 +23,7 @@
 
 **Milestone Goal:** Establish a verified PostGIS baseline of every Vicmap order in the `automations@` inbox, loading each order's latest delivery and completing expired orders from operator-supplied zips.
 
-- [ ] **Phase 6: Inbox Inventory, Classification and Report** - Operator can scan the whole inbox, see every order classified, and receive a redacted report — including an inventory-only mode
+- [x] **Phase 6: Inbox Inventory, Classification and Report** - Operator can scan the whole inbox, see every order classified, and receive a redacted report — including an inventory-only mode (completed 2026-11-04)
 - [ ] **Phase 7: Audit Foundation and Legacy Adoption** - Durable audit schema exists and the legacy `vmadd_address` table is safely adopted so `OK0VUZ` can publish again
 - [ ] **Phase 8: Operator-Supplied Zip Ingestion** - Operator can supply zips for expired orders via CLI arg or drop folder, gated on trusted inbox evidence
 - [ ] **Phase 9: Batch Orchestrator** - Operator can run one command to process every eligible order with failure isolation, collision protection, and durable idempotent audit records
@@ -35,7 +35,7 @@
 
 **Goal**: Operator can scan the entire `automations@` inbox, see every trusted order classified into one of four states, and receive one redacted report — including an inventory-only mode that performs no downloads or database writes, so the operator can start gathering zips for expired orders while later phases are built.
 **Depends on**: Nothing (first phase of v0.2)
-**Requirements**: INV-01, INV-02, INV-03, INV-04, INV-05, INV-06, RPT-01, RPT-02, RPT-03
+**Requirements**: INV-01, INV-02, INV-03, INV-04, INV-05, INV-06, RPT-01a, RPT-02a, RPT-03
 **Success Criteria** (what must be TRUE):
   1. Operator can scan the whole inbox with no lookback window and no pre-configured allowlist, seeing every order ID extracted from trusted, authenticated sender subjects — both ready-subject formats recognised, with confirmation, order-issue, and unrelated messages classified and never treated as deliveries
   2. Each order's latest trusted ready notification is selected per order (not globally) with deterministic tie-breaking, and each order is classified as downloadable, expired, no-ready-notification, or order-issue. Link expiry is estimated offline (no network request) from the ready notification's received time and the configured link-retention period, which any signed URL parameters may only shorten (D-107)
@@ -43,7 +43,7 @@
   4. Operator can run an inventory-only mode that performs the full scan and classification and writes the report, without downloading or loading anything
   5. The operator receives one redacted report (no presigned URLs, credentials, or unredacted message content) listing every order's classification and outstanding operator actions — such as which orders need a supplied zip — after every run, including inventory-only runs
 
-**Plans**: 7/7 plans executed
+**Plans**: 7/7 plans complete
 
 Plans:
 **Wave 1**
@@ -92,7 +92,7 @@ Plans:
 
 **Goal**: Operator can run one command that processes every eligible order end to end, safely, with per-order failure isolation, cross-order collision protection, disk safety, cleanup, and durable, idempotent audit records.
 **Depends on**: Phase 6, Phase 7, Phase 8
-**Requirements**: BATCH-01, BATCH-02, BATCH-03, BATCH-04, BATCH-05, BATCH-06, BATCH-07, OPS-01, OPS-02
+**Requirements**: BATCH-01, BATCH-02, BATCH-03, BATCH-04, BATCH-05, BATCH-06, BATCH-07, OPS-01, OPS-02, RPT-01b, RPT-02b
 **Success Criteria** (what must be TRUE):
   1. Operator runs one command that processes every eligible order through acquire → discover → stage → publish; each order publishes in its own transaction so a failure in one order is recorded while the rest proceed, and the batch exits non-zero overall if any order failed
   2. Only one batch run executes at a time — a concurrent second run exits non-zero without touching data, and the lock is released automatically if a run crashes
@@ -144,6 +144,16 @@ Plans:
 **Goal:** The operator can record that an order needs no further action, so the inventory report stops listing it under operator actions. Examples: cancelled (E5H4XZ, L8I5KJ), a phantom ID whose mail belongs to another order (SFVT7C → 93UG5K), or a zip already held (the nine 2026-08-19 one-offs).
 **Source:** Phase 6 live verification, 2026-11-04 (06-CONTEXT.md D-109).
 **Constraint:** Resolution must stay visible and auditable. It annotates rows and never hides or rewrites the evidence. It also must not let an untrusted sender drive processing (D-95).
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (promote with /gsd-review-backlog when ready)
+
+### Phase 999.4: Unwrap Outlook Safe Links archive links safely (BACKLOG)
+
+**Goal:** A ready email whose archive link is wrapped by Outlook Safe Links (`aus01.safelinks.protection.outlook.com`) is recognised by decoding the wrapped target, which must then pass the same `[download]` host, prefix and https policy, instead of being reported as a `candidate_ambiguous` anomaly.
+**Source:** Phase 6 D-108 (operator-confirmed 2026-11-04 as fail-closed for now). Affects the four August one-off orders 1WE8VC, CQG0IV, EL490I and KR5EWW.
+**Constraint:** Unwrapping must never widen trust. The decoded URL is untrusted input; an unwrapped link that is malformed or off-policy stays an anomaly. Covered by a differential oracle, as for the other parsers.
 **Plans:** 0 plans
 
 Plans:
