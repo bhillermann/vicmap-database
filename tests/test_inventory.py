@@ -47,8 +47,8 @@ _BODY = (
     "dmarc=pass action=none header.from=datashare.maps.vic.gov.au;"
     "compauth=pass reason=100"
 )
-TRUSTED_AUTH = "mx.microsoft.com 1; " + _BODY  # mail after 2026-09-23
-LEGACY_AUTH = _BODY  # mail before 2026-09-23
+TRUSTED_AUTH = "mx.microsoft.com 1; " + _BODY  # mail after 2026-10-07
+LEGACY_AUTH = _BODY  # mail before 2026-10-07
 DKIM_FAIL_AUTH = TRUSTED_AUTH.replace("dkim=pass", "dkim=fail")
 BESTGUESS_AUTH = TRUSTED_AUTH.replace("dmarc=pass", "dmarc=bestguesspass")
 OTHER_AUTHSERV_AUTH = "evil.example.net 1; " + _BODY
@@ -298,8 +298,8 @@ class ScanDispositionTest(unittest.TestCase):
         # D-110: the message's own Graph received time decides, not the scan time.
         result, _ = scan(
             [
-                ready("old", "OLD111", datetime(2026, 9, 22, 23, 59, tzinfo=timezone.utc), auth=LEGACY_AUTH),
-                ready("new", "NEW222", datetime(2026, 9, 23, 0, 0, tzinfo=timezone.utc), auth=LEGACY_AUTH),
+                ready("old", "OLD111", datetime(2026, 10, 6, 23, 59, tzinfo=timezone.utc), auth=LEGACY_AUTH),
+                ready("new", "NEW222", datetime(2026, 10, 7, 0, 0, tzinfo=timezone.utc), auth=LEGACY_AUTH),
             ]
         )
         self.assertEqual(["OLD111"], [o.order_id for o in result.orders])

@@ -61,7 +61,7 @@ MIME_CASE_COUNT = 3000
 MIME_STRAND_BASELINE = 0
 SENDER = "noreply@datashare.maps.vic.gov.au"
 PRE = datetime(2026, 9, 7, 1, 2, 3, tzinfo=timezone.utc)
-POST = datetime(2026, 10, 1, 1, 2, 3, tzinfo=timezone.utc)
+POST = datetime(2026, 10, 15, 1, 2, 3, tzinfo=timezone.utc)
 
 FROM_DOMAIN = "datashare.maps.vic.gov.au"
 REQUIRED = ("dkim", "dmarc", "compauth")
@@ -87,7 +87,7 @@ _ORACLE_LOWER = {code: code + 32 for code in range(65, 91)}
 
 # D-110, re-typed as a naive UTC wall-clock instant (not imported): the legacy
 # header shape counts only for mail received strictly before this.
-_ORACLE_LEGACY_CUTOFF_NAIVE_UTC = datetime(2026, 9, 23, 0, 0, 0)
+_ORACLE_LEGACY_CUTOFF_NAIVE_UTC = datetime(2026, 10, 7, 0, 0, 0)
 
 # Received times the generator draws from, either side of the D-110 cutoff.
 _UTC = timezone.utc
@@ -95,10 +95,10 @@ _AEST = timezone(timedelta(hours=10))
 _RECEIVED_TIMES = (
     (("pre", datetime(2026, 9, 7, 1, 2, 3, tzinfo=_UTC)), 44),
     (("post", datetime(2026, 10, 1, 1, 2, 3, tzinfo=_UTC)), 40),
-    (("post", datetime(2026, 9, 23, 0, 0, 0, tzinfo=_UTC)), 4),
-    (("pre", datetime(2026, 9, 22, 23, 59, 59, 999999, tzinfo=_UTC)), 4),
-    (("pre", datetime(2026, 9, 23, 9, 59, 59, tzinfo=_AEST)), 2),
-    (("post", datetime(2026, 9, 23, 10, 0, 0, tzinfo=_AEST)), 2),
+    (("post", datetime(2026, 10, 7, 0, 0, 0, tzinfo=_UTC)), 4),
+    (("pre", datetime(2026, 10, 6, 23, 59, 59, 999999, tzinfo=_UTC)), 4),
+    (("pre", datetime(2026, 10, 7, 9, 59, 59, tzinfo=_AEST)), 2),
+    (("post", datetime(2026, 10, 7, 10, 0, 0, tzinfo=_AEST)), 2),
     (("bad_time", datetime(2026, 9, 7, 1, 2, 3)), 2),
     (("bad_time", None), 2),
 )

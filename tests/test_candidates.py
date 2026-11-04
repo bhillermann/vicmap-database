@@ -419,8 +419,8 @@ class CandidateRecognitionTest(unittest.TestCase):
         # D-110: the v0.1 path passes the message's Graph received time through.
         mime_bytes = _mime(plain=f"Download {_url()}")  # legacy-shape header
         for received, accepted in (
-            (datetime(2026, 9, 22, 23, 59, 59, tzinfo=timezone.utc), True),
-            (datetime(2026, 9, 23, 0, 0, 0, tzinfo=timezone.utc), False),
+            (datetime(2026, 10, 6, 23, 59, 59, tzinfo=timezone.utc), True),
+            (datetime(2026, 10, 7, 0, 0, 0, tzinfo=timezone.utc), False),
         ):
             metadata = MessageMetadata(
                 graph_message_id="opaque-candidate-id",

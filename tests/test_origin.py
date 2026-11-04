@@ -47,7 +47,7 @@ TRUSTED = ("mx.microsoft.com",)
 
 # D-110: Graph received times either side of the legacy-header cutoff.
 PRE_CUTOFF = datetime(2026, 9, 7, 1, 2, 3, tzinfo=timezone.utc)
-POST_CUTOFF = datetime(2026, 10, 1, 1, 2, 3, tzinfo=timezone.utc)
+POST_CUTOFF = datetime(2026, 10, 15, 1, 2, 3, tzinfo=timezone.utc)
 
 
 def _passes(
@@ -557,11 +557,11 @@ class PerResultPairingTest(unittest.TestCase):
 
 
 class LegacyHeaderCutoffTest(unittest.TestCase):
-    """D-110 (review WR-02): legacy-shape headers count only before 2026-09-23Z."""
+    """D-110 (review WR-02): legacy-shape headers count only before 2026-10-07Z."""
 
     def test_the_cutoff_is_the_day_exchange_began_stamping_the_authserv_id(self):
         self.assertEqual(
-            datetime(2026, 9, 23, 0, 0, tzinfo=timezone.utc),
+            datetime(2026, 10, 7, 0, 0, tzinfo=timezone.utc),
             LEGACY_AUTHENTICATION_RESULTS_CUTOFF_UTC,
         )
 
@@ -607,9 +607,9 @@ class LegacyHeaderCutoffTest(unittest.TestCase):
             (cutoff - timedelta(microseconds=1), True),
             (cutoff, False),
             (cutoff + timedelta(microseconds=1), False),
-            # 2026-09-23T09:59:59+10:00 is still 2026-09-22 in UTC.
-            (datetime(2026, 9, 23, 9, 59, 59, tzinfo=plus_ten), True),
-            (datetime(2026, 9, 23, 10, 0, 0, tzinfo=plus_ten), False),
+            # 2026-10-07T09:59:59+10:00 is still 2026-10-06 in UTC.
+            (datetime(2026, 10, 7, 9, 59, 59, tzinfo=plus_ten), True),
+            (datetime(2026, 10, 7, 10, 0, 0, tzinfo=plus_ten), False),
         )
         for received, expected in cases:
             with self.subTest(received=received):

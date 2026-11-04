@@ -36,10 +36,12 @@ class OriginUnauthenticated(RuntimeError):
 DEFAULT_TRUSTED_AUTHSERV_IDS = ("mx.microsoft.com",)
 
 # D-110 (amends D-106): a legacy-shape header (no authserv-id segment) counts
-# only for mail Graph received before this instant, the day Exchange Online
-# began stamping the authserv-id. Mail received on or after it must carry
-# only headers under a trusted authserv-id.
-LEGACY_AUTHENTICATION_RESULTS_CUTOFF_UTC = datetime(2026, 9, 23, tzinfo=timezone.utc)
+# only for mail Graph received before this instant. Exchange Online began
+# stamping the authserv-id on 2026-09-23 but kept emitting the legacy shape
+# intermittently until 2026-10-06 22:30Z (measured live, 2026-11-04), so the
+# cutoff sits just after the last legacy header actually seen. Mail received
+# on or after it must carry only headers under a trusted authserv-id.
+LEGACY_AUTHENTICATION_RESULTS_CUTOFF_UTC = datetime(2026, 10, 7, tzinfo=timezone.utc)
 
 
 def _legacy_shape_allowed(received_datetime_utc: object) -> bool | None:
@@ -111,7 +113,7 @@ def parse_authentication_results_entries(
     The leading ``;``-segment is read as an RFC 8601 authserv-id only when it
     is one bare token plus an optional all-ASCII-digit version and holds no
     ``name=value`` token. When every token of the first segment is
-    ``name=value`` the header is the legacy (pre-2026-09-23) shape and
+    ``name=value`` the header is the legacy (pre-2026-10-07) shape and
     ``authserv_id`` / ``version`` are ``None``. Anything else raises
     ``ValueError``. The id is returned ASCII-lowercased; whether it is
     trusted is the caller's decision.
