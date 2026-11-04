@@ -590,13 +590,13 @@ Hints must match `^[a-z0-9_]+$` (asserted at test_evidence.py:318). Everything e
 | A9 | `DO $guard$` precondition block executes as written on the real DB | DDL sketch | Operator sees a syntax error at the checkpoint; trivially fixable |
 | A10 | `pty` is available on the operator's platform | Q4 | Real-TTY test skips (offline `isatty` fakes still cover the logic) |
 
-## Open Questions
+## Open Questions (RESOLVED)
 
-1. **D-119 data source.** The inventory report carries no table->order mapping (all `not_yet_known`). Recommended resolution (implemented in Q3): manifests + live sequence name provide the suggestion; the report annotates. Confirm the operator accepts this reading of D-119, since it changes "the suggested owner comes from the latest inventory report" to "is validated against".
-2. **Six tables and no FK to `orders`.** Is a sixth `adoptions` table acceptable, and should claims also insert a bare `orders` row so an FK can exist from day one? Recommendation: six tables, no FK in Phase 7.
-3. **D-129 timing.** Fresh-delivery proof must run before the estimated link expiry (2026-11-12T11:09:22Z) or wait for an operator zip (Phase 8). Should the checkpoint plan state that deadline explicitly?
-4. **Classification-time precheck.** Recommended (one combined statement, actionable `db_audit_privilege_denied`), but optional. Confirm.
-5. **Additive schema for Phase 9.** Accept that Phase 9 may extend v2 with `ADD COLUMN IF NOT EXISTS` and require one more by-hand run?
+1. **D-119 data source.** (RESOLVED: D-130) The inventory report carries no table->order mapping (all `not_yet_known`). Recommended resolution (implemented in Q3): manifests + live sequence name provide the suggestion; the report annotates. Confirm the operator accepts this reading of D-119, since it changes "the suggested owner comes from the latest inventory report" to "is validated against".
+2. **Six tables and no FK to `orders`.** (RESOLVED: D-131) Is a sixth `adoptions` table acceptable, and should claims also insert a bare `orders` row so an FK can exist from day one? Recommendation: six tables, no FK in Phase 7.
+3. **D-129 timing.** (RESOLVED: D-132) Fresh-delivery proof must run before the estimated link expiry (2026-11-12T11:09:22Z) or wait for an operator zip (Phase 8). Should the checkpoint plan state that deadline explicitly?
+4. **Classification-time precheck.** (RESOLVED: adopted in 07-04 Task 1) Recommended (one combined statement, actionable `db_audit_privilege_denied`), but optional. Confirm.
+5. **Additive schema for Phase 9.** (RESOLVED: D-133) Accept that Phase 9 may extend v2 with `ADD COLUMN IF NOT EXISTS` and require one more by-hand run?
 
 ## Environment Availability
 

@@ -24,7 +24,7 @@
 **Milestone Goal:** Establish a verified PostGIS baseline of every Vicmap order in the `automations@` inbox, loading each order's latest delivery and completing expired orders from operator-supplied zips.
 
 - [x] **Phase 6: Inbox Inventory, Classification and Report** - Operator can scan the whole inbox, see every order classified, and receive a redacted report — including an inventory-only mode (completed 2026-11-04)
-- [ ] **Phase 7: Audit Foundation and Legacy Adoption** - Durable audit schema exists and the legacy `vmadd_address` table is safely adopted so `OK0VUZ` can publish again
+- [ ] **Phase 7: Audit Foundation and Legacy Adoption** - Durable audit schema exists, every published table has one owning order, and the legacy `vmadd_address` table is adopted by an operator-confirmed action
 - [ ] **Phase 8: Operator-Supplied Zip Ingestion** - Operator can supply zips for expired orders via CLI arg or drop folder, gated on trusted inbox evidence
 - [ ] **Phase 9: Batch Orchestrator** - Operator can run one command to process every eligible order with failure isolation, collision protection, and durable idempotent audit records
 - [ ] **Phase 10: Baseline Completion Report** - Operator can confirm every downloadable or expired order is published and reader-readable
@@ -65,15 +65,33 @@ Plans:
 
 ### Phase 7: Audit Foundation and Legacy Adoption
 
-**Goal**: Durable Postgres audit infrastructure (messages, orders, artifacts, order_layers, outcomes, extending `vicmap_audit`) exists, and the legacy `vicmap.vmadd_address` table is safely adopted into it, so `OK0VUZ`'s newer delivery can publish instead of failing closed as UNPROVEN.
+**Goal**: Durable Postgres audit infrastructure (messages, orders, artifacts, order_layers, outcomes, extending `vicmap_audit`) exists, every published table has exactly one owning order, and the legacy `vicmap.vmadd_address` is adopted into it by an operator-confirmed action, so publishing can never silently replace a table no order owns.
 **Depends on**: Nothing (independent of Phase 6; may be built in parallel)
 **Requirements**: ADOPT-01, ADOPT-02
 **Success Criteria** (what must be TRUE):
-  1. `vicmap.vmadd_address` receives a publication provenance marker only after its live state (table OID, schema, row count) is independently re-verified — never a synthetic backfill
-  2. After adoption, running publish for order `OK0VUZ` against its newer delivery succeeds instead of failing closed as UNPROVEN
-  3. Adoption is an explicit, named operator action scoped to exactly one table; any other published table without an adoption marker continues to fail closed as UNPROVEN
+  1. `vicmap.vmadd_address` receives an owning order and an adoption record only after the operator has confirmed its live facts (OID, exact row count, geometry type, SRID) and those were re-checked inside the write transaction; no publication marker is written and no provenance is synthesised
+  2. Publishing into a live table that no order owns fails closed with a stated reason; after adoption the owning order publishes; a different order is hard-stopped before any DDL naming both orders; a brand-new table publishes and records its owner in the same transaction as the publication marker
+  3. Adoption is an explicit interactive action scoped to one table per confirmation; a non-interactive invocation refuses; `--list` writes nothing; a rejected table stays unowned and keeps failing closed
+  4. The audit tables (messages, orders, artifacts, order_layers, outcomes, adoptions) exist via one idempotent by-hand script and the loader holds SELECT+INSERT only on each. (At the operator's choice per D-129: a fresh OK0VUZ stage+publish succeeds and records OK0VUZ as owner.)
 
-**Plans**: TBD
+*Premise corrected 2026-11-05 (07-CONTEXT.md D-113): a fresh OK0VUZ publish never failed as UNPROVEN; the real gap was that publishing silently replaced any live table no order owns.*
+
+**Plans**: 6 plans
+
+Plans:
+**Wave 1**
+- [ ] 07-01-PLAN.md — Tracer: v2 audit DDL (six tables, SELECT+INSERT only) and `audit.py` ownership claim proven live in a rolled-back transaction; ownership oracle; append-only record/read helpers for the Phase 9 tables
+- [ ] 07-02-PLAN.md — Driver-free `adoption.py`: schema digest (server-side oracle) and owner suggestion from run manifests, live sequence name and inventory annotation (independent differential oracle)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 07-03-PLAN.md — Closed vocabulary for the guard and adoption, `list_unowned_tables` and `adopt_table` (in-transaction OID/count re-check, no marker), then the BLOCKING D-126 operator provisioning checkpoint
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 07-04-PLAN.md — Replace guard in the shared promote path (`pub_target_unowned`, hard-stop naming both orders, new-table claim with the marker), live-fixture fixes and the four D-127 live scenarios
+- [ ] 07-05-PLAN.md — Interactive `adopt_tables.py` (`--list` read-only, TTY refusal, explicit `accept`, override confirmation) with a real-pty end-to-end test
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 07-06-PLAN.md — BLOCKING D-128 real adoption of `vicmap.vmadd_address` (compared against QGIS), the D-129 decision (deadline 2026-11-12T11:09:22Z) and the optional fresh OK0VUZ publish
 
 ### Phase 8: Operator-Supplied Zip Ingestion
 

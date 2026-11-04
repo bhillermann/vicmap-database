@@ -41,8 +41,8 @@ Requirements for this milestone. Each maps to roadmap phases.
 
 ### Legacy Adoption
 
-- [ ] **ADOPT-01**: The existing `vicmap.vmadd_address` gains a publication provenance record only after its live state is independently verified, so `OK0VUZ`'s newer delivery publishes instead of failing closed as UNPROVEN
-- [ ] **ADOPT-02**: Adoption is an explicit per-table operator action; any other published table without a marker continues to fail closed
+- [ ] **ADOPT-01**: The existing `vicmap.vmadd_address`, and any other published table that no order owns, gains an owning order and an adoption audit record only after the operator confirms its live state (table OID, exact row count, geometry type, SRID) interactively and that OID and row count are re-checked inside the write transaction. Adoption writes no publication marker, so provenance is never asserted for a run that cannot be proven (amended 2026-11-05 per D-113/D-120: a fresh OK0VUZ publish never failed as UNPROVEN)
+- [ ] **ADOPT-02**: Adoption is an explicit, interactive, per-table operator action. Publishing refuses to replace any live table that no order owns, and hard-stops (naming both orders) when a different order owns it; a table that does not yet exist publishes and records its owning order in the same transaction (amended 2026-11-05 per D-122/D-123/D-125)
 
 ### Baseline Report
 
@@ -94,7 +94,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | BATCH-01 | Phase 9 | Pending |
 | BATCH-02 | Phase 9 | Pending |
 | BATCH-03 | Phase 9 | Pending |
-| BATCH-04 | Phase 9 | Pending |
+| BATCH-04 | Phase 9 | Pending (shared-path hard-stop delivered early in Phase 7, D-125) |
 | BATCH-05 | Phase 9 | Pending |
 | BATCH-06 | Phase 9 | Pending |
 | BATCH-07 | Phase 9 | Pending |
@@ -116,4 +116,4 @@ Which phases cover which requirements. Updated during roadmap creation.
 
 ---
 *Requirements defined: 2026-09-30*
-*Last updated: 2026-11-04 — RPT-01/RPT-02 split: the a-parts are complete in Phase 6, the b-parts move to Phase 9 (operator decision at Phase 6 verification)*
+*Last updated: 2026-11-05 — ADOPT-01/ADOPT-02 reworded to the corrected Phase 7 premise (07-CONTEXT.md D-113); IDs and phase mapping unchanged*
