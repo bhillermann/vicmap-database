@@ -89,7 +89,11 @@ def allowed_https_target(
 
     The URL must be a clean ``https`` URL on an allowed host, with no
     userinfo, no port other than 443, no fragment, and a path under one of
-    the normalized ``allowed_url_prefixes``. Never raises.
+    the normalized ``allowed_url_prefixes``. Never raises for any ``url``.
+    A policy entry that is not a ``str`` does raise (``AttributeError`` or
+    ``TypeError``), as the old ``download.validate_https_target`` did, so
+    callers pass the normalized tuples from ``normalize_allowed_host`` and
+    ``normalize_url_prefix``.
     """
 
     try:

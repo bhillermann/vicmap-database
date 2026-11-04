@@ -5,8 +5,10 @@ Reuses ``graph.iter_message_metadata``/``get_message_mime`` unchanged
 received time, D-110), and
 ``candidates._mime_archive_links`` unchanged for ``ready``-kind link
 extraction. Never imports ``read_mailbox``, ``download``, ``staging``,
-``publish``, ``requests`` or any database driver -- INV-06's whole point is that
-inventory never downloads or writes to a database.
+``publish`` or any database driver, and never calls ``requests`` itself --
+INV-06's whole point is that inventory never downloads or writes to a
+database. ``requests`` is still loaded, through ``vicmap_acquire.graph`` and
+the O365 SDK, because that is how mail is read.
 
 Three per-message dispositions, never collapsed into each other:
 
@@ -381,7 +383,15 @@ def run_inventory(
 def _normalized_url_policy(
     policy: InventoryPolicy,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Normalize the download URL policy exactly as ``DownloadPolicy`` does."""
+    """Normalize the download URL policy with ``DownloadPolicy``'s helpers.
+
+    Unlike ``DownloadPolicy`` this does not refuse duplicates, or check that
+    each prefix's host is an allowed host. On the CLI path
+    ``config._validate_download_targets`` has already done both, but the
+    programmatic ``run_inventory`` seam skips them. Neither omission can let
+    a link pass that ``DownloadPolicy`` would refuse: a duplicate changes
+    nothing, and a prefix on a host that is not allowed can never match.
+    """
 
     hosts = policy.allowed_hosts
     prefixes = policy.allowed_url_prefixes

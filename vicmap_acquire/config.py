@@ -472,7 +472,7 @@ def load_inventory_config(path: Path) -> InventoryRunConfig:
     performs only TOML shape work for ``[inventory]`` -- key-set equality,
     type extraction, and report-root resolution against the config file's
     parent, mirroring ``output_dir``'s own relative/no-``.``/``..``/
-    containment checks (lines 809-818) -- before delegating every semantic
+    containment checks in ``load_config`` -- before delegating every semantic
     check to ``validate_inventory_policy``, exactly as ``load_config``
     delegates to ``validate_acquisition_policy``. ``mailbox``, ``folder``,
     ``allowed_senders``, ``required_authentication_results``,
