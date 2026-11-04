@@ -33,6 +33,8 @@ ever writes.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import Enum
 
 import psycopg  # noqa: F401 -- the driver boundary; driver errors are mapped by callers
@@ -51,6 +53,14 @@ ADOPTIONS_TABLE = "adoptions"
 OUTCOMES_TABLE = "outcomes"
 
 _MANIFEST_DIGEST = re.compile(r"[0-9a-f]{64}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_MESSAGE_FINGERPRINT = re.compile(r"[0-9a-f]{8,64}")
+_CLASSIFICATION = re.compile(r"[a-z_]+")
+_STATUS = re.compile(r"[a-z0-9_]+")
+
+# ZIP-04: an operator-supplied zip is a distinct provenance from an email
+# download, and the artifacts table records which one an archive came from.
+ARTIFACT_ORIGINS = ("email_download", "operator_zip")
 
 
 class OwnershipDecision(str, Enum):
@@ -235,3 +245,222 @@ def claim_targets(
             )
         results.append((target, decision))
     return tuple(results)
+
+
+# ---------------------------------------------------------------------------
+# Append-only record and read helpers (D-117).
+#
+# Phase 9 calls these inside its per-order transaction (BATCH-02), which is why
+# they take the caller's cursor and never commit. They issue only SELECT and
+# INSERT (D-115). A repeat of an already recorded key returns False and never
+# updates: whether a repeat with different content matters is Phase 9's
+# decision; this phase only guarantees nothing is ever rewritten.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class OwnershipRecord:
+    """One ``order_layers`` row: which order owns a target table."""
+
+    target_table: str
+    order_id: str
+    source: str
+    run_ts: str | None
+    manifest_digest: str | None
+    claimed_at: datetime
+
+
+@dataclass(frozen=True)
+class OutcomeRecord:
+    """One ``outcomes`` row: a processing outcome of an order and archive."""
+
+    outcome_id: int
+    order_id: str
+    artifact_sha256: str
+    run_ts: str
+    status: str
+    reason: str | None
+    recorded_at: datetime
+
+
+def _table(name: str) -> sql.Identifier:
+    return sql.Identifier(AUDIT_SCHEMA, name)
+
+
+def _require_pattern(value, pattern: re.Pattern, what: str) -> str:
+    if not isinstance(value, str) or pattern.fullmatch(value) is None:
+        raise ValueError(f"{what} is not a safe scalar")
+    return value
+
+
+def _require_sha256(value) -> str:
+    return _require_pattern(value, _SHA256, "artifact_sha256")
+
+
+def _require_message_fingerprint(value) -> str:
+    return _require_pattern(value, _MESSAGE_FINGERPRINT, "message_fingerprint")
+
+
+def _utc(value: datetime) -> datetime:
+    evidence._require_utc_timestamp(value)
+    return value.astimezone(timezone.utc)
+
+
+def _insert_if_new(cursor, template: str, table: str, params: tuple) -> bool:
+    cursor.execute(sql.SQL(template).format(table=_table(table)), params)
+    return cursor.fetchone() is not None
+
+
+def record_order(cursor, *, order_id: str) -> bool:
+    """Record that an order has been seen. ``True`` on the first insert,
+    ``False`` if it was already recorded; never an UPDATE."""
+
+    order = evidence._require_order_id(order_id)
+    return _insert_if_new(
+        cursor,
+        "INSERT INTO {table} (order_id) VALUES (%s) "
+        "ON CONFLICT (order_id) DO NOTHING RETURNING order_id",
+        ORDERS_TABLE,
+        (order,),
+    )
+
+
+def record_message(
+    cursor,
+    *,
+    message_fingerprint: str,
+    order_id: str | None,
+    classification: str,
+    received_at: datetime,
+) -> bool:
+    """Record a classified mailbox message by fingerprint. ``True`` on first
+    insert, ``False`` if the fingerprint was already recorded."""
+
+    fingerprint = _require_message_fingerprint(message_fingerprint)
+    order = None if order_id is None else evidence._require_order_id(order_id)
+    label = _require_pattern(classification, _CLASSIFICATION, "classification")
+    received = _utc(received_at)
+    return _insert_if_new(
+        cursor,
+        "INSERT INTO {table} "
+        "(message_fingerprint, order_id, classification, received_at) "
+        "VALUES (%s, %s, %s, %s) "
+        "ON CONFLICT (message_fingerprint) DO NOTHING RETURNING message_fingerprint",
+        MESSAGES_TABLE,
+        (fingerprint, order, label, received),
+    )
+
+
+def record_artifact(
+    cursor,
+    *,
+    artifact_sha256: str,
+    order_id: str,
+    byte_count: int,
+    origin: str,
+    message_fingerprint: str | None,
+) -> bool:
+    """Record a delivery archive by content hash. ``True`` on first insert,
+    ``False`` if the hash was already recorded."""
+
+    digest = _require_sha256(artifact_sha256)
+    order = evidence._require_order_id(order_id)
+    size = evidence._require_count(byte_count)
+    if origin not in ARTIFACT_ORIGINS:
+        raise ValueError("origin is not a known artifact origin")
+    fingerprint = (
+        None
+        if message_fingerprint is None
+        else _require_message_fingerprint(message_fingerprint)
+    )
+    return _insert_if_new(
+        cursor,
+        "INSERT INTO {table} "
+        "(artifact_sha256, order_id, byte_count, origin, message_fingerprint) "
+        "VALUES (%s, %s, %s, %s, %s) "
+        "ON CONFLICT (artifact_sha256) DO NOTHING RETURNING artifact_sha256",
+        ARTIFACTS_TABLE,
+        (digest, order, size, origin, fingerprint),
+    )
+
+
+def record_outcome(
+    cursor,
+    *,
+    order_id: str,
+    artifact_sha256: str,
+    run_ts: str,
+    status: str,
+    reason: str | None,
+) -> int:
+    """Append one outcome row and return its ``outcome_id``. Every call adds a
+    row: a later outcome for the same order and archive is a new row."""
+
+    order = evidence._require_order_id(order_id)
+    digest = _require_sha256(artifact_sha256)
+    if not isinstance(run_ts, str) or not run_ts:
+        raise ValueError("run_ts must be a non-empty string")
+    state = _require_pattern(status, _STATUS, "status")
+    why = None if reason is None else _require_pattern(reason, _STATUS, "reason")
+    cursor.execute(
+        sql.SQL(
+            "INSERT INTO {table} (order_id, artifact_sha256, run_ts, status, reason) "
+            "VALUES (%s, %s, %s, %s, %s) RETURNING outcome_id"
+        ).format(table=_table(OUTCOMES_TABLE)),
+        (order, digest, run_ts, state, why),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        raise AuditFailure()
+    return row[0]
+
+
+def read_outcomes(
+    cursor, *, order_id: str, artifact_sha256: str
+) -> tuple[OutcomeRecord, ...]:
+    """Every outcome recorded for an order and archive, oldest first."""
+
+    order = evidence._require_order_id(order_id)
+    digest = _require_sha256(artifact_sha256)
+    cursor.execute(
+        sql.SQL(
+            "SELECT outcome_id, order_id, artifact_sha256, run_ts, status, reason, "
+            "recorded_at FROM {table} "
+            "WHERE order_id = %s AND artifact_sha256 = %s ORDER BY outcome_id"
+        ).format(table=_table(OUTCOMES_TABLE)),
+        (order, digest),
+    )
+    return tuple(
+        OutcomeRecord(
+            outcome_id=row[0],
+            order_id=row[1],
+            artifact_sha256=row[2],
+            run_ts=row[3],
+            status=row[4],
+            reason=row[5],
+            recorded_at=row[6].astimezone(timezone.utc),
+        )
+        for row in cursor.fetchall()
+    )
+
+
+def read_order_layers(cursor) -> tuple[OwnershipRecord, ...]:
+    """Every ownership row, ordered by ``target_table``."""
+
+    cursor.execute(
+        sql.SQL(
+            "SELECT target_table, order_id, source, run_ts, manifest_digest, "
+            "claimed_at FROM {table} ORDER BY target_table"
+        ).format(table=_order_layers_table())
+    )
+    return tuple(
+        OwnershipRecord(
+            target_table=row[0],
+            order_id=row[1],
+            source=row[2],
+            run_ts=row[3],
+            manifest_digest=row[4],
+            claimed_at=row[5].astimezone(timezone.utc),
+        )
+        for row in cursor.fetchall()
+    )

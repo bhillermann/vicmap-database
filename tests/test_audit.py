@@ -14,6 +14,7 @@ import random
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from vicmap_acquire import audit
@@ -627,6 +628,328 @@ class LiveClaimRaceTest(_LiveAuditMixin, unittest.TestCase):
                 (target,),
             )
             self.assertEqual(0, cursor.fetchone()[0])
+
+
+
+class _InsertSelectCursor:
+    """Records every statement and parameter set; answers INSERT ... RETURNING
+    with a scripted row and SELECT with scripted rows."""
+
+    def __init__(self, *, returning=("x",), rows=()):
+        self.returning = returning
+        self.rows = list(rows)
+        self.statements: list[str] = []
+        self.params: list = []
+
+    def execute(self, query, params=None):
+        text = query if isinstance(query, str) else query.as_string(None)
+        self.statements.append(text)
+        self.params.append(params)
+
+    def fetchone(self):
+        return self.returning
+
+    def fetchall(self):
+        return list(self.rows)
+
+
+_SHA = "f" * 64
+_FP = "ab" * 8
+_NOW = datetime(2026, 11, 5, 3, 0, tzinfo=timezone(timedelta(hours=11)))
+
+
+def _call_every_helper(cursor):
+    audit.record_order(cursor, order_id="ORD1")
+    audit.record_message(
+        cursor,
+        message_fingerprint=_FP,
+        order_id=None,
+        classification="data_delivery",
+        received_at=_NOW,
+    )
+    audit.record_artifact(
+        cursor,
+        artifact_sha256=_SHA,
+        order_id="ORD1",
+        byte_count=5,
+        origin="operator_zip",
+        message_fingerprint=None,
+    )
+    audit.record_outcome(
+        cursor,
+        order_id="ORD1",
+        artifact_sha256=_SHA,
+        run_ts="20261105T000000Z",
+        status="loaded",
+        reason=None,
+    )
+    audit.read_outcomes(cursor, order_id="ORD1", artifact_sha256=_SHA)
+    audit.read_order_layers(cursor)
+
+
+class AuditRecordCompositionTest(unittest.TestCase):
+    def test_every_statement_is_insert_or_select_with_bind_parameters(self):
+        cursor = _InsertSelectCursor()
+        _call_every_helper(cursor)
+        self.assertEqual(6, len(cursor.statements))
+        for text in cursor.statements:
+            self.assertTrue(text.startswith(("INSERT INTO", "SELECT")), text)
+            for verb in ("UPDATE", "DELETE", "TRUNCATE", "DROP", "CREATE", "ALTER"):
+                self.assertNotIn(verb, text)
+        for text, params in zip(cursor.statements[:4], cursor.params[:4]):
+            self.assertIn("%s", text)
+            self.assertIsInstance(params, tuple)
+        self.assertEqual(
+            "ORD1", cursor.params[0][0], "values travel as parameters, not text"
+        )
+        for text in cursor.statements:
+            self.assertNotIn("ORD1", text)
+
+    def test_the_conflict_clauses_name_each_table_key(self):
+        cursor = _InsertSelectCursor()
+        _call_every_helper(cursor)
+        orders, messages, artifacts, outcomes = cursor.statements[:4]
+        self.assertIn("ON CONFLICT (order_id) DO NOTHING", orders)
+        self.assertIn("ON CONFLICT (message_fingerprint) DO NOTHING", messages)
+        self.assertIn("ON CONFLICT (artifact_sha256) DO NOTHING", artifacts)
+        self.assertNotIn("ON CONFLICT", outcomes)
+        self.assertIn("RETURNING outcome_id", outcomes)
+
+    def test_a_repeat_returns_false_and_a_first_insert_true(self):
+        self.assertTrue(
+            audit.record_order(_InsertSelectCursor(returning=("ORD1",)), order_id="ORD1")
+        )
+        self.assertFalse(
+            audit.record_order(_InsertSelectCursor(returning=None), order_id="ORD1")
+        )
+
+    def test_record_outcome_returns_the_identity_and_fails_closed_without_one(self):
+        cursor = _InsertSelectCursor(returning=(41,))
+        self.assertEqual(
+            41,
+            audit.record_outcome(
+                cursor,
+                order_id="ORD1",
+                artifact_sha256=_SHA,
+                run_ts="r",
+                status="loaded",
+                reason="ok",
+            ),
+        )
+        with self.assertRaises(audit.AuditFailure):
+            audit.record_outcome(
+                _InsertSelectCursor(returning=None),
+                order_id="ORD1",
+                artifact_sha256=_SHA,
+                run_ts="r",
+                status="loaded",
+                reason=None,
+            )
+
+    def test_message_time_is_normalised_to_utc(self):
+        cursor = _InsertSelectCursor()
+        audit.record_message(
+            cursor,
+            message_fingerprint=_FP,
+            order_id="ORD1",
+            classification="data_delivery",
+            received_at=_NOW,
+        )
+        received = cursor.params[0][3]
+        self.assertEqual(timedelta(0), received.utcoffset())
+        self.assertEqual(_NOW, received)
+
+    def test_read_helpers_return_frozen_records_in_utc(self):
+        row = (3, "ORD1", _SHA, "r", "loaded", None, _NOW)
+        records = audit.read_outcomes(
+            _InsertSelectCursor(rows=[row]), order_id="ORD1", artifact_sha256=_SHA
+        )
+        self.assertEqual(3, records[0].outcome_id)
+        self.assertEqual(timedelta(0), records[0].recorded_at.utcoffset())
+        with self.assertRaises(Exception):
+            records[0].status = "x"
+        layers = audit.read_order_layers(
+            _InsertSelectCursor(
+                rows=[("t_a", "ORD1", "publish", "r", "c" * 64, _NOW)]
+            )
+        )
+        self.assertEqual("t_a", layers[0].target_table)
+        self.assertEqual(timedelta(0), layers[0].claimed_at.utcoffset())
+
+    def test_invalid_arguments_raise_value_error_before_any_statement(self):
+        calls = {
+            "order id": lambda c: audit.record_order(c, order_id="bad id"),
+            "short fingerprint": lambda c: audit.record_message(
+                c, message_fingerprint="abc", order_id=None,
+                classification="x", received_at=_NOW),
+            "upper fingerprint": lambda c: audit.record_message(
+                c, message_fingerprint="AB" * 8, order_id=None,
+                classification="x", received_at=_NOW),
+            "naive time": lambda c: audit.record_message(
+                c, message_fingerprint=_FP, order_id=None,
+                classification="x", received_at=datetime(2026, 11, 5)),
+            "classification": lambda c: audit.record_message(
+                c, message_fingerprint=_FP, order_id=None,
+                classification="Not Ok", received_at=_NOW),
+            "origin": lambda c: audit.record_artifact(
+                c, artifact_sha256=_SHA, order_id="O1", byte_count=1,
+                origin="carrier_pigeon", message_fingerprint=None),
+            "negative size": lambda c: audit.record_artifact(
+                c, artifact_sha256=_SHA, order_id="O1", byte_count=-1,
+                origin="operator_zip", message_fingerprint=None),
+            "bool size": lambda c: audit.record_artifact(
+                c, artifact_sha256=_SHA, order_id="O1", byte_count=True,
+                origin="operator_zip", message_fingerprint=None),
+            "short sha": lambda c: audit.record_artifact(
+                c, artifact_sha256="f" * 63, order_id="O1", byte_count=1,
+                origin="operator_zip", message_fingerprint=None),
+            "artifact fingerprint": lambda c: audit.record_artifact(
+                c, artifact_sha256=_SHA, order_id="O1", byte_count=1,
+                origin="operator_zip", message_fingerprint="zz"),
+            "status": lambda c: audit.record_outcome(
+                c, order_id="O1", artifact_sha256=_SHA, run_ts="r",
+                status="Bad Status", reason=None),
+            "reason": lambda c: audit.record_outcome(
+                c, order_id="O1", artifact_sha256=_SHA, run_ts="r",
+                status="ok", reason="bad reason!"),
+            "empty run_ts": lambda c: audit.record_outcome(
+                c, order_id="O1", artifact_sha256=_SHA, run_ts="",
+                status="ok", reason=None),
+            "read order": lambda c: audit.read_outcomes(
+                c, order_id="x y", artifact_sha256=_SHA),
+        }
+        for name, call in calls.items():
+            with self.subTest(name):
+                cursor = _InsertSelectCursor()
+                with self.assertRaises(ValueError):
+                    call(cursor)
+                self.assertEqual([], cursor.statements)
+
+    def test_artifact_origins_keep_operator_zip_distinct(self):
+        self.assertEqual(("email_download", "operator_zip"), audit.ARTIFACT_ORIGINS)
+
+
+class LiveAuditRecordTest(_LiveAuditMixin, unittest.TestCase):
+    """Every helper, under the real loader grants, in a rolled-back
+    transaction after the v2 script text."""
+
+    def test_round_trips_repeats_foreign_key_and_ordering(self):
+        from psycopg import errors as pg_errors
+
+        pid = os.getpid()
+        order = f"LTR{pid}"
+        sha = f"{pid:064x}"[-64:]
+        fingerprint = f"{pid:016x}"[-16:]
+        target = f"livetest_rec_{pid}"
+        _connection, cursor = self._provisioned_transaction()
+        cursor.execute("SET ROLE vicmap_loader")
+
+        self.assertTrue(audit.record_order(cursor, order_id=order))
+        self.assertFalse(audit.record_order(cursor, order_id=order))
+
+        self.assertTrue(
+            audit.record_message(
+                cursor,
+                message_fingerprint=fingerprint,
+                order_id=order,
+                classification="data_delivery",
+                received_at=_NOW,
+            )
+        )
+        self.assertFalse(
+            audit.record_message(
+                cursor,
+                message_fingerprint=fingerprint,
+                order_id=None,
+                classification="other",
+                received_at=_NOW,
+            )
+        )
+        cursor.execute(
+            "SELECT classification, order_id FROM vicmap_audit.messages "
+            "WHERE message_fingerprint = %s",
+            (fingerprint,),
+        )
+        self.assertEqual(
+            [("data_delivery", order)], cursor.fetchall(), "a repeat never updates"
+        )
+
+        cursor.execute("SAVEPOINT no_artifact")
+        with self.assertRaises(pg_errors.ForeignKeyViolation):
+            audit.record_outcome(
+                cursor,
+                order_id=order,
+                artifact_sha256=sha,
+                run_ts="20261105T000000Z",
+                status="loaded",
+                reason=None,
+            )
+        cursor.execute("ROLLBACK TO SAVEPOINT no_artifact")
+
+        self.assertTrue(
+            audit.record_artifact(
+                cursor,
+                artifact_sha256=sha,
+                order_id=order,
+                byte_count=123,
+                origin="operator_zip",
+                message_fingerprint=fingerprint,
+            )
+        )
+        self.assertFalse(
+            audit.record_artifact(
+                cursor,
+                artifact_sha256=sha,
+                order_id=order,
+                byte_count=999,
+                origin="email_download",
+                message_fingerprint=None,
+            )
+        )
+        cursor.execute(
+            "SELECT byte_count, origin FROM vicmap_audit.artifacts "
+            "WHERE artifact_sha256 = %s",
+            (sha,),
+        )
+        self.assertEqual([(123, "operator_zip")], cursor.fetchall())
+
+        first = audit.record_outcome(
+            cursor,
+            order_id=order,
+            artifact_sha256=sha,
+            run_ts="20261105T000000Z",
+            status="failed",
+            reason="load_failed",
+        )
+        second = audit.record_outcome(
+            cursor,
+            order_id=order,
+            artifact_sha256=sha,
+            run_ts="20261105T010000Z",
+            status="loaded",
+            reason=None,
+        )
+        self.assertLess(first, second)
+        outcomes = audit.read_outcomes(cursor, order_id=order, artifact_sha256=sha)
+        self.assertEqual([first, second], [o.outcome_id for o in outcomes])
+        self.assertEqual(["failed", "loaded"], [o.status for o in outcomes])
+        self.assertEqual("load_failed", outcomes[0].reason)
+        self.assertIsNone(outcomes[1].reason)
+        self.assertEqual(timedelta(0), outcomes[0].recorded_at.utcoffset())
+
+        audit.claim_targets(
+            cursor,
+            order_id=order,
+            run_ts="20261105T000000Z",
+            manifest_digest="c" * 64,
+            publish_schema=f"livetest_recpub_{pid}",
+            target_tables=(target,),
+        )
+        mine = [r for r in audit.read_order_layers(cursor) if r.target_table == target]
+        self.assertEqual(1, len(mine))
+        self.assertEqual(order, mine[0].order_id)
+        self.assertEqual("publish", mine[0].source)
+        self.assertEqual("c" * 64, mine[0].manifest_digest)
 
 
 if __name__ == "__main__":
