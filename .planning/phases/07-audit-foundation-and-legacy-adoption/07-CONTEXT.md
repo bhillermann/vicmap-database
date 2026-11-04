@@ -64,6 +64,12 @@ The real gap is the opposite one. A fresh publish today silently replaces *any* 
 - **D-128:** The real adoption of `vicmap.vmadd_address` happens at a **blocking checkpoint**. The operator runs `adopt_tables.py --list`, then `adopt_tables.py`, and compares against QGIS.
 - **D-129:** Proof that the OK0VUZ publish now works after adoption is a fresh OK0VUZ stage + publish against the real database that succeeds and records OK0VUZ as owner. It runs **only if the operator chooses** at that checkpoint, because it replaces the live 4.2M-row table.
 
+### Research-time resolutions (orchestrator defaults, 2026-11-05)
+- **D-130 (amends D-119):** The owner suggestion comes from the v0.1 run manifests on disk (`runs/*/*/manifest.json` via `read_manifest`). It is corroborated by `staging_validation` rows and by the live table's owned-sequence name, which encodes the creating run. The inventory report's `target_tables` field is still `not_yet_known`, so it can only annotate. The operator can always override the suggestion.
+- **D-131:** A sixth table, `adoptions`, holds adoption records (FK to `order_layers`). Phase 7 adds no FK from `order_layers` to `orders` (`orders` is empty until Phase 9).
+- **D-132:** The D-129 checkpoint states the deadline explicitly. OK0VUZ's current link is estimated to expire on 2026-11-12T11:09:22Z (15-day rule). After that, a fresh delivery or an operator zip (Phase 8) is needed.
+- **D-133:** Phase 9 may extend the v2 audit DDL additively (`ADD COLUMN IF NOT EXISTS`), which needs one more by-hand superuser run.
+
 ### Claude's Discretion
 - Exact table and column names for the five audit tables, and the schema-digest algorithm.
 - The exact new reason-code names and stages, within the closed-vocabulary conventions of `vicmap_acquire/evidence.py`.
