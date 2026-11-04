@@ -161,6 +161,11 @@ class ReasonCode(str, Enum):
     # Phase 6 (D-98/D-104): inventory-only run failures.
     INVENTORY_REPORT_WRITE_FAILED = "inventory_report_write_failed"
     BATCH_PROCESSING_NOT_IMPLEMENTED = "batch_processing_not_implemented"
+    # Phase 7 (D-123/D-125/D-118/D-121): replace guard and adoption.
+    PUB_TARGET_UNOWNED = "pub_target_unowned"
+    PUB_TARGET_OWNED_BY_OTHER_ORDER = "pub_target_owned_by_other_order"
+    ADOPT_NOT_INTERACTIVE = "adopt_not_interactive"
+    ADOPT_TARGET_CHANGED = "adopt_target_changed"
 
 
 _FAILURE_POLICY = MappingProxyType(
@@ -425,6 +430,28 @@ _FAILURE_POLICY = MappingProxyType(
         ReasonCode.BATCH_PROCESSING_NOT_IMPLEMENTED: (
             Stage.CONFIGURATION,
             "rerun_with_inventory_only",
+        ),
+        # D-123: a live table with no ownership row is legacy; the replace
+        # guard refuses it until the operator adopts it.
+        ReasonCode.PUB_TARGET_UNOWNED: (
+            Stage.DB_PUBLISH,
+            "adopt_the_live_table_with_adopt_tables_then_republish",
+        ),
+        # D-125: another order owns the table; never replaced silently.
+        ReasonCode.PUB_TARGET_OWNED_BY_OTHER_ORDER: (
+            Stage.DB_PUBLISH,
+            "resolve_target_table_ownership_before_publishing",
+        ),
+        # D-124: adoption needs a human at a terminal, never a pipe.
+        ReasonCode.ADOPT_NOT_INTERACTIVE: (
+            Stage.CONFIGURATION,
+            "run_adopt_tables_from_an_interactive_terminal",
+        ),
+        # D-121: covers both "facts changed since shown" and "owned since
+        # shown": in both, the state the operator confirmed no longer holds.
+        ReasonCode.ADOPT_TARGET_CHANGED: (
+            Stage.DB_AUDIT,
+            "rerun_adopt_tables_to_review_the_current_state",
         ),
     }
 )
@@ -952,6 +979,38 @@ class SuccessEvent(_SafeEvent):
             }
         )
 
+    @classmethod
+    def table_adopted(
+        cls,
+        *,
+        target_table: str,
+        order_id: str,
+        table_oid: int,
+        row_count: int,
+    ) -> "SuccessEvent":
+        """D-120: the one stdout event after a table is adopted.
+
+        Carries no path, digest or suggestion text, only scalars the operator
+        can compare against QGIS: the table, the order that now owns it, the
+        table OID and the exact row count.
+        """
+
+        if (
+            isinstance(table_oid, bool)
+            or not isinstance(table_oid, int)
+            or table_oid < 1
+        ):
+            raise ValueError("table_oid must be a positive integer")
+        return cls(
+            {
+                "event": "table_adopted",
+                "target_table": _require_target_table(target_table),
+                "order_id": _require_order_id(order_id),
+                "table_oid": table_oid,
+                "row_count": _require_count(row_count),
+            }
+        )
+
 
 class ProgressEvent(_SafeEvent):
     @classmethod
@@ -1051,6 +1110,8 @@ class SafeFailure(_SafeEvent):
         message_fingerprint: str | None = None,
         path_fingerprint: str | None = None,
         staging_table: str | None = None,
+        target_table: str | None = None,
+        owner_order_id: str | None = None,
         diagnostics_file: str | None = None,
         fingerprint_hex_chars: int = 16,
     ) -> None:
@@ -1078,6 +1139,13 @@ class SafeFailure(_SafeEvent):
             # driver/subprocess/SQL text -- the same safe-scalar pattern
             # SuccessEvent.staging_table_loaded already uses.
             fields["staging_table"] = _require_target_table(staging_table)
+        if target_table is not None:
+            # D-125: names the refused table and, below, the order that owns
+            # it; both pass the existing validators and are emitted only when
+            # given, so every other failure keeps its four-field shape.
+            fields["target_table"] = _require_target_table(target_table)
+        if owner_order_id is not None:
+            fields["owner_order_id"] = _require_order_id(owner_order_id)
         if diagnostics_file is not None:
             fields["diagnostics_file"] = _require_diagnostics_filename(
                 diagnostics_file

@@ -303,6 +303,10 @@ class EvidenceContractTest(unittest.TestCase):
             "pub_summary_failed": "publication_summary",
             "inventory_report_write_failed": "inventory_report",
             "batch_processing_not_implemented": "configuration",
+            "pub_target_unowned": "db_publish",
+            "pub_target_owned_by_other_order": "db_publish",
+            "adopt_not_interactive": "configuration",
+            "adopt_target_changed": "db_audit",
         }
         self.assertEqual(expected, evidence.reason_stage_vocabulary())
         self.assertEqual(set(expected.values()), {stage.value for stage in evidence.Stage})
@@ -1822,9 +1826,9 @@ class Phase051VocabularyTest(unittest.TestCase):
             "publication_summary", evidence.Stage.PUBLICATION_SUMMARY.value
         )
 
-    def test_totals_are_22_stages_and_60_reasons(self):
+    def test_totals_are_22_stages_and_64_reasons(self):
         self.assertEqual(22, len(list(evidence.Stage)))
-        self.assertEqual(60, len(list(evidence.ReasonCode)))
+        self.assertEqual(64, len(list(evidence.ReasonCode)))
 
     def test_each_new_reason_renders_exactly_event_stage_reason_hint(self):
         for reason in (
@@ -1849,6 +1853,159 @@ class Phase051VocabularyTest(unittest.TestCase):
         self.assertNotEqual(superseded_hint, ambiguous_hint)
         self.assertTrue(superseded_hint.endswith("stage_a_fresh_run"))
         self.assertTrue(ambiguous_hint.endswith("stage_a_fresh_run"))
+
+
+class Phase07VocabularyTest(unittest.TestCase):
+    """07-03: the replace-guard and adoption vocabulary (D-118, D-121, D-123,
+    D-125). Mirrors Phase06VocabularyTest's shape."""
+
+    NEW_REASONS = {
+        "pub_target_unowned": (
+            "db_publish",
+            "adopt_the_live_table_with_adopt_tables_then_republish",
+        ),
+        "pub_target_owned_by_other_order": (
+            "db_publish",
+            "resolve_target_table_ownership_before_publishing",
+        ),
+        "adopt_not_interactive": (
+            "configuration",
+            "run_adopt_tables_from_an_interactive_terminal",
+        ),
+        "adopt_target_changed": (
+            "db_audit",
+            "rerun_adopt_tables_to_review_the_current_state",
+        ),
+    }
+
+    def _rendered(self, event):
+        stream = io.StringIO()
+        evidence.render_failure(event, stream=stream)
+        return json.loads(stream.getvalue())
+
+    def test_phase_7_reason_codes_extend_the_closed_vocabulary(self):
+        vocabulary = evidence.reason_stage_vocabulary()
+        for reason, (stage, _hint) in self.NEW_REASONS.items():
+            with self.subTest(reason=reason):
+                self.assertEqual(stage, vocabulary.get(reason))
+        self.assertLessEqual(set(self.NEW_REASONS), set(vocabulary))
+
+    def test_every_stage_is_reachable_and_the_vocabulary_is_total(self):
+        used_stages = {stage.value for stage, _ in evidence._FAILURE_POLICY.values()}
+        self.assertEqual({stage.value for stage in evidence.Stage}, used_stages)
+        self.assertEqual(
+            {reason for reason in evidence.ReasonCode}, set(evidence._FAILURE_POLICY)
+        )
+
+    def test_each_new_reason_renders_exactly_event_stage_reason_hint(self):
+        for reason, (stage, hint) in self.NEW_REASONS.items():
+            with self.subTest(reason=reason):
+                self.assertRegex(hint, r"^[a-z0-9_]+$")
+                self.assertEqual(
+                    {"event": "failure", "hint": hint, "reason": reason, "stage": stage},
+                    self._rendered(evidence.SafeFailure(evidence.ReasonCode(reason))),
+                )
+
+    def test_totals_are_22_stages_and_64_reasons(self):
+        self.assertEqual(22, len(list(evidence.Stage)))
+        self.assertEqual(64, len(list(evidence.ReasonCode)))
+
+    def test_safe_failure_names_the_table_and_its_owner(self):
+        payload = self._rendered(
+            evidence.SafeFailure(
+                evidence.ReasonCode.PUB_TARGET_OWNED_BY_OTHER_ORDER,
+                order_id="AAA111",
+                target_table="vmadd_address",
+                owner_order_id="BBB222",
+            )
+        )
+        self.assertEqual(
+            {
+                "event": "failure",
+                "hint": "resolve_target_table_ownership_before_publishing",
+                "reason": "pub_target_owned_by_other_order",
+                "stage": "db_publish",
+                "order_id": "AAA111",
+                "target_table": "vmadd_address",
+                "owner_order_id": "BBB222",
+            },
+            payload,
+        )
+
+    def test_safe_failure_fields_are_optional_and_independent(self):
+        payload = self._rendered(
+            evidence.SafeFailure(
+                evidence.ReasonCode.PUB_TARGET_UNOWNED, target_table="vmadd_address"
+            )
+        )
+        self.assertEqual("vmadd_address", payload["target_table"])
+        self.assertNotIn("owner_order_id", payload)
+        payload = self._rendered(
+            evidence.SafeFailure(
+                evidence.ReasonCode.ADOPT_TARGET_CHANGED, owner_order_id="OK0VUZ"
+            )
+        )
+        self.assertEqual("OK0VUZ", payload["owner_order_id"])
+        self.assertNotIn("target_table", payload)
+
+    def test_safe_failure_rejects_unsafe_table_and_owner(self):
+        for kwargs in (
+            {"owner_order_id": "bad id"},
+            {"owner_order_id": ""},
+            {"owner_order_id": "AB\n"},
+            {"target_table": "Bad"},
+            {"target_table": "a/b"},
+            {"target_table": ""},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    evidence.SafeFailure(
+                        evidence.ReasonCode.PUB_TARGET_UNOWNED, **kwargs
+                    )
+
+    def _adopted(self, **overrides):
+        fields = dict(
+            target_table="vmadd_address",
+            order_id="OK0VUZ",
+            table_oid=1560522,
+            row_count=4222035,
+        )
+        fields.update(overrides)
+        return evidence.SuccessEvent.table_adopted(**fields)
+
+    def test_table_adopted_renders_exactly_the_documented_keys(self):
+        stream = io.StringIO()
+        evidence.render_success(self._adopted(), stream=stream)
+        self.assertEqual(
+            {
+                "event": "table_adopted",
+                "target_table": "vmadd_address",
+                "order_id": "OK0VUZ",
+                "table_oid": 1560522,
+                "row_count": 4222035,
+            },
+            json.loads(stream.getvalue()),
+        )
+        self.assertEqual(1, stream.getvalue().count("\n"))
+
+    def test_table_adopted_accepts_a_zero_row_count(self):
+        self.assertEqual(0, dict(self._adopted(row_count=0))["row_count"])
+
+    def test_table_adopted_rejects_unsafe_scalars(self):
+        for overrides in (
+            {"table_oid": 0},
+            {"table_oid": -1},
+            {"table_oid": True},
+            {"table_oid": "1560522"},
+            {"table_oid": None},
+            {"row_count": -1},
+            {"row_count": True},
+            {"target_table": "Bad"},
+            {"order_id": "bad id"},
+        ):
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(ValueError):
+                    self._adopted(**overrides)
 
 
 class Phase06VocabularyTest(unittest.TestCase):
@@ -1911,9 +2068,9 @@ class Phase06VocabularyTest(unittest.TestCase):
             stream.getvalue(),
         )
 
-    def test_totals_are_22_stages_and_60_reasons(self):
+    def test_totals_are_22_stages_and_64_reasons(self):
         self.assertEqual(22, len(list(evidence.Stage)))
-        self.assertEqual(60, len(list(evidence.ReasonCode)))
+        self.assertEqual(64, len(list(evidence.ReasonCode)))
 
     def test_success_event_renders_exactly_the_documented_keys(self):
         stream = io.StringIO()
