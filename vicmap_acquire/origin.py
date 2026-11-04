@@ -119,15 +119,16 @@ def parse_authentication_results_entries(
     trusted is the caller's decision.
 
     Parenthesised comments (honouring nesting) are stripped first. In each
-    result segment the first ``name=value`` token whose name is a known
+    result segment the one ``name=value`` token whose name is a known
     authentication method is that segment's result, and every other
     ``name=value`` token whose name contains a ``.`` is a property of *that
     result only* (review WR-03). ``results`` keeps every result in header
     order as ``(method, verdict, properties)``; a later result for the same
     method never overwrites an earlier one. A segment with no recognised
     method is ignored but does not fail the parse. A token that cannot be
-    tokenized as ``name=value``, or a property named twice in one result,
-    raises ``ValueError``.
+    tokenized as ``name=value``, a property named twice in one result, or a
+    segment that names two methods (not a valid resinfo; review iteration 2
+    WR-01) raises ``ValueError``.
     """
 
     if not isinstance(value, str):
@@ -178,7 +179,12 @@ def parse_authentication_results_entries(
         verdict = ""
         properties: dict[str, str] = {}
         for name, raw_value in parsed_tokens:
-            if method is None and name in _AUTH_METHODS:
+            if name in _AUTH_METHODS:
+                # Review iteration 2 WR-01: RFC 8601 resinfo carries exactly one
+                # methodspec. A second method token is not a property of the
+                # first; dropping it would let ``dkim=pass ... dkim=fail`` pass.
+                if method is not None:
+                    raise ValueError("one result segment names two methods")
                 method = name
                 verdict = raw_value.strip('"').lower()
             elif "." in name:

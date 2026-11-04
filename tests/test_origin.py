@@ -556,6 +556,78 @@ class PerResultPairingTest(unittest.TestCase):
         )
 
 
+class OneMethodPerSegmentTest(unittest.TestCase):
+    """Review iteration 2 WR-01: a second method in one segment is refused."""
+
+    D = FROM_DOMAIN
+    PROBES = (
+        # dkim=fail after a passing dkim result, with no ';' before it.
+        "mx.microsoft.com 1; spf=pass smtp.mailfrom=maps.vic.gov.au; "
+        "dkim=pass header.d=maps.vic.gov.au dkim=fail; "
+        f"dmarc=pass action=none header.from={FROM_DOMAIN}; compauth=pass reason=100",
+        # dmarc=fail straight after dmarc=pass in the same segment.
+        "mx.microsoft.com 1; spf=pass smtp.mailfrom=maps.vic.gov.au; "
+        "dkim=pass header.d=maps.vic.gov.au; "
+        f"dmarc=pass dmarc=fail action=none header.from={FROM_DOMAIN}; "
+        "compauth=pass reason=100",
+        # compauth=fail hidden inside the spf result.
+        "mx.microsoft.com 1; spf=pass smtp.mailfrom=maps.vic.gov.au compauth=fail; "
+        "dkim=pass header.d=maps.vic.gov.au; "
+        f"dmarc=pass action=none header.from={FROM_DOMAIN}; compauth=pass reason=100",
+    )
+
+    def test_reviewer_probe_inputs_fail(self):
+        for value in self.PROBES:
+            with self.subTest(value=value):
+                self.assertFalse(_passes(value, received=POST_CUTOFF))
+                self.assertFalse(_passes(value, received=PRE_CUTOFF))
+                self.assertFalse(
+                    _passes_with(
+                        (value,),
+                        received=POST_CUTOFF,
+                        from_domain=FROM_DOMAIN,
+                        required_authentication_results=("dkim", "dmarc"),
+                        trusted_authserv_ids=TRUSTED,
+                    )
+                )
+                with self.assertRaises(OriginUnauthenticated):
+                    _verify(
+                        _mime(auth_results=value), SENDER, _policy(), received=POST_CUTOFF
+                    )
+
+    def test_the_probes_differ_from_a_passing_header_only_by_the_extra_method(self):
+        for value, extra in zip(self.PROBES, (" dkim=fail", " dmarc=fail", " compauth=fail")):
+            with self.subTest(extra=extra):
+                self.assertTrue(_passes(value.replace(extra, "", 1), received=POST_CUTOFF))
+
+    def test_two_methods_in_either_order_or_both_passing_still_fail(self):
+        d = self.D
+        for segment in (
+            f"dkim=fail dkim=pass header.d={d}",
+            f"dkim=pass dkim=pass header.d={d}",
+            f"spf=pass dkim=pass header.d={d}",
+            f"dkim=pass header.d={d} arc=pass",
+        ):
+            with self.subTest(segment=segment):
+                value = (
+                    f"mx.microsoft.com 1; {segment}; "
+                    f"dmarc=pass header.from={d}; compauth=pass"
+                )
+                self.assertFalse(_passes(value, received=POST_CUTOFF))
+
+    def test_the_entries_parser_raises_on_a_segment_naming_two_methods(self):
+        with self.assertRaises(ValueError):
+            parse_authentication_results_entries(
+                f"mx.microsoft.com 1; dkim=pass header.d={self.D} dkim=fail"
+            )
+        with self.assertRaises(ValueError):
+            parse_authentication_results_entries("spf=pass compauth=fail")
+
+    def test_one_method_per_segment_including_exchanges_real_shape_still_passes(self):
+        self.assertTrue(_passes(TRUSTED_REAL_SHAPE, received=POST_CUTOFF))
+        self.assertTrue(_passes(LEGACY_REAL_SHAPE, received=PRE_CUTOFF))
+
+
 class LegacyHeaderCutoffTest(unittest.TestCase):
     """D-110 (review WR-02): legacy-shape headers count only before 2026-10-07Z."""
 

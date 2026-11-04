@@ -251,13 +251,20 @@ def _oracle_pass(values, *, from_domain, required, trusted, received) -> bool:
                         return False
                     dotted_names.append(name)
 
-            method = None
-            outcome = ""
+            # Review iteration 2 WR-01, also from the grammar: a resinfo is ONE
+            # methodspec plus optional reasonspec/propspecs, so a segment that
+            # names two methods is not a resinfo at all. Count them rather
+            # than picking one: any count above one makes the set fail.
+            methodspecs: list[tuple[str, str]] = []
             for name, text in parsed:
                 if name in _ORACLE_METHODS:
-                    method, outcome = name, text
-                    break
-            if method is None or method not in required:
+                    methodspecs.append((name, text))
+            if len(methodspecs) > 1:
+                return False
+            if len(methodspecs) == 0:
+                continue
+            method, outcome = methodspecs[0]
+            if method not in required:
                 continue
             if outcome != "pass":
                 return False
@@ -490,10 +497,31 @@ def _segment_index(parts: list[str], method: str) -> int:
 
 
 def _mutate_results(rng: random.Random, value: str, labels: set[str]) -> str:
-    """Review WR-03 shapes: repeated results and properties in the wrong result."""
+    """Review WR-03 shapes: repeated results and properties in the wrong result.
+
+    Review iteration 2 WR-01 adds a second method token inside one segment,
+    with no ``;`` before it, so the generator no longer inserts every extra
+    result as its own segment.
+    """
 
     parts = value.split(";")
-    kind = rng.randrange(3)
+    kind = rng.randrange(4)
+    if kind == 3:
+        # A second method inside an existing result, before or after its own.
+        with_results = [index for index, part in enumerate(parts) if "=" in part]
+        if not with_results:
+            return value
+        index = rng.choice(with_results)
+        extra = (
+            f" {rng.choice(('dkim', 'dmarc', 'compauth', 'spf'))}"
+            f"={rng.choice(('fail', 'fail', 'pass', 'none'))}"
+        )
+        labels.add("same_segment_method")
+        if rng.random() < 0.7:
+            parts[index] = parts[index] + extra
+        else:
+            parts[index] = extra + " " + parts[index]
+        return ";".join(parts)
     if kind == 0:
         # A second result for a required method, before or after the real one.
         labels.add("duplicate_method")
@@ -654,6 +682,7 @@ def run_differential():
             "duplicate_method",
             "cross_segment",
             "duplicate_property",
+            "same_segment_method",
         ):
             if label in labels and not expected:
                 bump(f"{label}_rejected")
@@ -922,6 +951,7 @@ class AuthenticationResultsDifferentialTest(unittest.TestCase):
             "duplicate_method_rejected",
             "cross_segment_rejected",
             "duplicate_property_rejected",
+            "same_segment_method_rejected",
         ):
             self.assertGreaterEqual(stats.get(key, 0), 1, key)
         for index in range(len(POLICIES)):
@@ -960,6 +990,42 @@ class AuthenticationResultsDifferentialTest(unittest.TestCase):
             (False, False), verdict((TRUSTED_REAL_SHAPE, LEGACY_REAL_SHAPE), received=POST)
         )
         self.assertEqual((False, False), verdict((TRUSTED_REAL_SHAPE,), received=None))
+
+    def test_a_second_method_inside_one_segment_fails_in_both(self):
+        """Review iteration 2 WR-01: the reviewer's probes, re-typed here."""
+
+        d = FROM_DOMAIN
+        probes = (
+            "mx.microsoft.com 1; spf=pass smtp.mailfrom=maps.vic.gov.au; "
+            f"dkim=pass header.d=maps.vic.gov.au dkim=fail; "
+            f"dmarc=pass action=none header.from={d}; compauth=pass reason=100",
+            "mx.microsoft.com 1; spf=pass smtp.mailfrom=maps.vic.gov.au; "
+            f"dkim=pass header.d=maps.vic.gov.au; "
+            f"dmarc=pass dmarc=fail action=none header.from={d}; compauth=pass reason=100",
+            "mx.microsoft.com 1; spf=pass smtp.mailfrom=maps.vic.gov.au compauth=fail; "
+            f"dkim=pass header.d=maps.vic.gov.au; "
+            f"dmarc=pass action=none header.from={d}; compauth=pass reason=100",
+        )
+        for value in probes:
+            with self.subTest(value=value):
+                self.assertFalse(
+                    _oracle_pass(
+                        (value,),
+                        from_domain=FROM_DOMAIN,
+                        required=REQUIRED,
+                        trusted=("mx.microsoft.com",),
+                        received=POST,
+                    )
+                )
+                self.assertFalse(
+                    authentication_results_pass(
+                        (value,),
+                        from_domain=FROM_DOMAIN,
+                        required_authentication_results=REQUIRED,
+                        trusted_authserv_ids=("mx.microsoft.com",),
+                        received_datetime_utc=POST,
+                    )
+                )
 
 
 class OriginPurityTest(unittest.TestCase):
