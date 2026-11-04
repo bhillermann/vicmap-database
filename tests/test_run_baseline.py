@@ -35,8 +35,10 @@ from vicmap_acquire.inventory import INVENTORY_CUTOFF_UTC
 
 SENDER = "noreply@datashare.maps.vic.gov.au"
 MAILBOX = "automations@vegetationlink.com.au"
-# D-110: every fixture here is received after 2026-09-23, so it carries the
-# trusted authserv-id; a legacy-shape header would no longer count.
+# D-110/D-111: every fixture carries the trusted authserv-id shape, which
+# counts on both sides of the 2026-10-07T00:00Z legacy-header cutoff. The
+# fixtures fall on both sides of it too; a legacy-shape header would still
+# count for the earlier ones and would fail closed for the later ones.
 AUTH_RESULTS_PASS = (
     "mx.microsoft.com 1; "
     "spf=pass smtp.mailfrom=maps.vic.gov.au;"
