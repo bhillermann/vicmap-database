@@ -224,8 +224,12 @@ def _oracle_pass(values, *, from_domain, required, trusted, received) -> bool:
         else:
             return False
 
-        verdicts: dict[str, str] = {}
-        properties: dict[str, str] = {}
+        # Review WR-03, re-derived from RFC 8601's resinfo grammar rather than
+        # from the implementation: each ';' segment is one result, and its
+        # properties describe that result alone. Every result for a required
+        # method must pass on its own terms; one passing result never vouches
+        # for another, and a property named twice in a segment is ambiguous.
+        satisfied: list[str] = []
         for segment in result_segments:
             tokens = _tokens(segment)
             if len(tokens) == 0:
@@ -240,28 +244,44 @@ def _oracle_pass(values, *, from_domain, required, trusted, received) -> bool:
                     return False
                 parsed.append((name, _ascii_lower(_drop_quotes(token[position + 1 :]))))
 
-            verdict_index = -1
-            for index, (name, _) in enumerate(parsed):
+            dotted_names: list[str] = []
+            for name, _ in parsed:
+                if "." in name:
+                    if name in dotted_names:
+                        return False
+                    dotted_names.append(name)
+
+            method = None
+            outcome = ""
+            for name, text in parsed:
                 if name in _ORACLE_METHODS:
-                    verdict_index = index
+                    method, outcome = name, text
                     break
-            if verdict_index >= 0:
-                verdicts[parsed[verdict_index][0]] = parsed[verdict_index][1]
-            for index, (name, text) in enumerate(parsed):
-                if index != verdict_index and "." in name:
-                    properties[name] = text
+            if method is None or method not in required:
+                continue
+            if outcome != "pass":
+                return False
+            own_header_d = ""
+            own_header_from = ""
+            for name, text in parsed:
+                if name == "header.d":
+                    own_header_d = text
+                elif name == "header.from":
+                    own_header_from = text
+            if method == "dkim":
+                if own_header_d == "":
+                    return False
+                if not (
+                    own_header_d == from_domain
+                    or from_domain.endswith("." + own_header_d)
+                ):
+                    return False
+            if method == "dmarc" and own_header_from != from_domain:
+                return False
+            satisfied.append(method)
 
         for method in required:
-            if verdicts.get(method) != "pass":
-                return False
-        if "dkim" in required:
-            header_d = properties.get("header.d", "")
-            if header_d == "":
-                return False
-            if not (header_d == from_domain or from_domain.endswith("." + header_d)):
-                return False
-        if "dmarc" in required:
-            if properties.get("header.from", "") != from_domain:
+            if method not in satisfied:
                 return False
 
     return True
@@ -453,8 +473,60 @@ def _generate_value(rng: random.Random, policy, labels: set[str]) -> str:
     return separator.join(pieces)
 
 
+_FOREIGN_RESULTS = (
+    " dkim=pass header.d=evil.example",
+    " dkim=fail header.d=datashare.maps.vic.gov.au",
+    " dmarc=pass action=none header.from=evil.example",
+    " dmarc=fail action=none header.from=datashare.maps.vic.gov.au",
+    " compauth=fail reason=000",
+)
+
+
+def _segment_index(parts: list[str], method: str) -> int:
+    for index, part in enumerate(parts):
+        if (method + "=") in part.lower():
+            return index
+    return -1
+
+
+def _mutate_results(rng: random.Random, value: str, labels: set[str]) -> str:
+    """Review WR-03 shapes: repeated results and properties in the wrong result."""
+
+    parts = value.split(";")
+    kind = rng.randrange(3)
+    if kind == 0:
+        # A second result for a required method, before or after the real one.
+        labels.add("duplicate_method")
+        parts.insert(rng.randrange(1, len(parts) + 1), rng.choice(_FOREIGN_RESULTS))
+        return ";".join(parts)
+    if kind == 1:
+        # Move header.d out of the dkim result into the dmarc result.
+        dkim, dmarc = _segment_index(parts, "dkim"), _segment_index(parts, "dmarc")
+        at = parts[dkim].find(" header.d=") if dkim >= 0 else -1
+        if at < 0 or dmarc < 0:
+            return value
+        end = at + 1
+        while end < len(parts[dkim]) and parts[dkim][end] not in " \t":
+            end += 1
+        moved = parts[dkim][at:end]
+        labels.add("cross_segment")
+        parts[dkim] = parts[dkim][:at] + parts[dkim][end:] + " header.d=evil.example"
+        parts[dmarc] = parts[dmarc] + moved
+        return ";".join(parts)
+    # The same property twice in one result.
+    dkim = _segment_index(parts, "dkim")
+    if dkim < 0:
+        return value
+    labels.add("duplicate_property")
+    extra = rng.choice((" header.d=evil.example", " header.d=datashare.maps.vic.gov.au"))
+    parts[dkim] = parts[dkim] + extra if rng.random() < 0.5 else extra + " " + parts[dkim]
+    return ";".join(parts)
+
+
 def _mutate(rng: random.Random, value: str, labels: set[str]) -> str:
-    kind = rng.randrange(13)
+    kind = rng.randrange(16)
+    if kind >= 13:
+        return _mutate_results(rng, value, labels)
     parts = value.split(";")
     if kind == 0 and len(parts) > 1:
         del parts[rng.randrange(len(parts))]
@@ -573,7 +645,16 @@ def run_differential():
             bump("legacy_after_cutoff_rejected")
         if "trusted" in labels and "post" in labels and expected:
             bump("trusted_after_cutoff_accepted")
-        for label in ("bestguess", "untrusted", "bad_version", "non_ascii", "bad_time"):
+        for label in (
+            "bestguess",
+            "untrusted",
+            "bad_version",
+            "non_ascii",
+            "bad_time",
+            "duplicate_method",
+            "cross_segment",
+            "duplicate_property",
+        ):
             if label in labels and not expected:
                 bump(f"{label}_rejected")
         if actual and not expected:
@@ -708,6 +789,15 @@ def run_mime_differential():
                 + values[index + 1 :]
             )
             labels.add("encoded_word")
+        if rng.random() < 0.25:
+            # Fold one value at a space: _build_mime turns the break into CRLF SP.
+            index = rng.randrange(len(values))
+            spaces = [at for at, character in enumerate(values[index]) if character == " "]
+            if spaces:
+                at = rng.choice(spaces)
+                folded = values[index][:at] + "\n" + values[index][at + 1 :]
+                values = values[:index] + (folded,) + values[index + 1 :]
+                labels.add("folded")
         mime = _build_mime(values)
         expected = _oracle_mime_pass(mime, trusted=policy, received=received)
         try:
@@ -730,7 +820,7 @@ def run_mime_differential():
                 bump("encoded_word_rejected")
             if _decoded_view_passes(mime, policy, received):
                 bump("encoded_word_passes_when_decoded")
-        if expected and any("\n" in value for value in values):
+        if expected and "folded" in labels:
             bump("folded_accepted")
         if actual and not expected:
             leaks.append((mime, policy))
@@ -829,6 +919,9 @@ class AuthenticationResultsDifferentialTest(unittest.TestCase):
             "non_ascii_rejected",
             "legacy_after_cutoff_rejected",
             "bad_time_rejected",
+            "duplicate_method_rejected",
+            "cross_segment_rejected",
+            "duplicate_property_rejected",
         ):
             self.assertGreaterEqual(stats.get(key, 0), 1, key)
         for index in range(len(POLICIES)):

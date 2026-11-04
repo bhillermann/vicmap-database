@@ -100,10 +100,13 @@ def _is_header_ascii(value: str) -> bool:
     return all(character == "\t" or " " <= character <= "~" for character in value)
 
 
-def parse_authentication_results_field(
+AuthenticationResult = tuple[str, str, dict[str, str]]
+
+
+def parse_authentication_results_entries(
     value: str,
-) -> tuple[str | None, str | None, dict[str, str], dict[str, str]]:
-    """Return ``(authserv_id, version, verdicts, properties)`` for one header value.
+) -> tuple[str | None, str | None, tuple[AuthenticationResult, ...]]:
+    """Return ``(authserv_id, version, results)`` for one header value.
 
     The leading ``;``-segment is read as an RFC 8601 authserv-id only when it
     is one bare token plus an optional all-ASCII-digit version and holds no
@@ -113,13 +116,16 @@ def parse_authentication_results_field(
     ``ValueError``. The id is returned ASCII-lowercased; whether it is
     trusted is the caller's decision.
 
-    Parenthesised comments (honouring nesting) are stripped first. In the
-    result segments the first ``name=value`` token whose name is a known
-    authentication method is that segment's verdict (later segments
-    overwrite earlier ones), and every other ``name=value`` token whose name
-    contains a ``.`` is recorded as a property. A segment with no recognised
-    verdict is ignored but does not fail the parse. A token that cannot be
-    tokenized as ``name=value`` raises ``ValueError``.
+    Parenthesised comments (honouring nesting) are stripped first. In each
+    result segment the first ``name=value`` token whose name is a known
+    authentication method is that segment's result, and every other
+    ``name=value`` token whose name contains a ``.`` is a property of *that
+    result only* (review WR-03). ``results`` keeps every result in header
+    order as ``(method, verdict, properties)``; a later result for the same
+    method never overwrites an earlier one. A segment with no recognised
+    method is ignored but does not fail the parse. A token that cannot be
+    tokenized as ``name=value``, or a property named twice in one result,
+    raises ``ValueError``.
     """
 
     if not isinstance(value, str):
@@ -148,8 +154,7 @@ def parse_authentication_results_field(
     else:
         raise ValueError("first segment is neither legacy nor an authserv-id")
 
-    verdicts: dict[str, str] = {}
-    properties: dict[str, str] = {}
+    results: list[AuthenticationResult] = []
 
     for part in result_segments:
         tokens = part.split()
@@ -167,14 +172,40 @@ def parse_authentication_results_field(
                 raise ValueError("token name must be non-empty")
             parsed_tokens.append((name, raw_value))
 
-        verdict_recorded = False
+        method: str | None = None
+        verdict = ""
+        properties: dict[str, str] = {}
         for name, raw_value in parsed_tokens:
-            if not verdict_recorded and name in _AUTH_METHODS:
-                verdicts[name] = raw_value.strip('"').lower()
-                verdict_recorded = True
+            if method is None and name in _AUTH_METHODS:
+                method = name
+                verdict = raw_value.strip('"').lower()
             elif "." in name:
+                if name in properties:
+                    raise ValueError("a result names the same property twice")
                 properties[name] = raw_value.strip('"').lower()
+        if method is not None:
+            results.append((method, verdict, properties))
 
+    return authserv_id, version, tuple(results)
+
+
+def parse_authentication_results_field(
+    value: str,
+) -> tuple[str | None, str | None, dict[str, str], dict[str, str]]:
+    """Return ``(authserv_id, version, verdicts, properties)`` for one header value.
+
+    A flattened, last-wins summary of ``parse_authentication_results_entries``
+    for diagnostics only. It cannot tell which result a property belongs to,
+    or that an earlier result for the same method failed, so
+    ``authentication_results_pass`` never uses it (review WR-03).
+    """
+
+    authserv_id, version, results = parse_authentication_results_entries(value)
+    verdicts: dict[str, str] = {}
+    properties: dict[str, str] = {}
+    for method, verdict, result_properties in results:
+        verdicts[method] = verdict
+        properties.update(result_properties)
     return authserv_id, version, verdicts, properties
 
 
@@ -182,7 +213,7 @@ def parse_authentication_results(value: str) -> tuple[dict[str, str], dict[str, 
     """Return ``(verdicts, properties)`` parsed from one header value.
 
     Accepts both the legacy shape and the authserv-id-prefixed shape; see
-    ``parse_authentication_results_field``.
+    ``parse_authentication_results_field``. Diagnostic only, never the verdict.
     """
 
     return parse_authentication_results_field(value)[2:]
@@ -202,9 +233,12 @@ def authentication_results_pass(
     timezone-aware, there is at least one header, and every header (a)
     parses, (b) is stamped by a trusted authserv-id at version 1 -- or, only
     for mail received before ``LEGACY_AUTHENTICATION_RESULTS_CUTOFF_UTC``,
-    has the legacy shape (D-110) -- and (c) carries ``pass`` for every
-    required method with an aligned dkim ``header.d`` and a dmarc
-    ``header.from`` equal to ``from_domain``.
+    has the legacy shape (D-110) -- and (c) carries at least one result for
+    every required method, with *every* result for a required method a
+    ``pass`` (review WR-03: a later pass never masks an earlier failure).
+    Each dkim result's own ``header.d`` must align with ``from_domain`` and
+    each dmarc result's own ``header.from`` must equal it; a property in
+    another result's segment never counts.
 
     A header under any other authserv-id makes the result False rather than
     being skipped (resolution R1), and so does a legacy-shape header on mail
@@ -232,9 +266,7 @@ def authentication_results_pass(
         required = {method.casefold() for method in required_authentication_results}
 
         for value in header_values:
-            authserv_id, version, verdicts, properties = (
-                parse_authentication_results_field(value)
-            )
+            authserv_id, version, results = parse_authentication_results_entries(value)
             if authserv_id is None:
                 if not legacy_allowed:
                     return False
@@ -245,18 +277,20 @@ def authentication_results_pass(
                     return False
 
             for method in required:
-                if verdicts.get(method) != "pass":
+                method_results = [result for result in results if result[0] == method]
+                if not method_results:
                     return False
-
-            if "dkim" in required:
-                header_d = properties.get("header.d")
-                if not header_d or not _domain_aligned(from_domain, header_d):
-                    return False
-
-            if "dmarc" in required:
-                header_from = properties.get("header.from")
-                if not header_from or header_from != from_domain:
-                    return False
+                for _, verdict, properties in method_results:
+                    if verdict != "pass":
+                        return False
+                    if method == "dkim":
+                        header_d = properties.get("header.d")
+                        if not header_d or not _domain_aligned(from_domain, header_d):
+                            return False
+                    if method == "dmarc":
+                        header_from = properties.get("header.from")
+                        if not header_from or header_from != from_domain:
+                            return False
         return True
     except Exception:
         return False

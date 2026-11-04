@@ -15,6 +15,7 @@ from vicmap_acquire.origin import (
     OriginUnauthenticated,
     authentication_results_pass,
     parse_authentication_results,
+    parse_authentication_results_entries,
     parse_authentication_results_field,
     verify_authenticated_origin,
 )
@@ -471,6 +472,87 @@ class AuthservIdRegressionTest(unittest.TestCase):
         self.assertEqual(
             parse_authentication_results(TRUSTED_REAL_SHAPE),
             parse_authentication_results(LEGACY_REAL_SHAPE),
+        )
+
+
+class PerResultPairingTest(unittest.TestCase):
+    """Review WR-03: each result keeps its own properties; no result is last-wins."""
+
+    D = FROM_DOMAIN
+
+    def test_reviewer_probe_inputs_fail(self):
+        d = self.D
+        probes = (
+            # A failing dkim result masked by a later pass.
+            f"mx.microsoft.com 1; dkim=fail header.d={d}; dkim=pass header.d={d}; "
+            f"dmarc=pass header.from={d}; compauth=pass",
+            # A failing dmarc result masked by a later pass.
+            f"mx.microsoft.com 1; dkim=pass header.d={d}; dmarc=fail header.from={d}; "
+            f"dmarc=pass header.from={d}; compauth=pass",
+            # dkim passed for evil.com; header.d borrowed from the dmarc result.
+            f"mx.microsoft.com 1; dkim=pass header.d=evil.com; "
+            f"dmarc=pass header.from={d} header.d={d}; compauth=pass",
+        )
+        for value in probes:
+            with self.subTest(value=value):
+                self.assertFalse(_passes(value))
+                self.assertFalse(_passes(value, received=POST_CUTOFF))
+                with self.assertRaises(OriginUnauthenticated):
+                    _verify(_mime(auth_results=value), SENDER, _policy())
+
+    def test_failures_in_either_order_and_in_compauth_are_not_masked(self):
+        d = self.D
+        for value in (
+            f"mx.microsoft.com 1; dkim=pass header.d={d}; dkim=fail header.d={d}; "
+            f"dmarc=pass header.from={d}; compauth=pass",
+            f"mx.microsoft.com 1; dkim=pass header.d={d}; dmarc=pass header.from={d}; "
+            "compauth=fail reason=000; compauth=pass reason=100",
+            f"mx.microsoft.com 1; dkim=pass header.d={d}; dkim=pass header.d=evil.com; "
+            f"dmarc=pass header.from={d}; compauth=pass",
+        ):
+            with self.subTest(value=value):
+                self.assertFalse(_passes(value))
+
+    def test_a_property_outside_its_result_or_named_twice_does_not_count(self):
+        d = self.D
+        for value in (
+            # header.from only in the dkim result, none in the dmarc result.
+            f"mx.microsoft.com 1; dkim=pass header.d={d} header.from={d}; "
+            "dmarc=pass action=none; compauth=pass",
+            # header.d only in a segment with no recognised method.
+            f"mx.microsoft.com 1; dkim=pass; x-note=1 header.d={d}; "
+            f"dmarc=pass header.from={d}; compauth=pass",
+            # The same property twice in one result, in either order.
+            f"mx.microsoft.com 1; dkim=pass header.d=evil.com header.d={d}; "
+            f"dmarc=pass header.from={d}; compauth=pass",
+            f"mx.microsoft.com 1; dkim=pass header.d={d} header.d=evil.com; "
+            f"dmarc=pass header.from={d}; compauth=pass",
+        ):
+            with self.subTest(value=value):
+                self.assertFalse(_passes(value))
+
+    def test_repeated_results_that_all_pass_and_align_still_pass(self):
+        d = self.D
+        value = (
+            f"mx.microsoft.com 1; dkim=pass header.d={d}; dkim=pass header.d=maps.vic.gov.au; "
+            f"dmarc=pass header.from={d}; compauth=pass"
+        )
+        self.assertTrue(_passes(value))
+        self.assertTrue(_passes(TRUSTED_REAL_SHAPE, received=POST_CUTOFF))
+
+    def test_entries_parser_keeps_every_result_with_its_own_properties(self):
+        d = self.D
+        _, _, results = parse_authentication_results_entries(
+            f"mx.microsoft.com 1; dkim=fail header.d=evil.com; dkim=pass header.d={d}; "
+            f"dmarc=pass header.from={d}"
+        )
+        self.assertEqual(
+            (
+                ("dkim", "fail", {"header.d": "evil.com"}),
+                ("dkim", "pass", {"header.d": d}),
+                ("dmarc", "pass", {"header.from": d}),
+            ),
+            results,
         )
 
 
