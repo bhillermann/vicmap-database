@@ -22,10 +22,10 @@ progress:
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-09-30)
+See: .planning/PROJECT.md (updated 2026-11-04)
 
 **Core value:** Vicmap updates must reach the correct PostGIS layers automatically without exposing users to partial, invalid, or duplicate data loads.
-**Current focus:** Phase 06 — Inbox Inventory, Classification and Report
+**Current focus:** Phase 7 — Audit Foundation and Legacy Adoption
 
 ## Position
 
@@ -42,23 +42,24 @@ See: .planning/PROJECT.md (updated 2026-09-30)
 - 2026-09-29: Phase 05.1 (WINDOWS #16 publish resume path) executed, verified and closed: UAT 4/4 (PROHIB-11/12/13 + concurrent-run backstop accepted until OPS-05), 704 tests live OK / 0 skipped, Nyquist-compliant, SECURITY threats_open 0. Milestone v0.1 phases all complete.
 - 2026-09-30: Phases 01-04 re-verified (stale digests after 04/05.1 edits; all passed, no regressions). v0.1 archived to .planning/milestones/ (override_closeout: 1 acknowledged audit item).
 - 2026-09-30: v0.2 roadmap created — Phases 6-10 (Inbox Inventory, Classification & Report; Audit Foundation & Legacy Adoption; Operator-Supplied Zip Ingestion; Batch Orchestrator; Baseline Completion Report). 25/25 v0.2 requirements mapped, no orphans. Ready for /gsd-plan-phase 6.
+- 2026-11-04: Phase 6 (Inbox Inventory, Classification and Report) complete: 7/7 plans; verification, security and validation passed; code review converged. INV-01..06, RPT-01a, RPT-02a, RPT-03 validated; RPT-01b/RPT-02b moved to Phase 9. Transitioned to Phase 7.
 
 ## Current Position
 
-Phase: 06 (Inbox Inventory, Classification and Report) — EXECUTING
+Phase: 7 (Audit Foundation and Legacy Adoption) — Ready to plan
 Plan: Not started
-Status: Phase complete — ready for verification
+Status: Ready to plan
 Last activity: 2026-11-04 — Phase 06 complete, transitioned to Phase 7
 
-Progress: [██░░░░░░░░] 20%
+Progress: [████████████████████] 7/7 plans (100%); phases 1/5 (20%)
 
 ## Session
 
-**Last session:** 2026-11-04T00:37:55.864Z
-**Stopped at:** Phase 06 complete, ready to plan Phase 7
+**Last session:** 2026-11-04
+**Stopped at:** Phase 6 complete, ready to plan Phase 7
 **Resume file:** None
 
-Next: /gsd-plan-phase 6
+Next: /gsd-discuss-phase 7 (no 07-CONTEXT.md yet)
 
 ## Performance Metrics
 
@@ -212,6 +213,9 @@ Next: /gsd-plan-phase 6
 - [Phase 06]: 06-05: allow_order_id_mismatch true makes a mismatched ready message usable under the subject ID and records an order_id_mismatch note; false makes it unusable
 - [Phase 06]: D-109: DataShare links valid 15 days; link_retention_days ships as 15
 - [Phase 06]: RPT-01/RPT-02 withheld at 06-06 close: layers, target tables, last-published and collisions are not_yet_known until Phases 9/10
+- [Phase 06]: D-112 (supersedes D-110/D-111): a legacy-shape Authentication-Results header is accepted on any date; all other origin hardening (R1, WR-01, WR-03) stays
+- [Phase 06]: D-108: Safe Links-wrapped archive links stay candidate_ambiguous anomalies; unwrapping is backlog 999.4. Operator-resolved orders are backlog 999.3
+- [Phase 06]: RPT-01/RPT-02 split at verification: RPT-01a/RPT-02a complete in Phase 6, RPT-01b/RPT-02b moved to Phase 9 (full log in PROJECT.md Key Decisions)
 
 ### Pending Todos
 
@@ -219,9 +223,10 @@ None yet.
 
 ### Blockers
 
-- vicmap.toml's [extraction].max_compression_ratio=20 will hard-stop a real discover_order.py run against Order_OK0VUZ.zip (small OpenFileGDB index files compress up to ~139x); raise to 200+ before running discovery for real.
-- 03-05/03-06 must verify ogr2ogr -t_srs EPSG:7899 under the fail-closed transform guard (correct GDAL syntax, per 03-04: `-ct_opt ONLY_BEST=YES -ct_opt ALLOW_BALLPARK=NO` -- 03-01/03-03's original `--config OGR_CT_ONLY_BEST`/`OGR_CT_ALLOW_BALLPARK` phrasing named non-existent GDAL options and has been corrected in code) actually uses the vendored ICSM grid, not a grid-free Helmert transform (03-01 finding: pyproj TransformerGroup/only_best ranks the Helmert op as 'best' by declared accuracy, reproducing the same +0.5m/+1.5m shift research flagged).
-- The GDA94-Vicgrid-to-GDA2020-Vicgrid grid-vs-Helmert question is still open. 03-04 additionally found that pyproj's TransformerGroup (03-01's own verification method) cannot see PROJ_DATA in this pyproj build (internal hardcoded path checked before the env var) -- any future settlement must use a different verification method and a layer with a genuinely different source SRID.
+- [v0.1] GDA94↔GDA2020 grid-vs-Helmert transform question is still open; tracked as backlog Phase 999.1.
+- [Phase 6] D-109's 15-day link retention is operator-stated, not measured; Phase 9 must measure it before relying on `downloadable`.
+- [Phase 6] D-112 accepted residual risk: a forged legacy-shape Authentication-Results header can count on an inbound path where Exchange adds no header of its own (all 413 observed messages carry exactly one Exchange-stamped header).
+- [Phase 6] IN-01: the `newer_unauthenticated_message` note is sender-influenceable. In Phase 9 it must mean "needs operator review", never a permanent download refusal; any hold must clear on operator acknowledgement or a newer authenticated delivery.
 
 ## Accumulated Context
 
@@ -229,11 +234,13 @@ None yet.
 
 - Phase 05.1 inserted after Phase 5: Address tech debt: publish resume path (#16) (URGENT)
 - Phase 05.1 edited: edited fields: goal, requirements, success_criteria
-- v0.2 roadmap created: Phases 6 (Audit Foundation and Legacy Adoption), 7 (Inbox Inventory, Classification and Report), 8 (Operator-Supplied Zip Ingestion), 9 (Batch Orchestrator), 10 (Baseline Completion Report) — 25/25 v0.2 requirements mapped, no orphans
+- v0.2 roadmap created: Phases 6 (Inbox Inventory, Classification and Report), 7 (Audit Foundation and Legacy Adoption), 8 (Operator-Supplied Zip Ingestion), 9 (Batch Orchestrator), 10 (Baseline Completion Report) — 25/25 v0.2 requirements mapped, no orphans
+- Backlog 999.3 (operator-resolved inventory orders) and 999.4 (unwrap Outlook Safe Links) added during Phase 6
+- RPT-01/RPT-02 split into a/b (2026-11-04): a-parts complete in Phase 6, b-parts moved to Phase 9 (27 v0.2 requirements)
 
 ## Operator Next Steps
 
-- Review the v0.2 roadmap (.planning/ROADMAP.md, Phases 6-10); once approved, run /gsd-plan-phase 6 to begin planning Phase 6: Inbox Inventory, Classification and Report
+- Run /gsd-discuss-phase 7 to gather context for Phase 7: Audit Foundation and Legacy Adoption
 
 ## Deferred Items
 
