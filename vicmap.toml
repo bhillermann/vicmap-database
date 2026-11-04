@@ -7,9 +7,9 @@ lookback_days = 15
 allow_order_id_mismatch = false
 required_authentication_results = ["dkim", "dmarc", "compauth"]
 # D-106: the RFC 8601 authserv-id Exchange Online has stamped at the start of
-# every Authentication-Results header since 2026-09-23. A header under any
-# other id fails closed; legacy headers with no id count only for mail
-# received before 2026-10-07T00:00Z (D-110/D-111).
+# Authentication-Results headers since 2026-09-23. A header under any other
+# id fails closed. Legacy headers with no id still count on any date (D-112):
+# Exchange emits both shapes for genuine mail, so there is no date cutoff.
 trusted_authserv_ids = ["mx.microsoft.com"]
 
 [download]
