@@ -6,6 +6,8 @@ import ast
 import contextlib
 import io
 import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -267,8 +269,11 @@ class InventoryTracerEndToEndTest(unittest.TestCase):
         self._write_config()
         graph = _FakeGraph(_three_order_inbox())
 
+        # Review WR-07: read_mailbox binds its own download_artifact name.
         with mock.patch(
             "vicmap_acquire.download.download_artifact", side_effect=AssertionError
+        ), mock.patch(
+            "read_mailbox.download_artifact", side_effect=AssertionError
         ), mock.patch(
             "requests.Session.request", side_effect=AssertionError
         ), mock.patch("psycopg.connect", side_effect=AssertionError):
@@ -969,6 +974,7 @@ class InventoryOnlyCliContractTest(_CliCase):
 
 
 _FORBIDDEN_MODULES = (
+    "read_mailbox",
     "vicmap_acquire.download",
     "vicmap_acquire.staging",
     "vicmap_acquire.publish",
@@ -986,7 +992,30 @@ _INVENTORY_PATHS = (
     "vicmap_acquire/subjects.py",
     "vicmap_acquire/expiry.py",
     "vicmap_acquire/url_policy.py",
+    "vicmap_acquire/config.py",
 )
+# Review WR-07: what importing run_baseline loads, transitively. "requests" is
+# not here: O365, the Graph SDK graph.py needs to read mail, imports it. The
+# runtime tripwire on requests.Session.request covers that path instead.
+_TRANSITIVELY_FORBIDDEN = tuple(m for m in _FORBIDDEN_MODULES if m != "requests")
+
+
+def _modules_loaded_by(module: str) -> set[str]:
+    """Import ``module`` in a fresh isolated interpreter; return sys.modules."""
+
+    project = Path(run_baseline.__file__).resolve().parent
+    probe = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        f"import {module}; print('\\n'.join(sorted(sys.modules)))"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-I", "-c", probe, str(project)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=120,
+    )
+    return set(completed.stdout.split())
 
 
 def _imported_modules(path: Path) -> set[str]:
@@ -1016,6 +1045,21 @@ class InventoryOnlyNoSideEffectsTest(_CliCase):
                         f"{relative} imports {forbidden}",
                     )
 
+    def test_the_inventory_process_loads_no_download_database_or_process_code(self):
+        loaded = _modules_loaded_by("run_baseline")
+        self.assertIn("vicmap_acquire.inventory", loaded)
+        for forbidden in _TRANSITIVELY_FORBIDDEN:
+            with self.subTest(forbidden=forbidden):
+                self.assertFalse(
+                    any(m == forbidden or m.startswith(forbidden + ".") for m in loaded),
+                    f"importing run_baseline loads {forbidden}",
+                )
+
+    def test_the_transitive_probe_would_catch_read_mailbox(self):
+        loaded = _modules_loaded_by("read_mailbox")
+        self.assertIn("vicmap_acquire.download", loaded)
+        self.assertIn("requests", loaded)
+
     def test_the_import_scanner_would_catch_a_forbidden_import(self):
         path = Path(self._tmp.name) / "probe.py"
         path.write_text(
@@ -1033,6 +1077,8 @@ class InventoryOnlyNoSideEffectsTest(_CliCase):
 
         with mock.patch(
             "vicmap_acquire.download.download_artifact", side_effect=AssertionError
+        ), mock.patch(
+            "read_mailbox.download_artifact", side_effect=AssertionError
         ), mock.patch(
             "requests.Session.request", side_effect=AssertionError
         ), mock.patch(

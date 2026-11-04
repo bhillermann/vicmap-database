@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Mapping
 
-from read_mailbox import (
+from vicmap_acquire.config import (
     AcquisitionFailure,
     InventoryRunConfig,
     load_inventory_config,
