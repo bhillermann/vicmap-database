@@ -12,7 +12,10 @@ Three per-message dispositions, never collapsed into each other:
 
 - D-95 (auth-failed, or an untrusted sender): informational, the scan
   continues. An untrusted sender's order references come from the subject
-  alone (D-101); its MIME is never fetched.
+  alone (D-101); its MIME is never fetched. An auth-failed ready or
+  order-issue message newer than an existing row's selection never changes
+  the classification, but is noted on that row and raises an operator
+  action (review iteration 2 WR-02), so falling back past it is never silent.
 - D-97 (malformed ready content -- 0/2+ links, filename/subject order-ID
   mismatch): a per-order anomaly with fallback to the next-newest valid
   ready message, the scan continues.
@@ -81,6 +84,10 @@ class InventoryNote(str, Enum):
     EARLIER_ORDER_ISSUE = "earlier_order_issue"
     # Review WR-06: the link fails the [download] host/prefix/https policy.
     LINK_NOT_ALLOWLISTED = "link_not_allowlisted"
+    # Review iteration 2 WR-02: a ready or order-issue message for this order,
+    # newer than the selected one, failed authentication (D-95). The row's
+    # classification is unchanged, but it may not reflect the latest delivery.
+    NEWER_UNAUTHENTICATED_MESSAGE = "newer_unauthenticated_message"
 
 
 class OperatorAction(str, Enum):
@@ -88,6 +95,7 @@ class OperatorAction(str, Enum):
     REVIEW_READY_MESSAGE_ANOMALY = "review_ready_message_anomaly"
     REVIEW_ORDER_ISSUE = "review_order_issue"
     FOLLOW_UP_NO_READY_NOTIFICATION = "follow_up_no_ready_notification"
+    REVIEW_NEWER_UNAUTHENTICATED_MESSAGE = "review_newer_unauthenticated_message"
 
 
 @dataclass(frozen=True)
@@ -183,6 +191,18 @@ def required_actions(order: OrderInventory) -> tuple[tuple[OperatorAction, Messa
     if order.anomalies:
         newest = max(order.anomalies, key=lambda note: _selection_key(note.message))
         actions.append((OperatorAction.REVIEW_READY_MESSAGE_ANOMALY, newest.message))
+    newer_unauthenticated = [
+        note
+        for note in order.notes
+        if note.note == InventoryNote.NEWER_UNAUTHENTICATED_MESSAGE
+    ]
+    if newer_unauthenticated:
+        # Review iteration 2 WR-02: never silent (D-97). The selected delivery
+        # may be stale, so a consumer can refuse to act on it until reviewed.
+        newest = max(newer_unauthenticated, key=lambda note: _selection_key(note.message))
+        actions.append(
+            (OperatorAction.REVIEW_NEWER_UNAUTHENTICATED_MESSAGE, newest.message)
+        )
     actions.sort(key=lambda item: item[0].value)
     return tuple(actions)
 
@@ -225,6 +245,11 @@ def run_inventory(
     allowlisted_unrecognised_subject = 0
     informational: list[InformationalReference] = []
     accumulators: dict[str, _OrderAccumulator] = {}
+    # Review iteration 2 WR-02: auth-failed ready/order-issue messages by
+    # order. Kept apart from ``accumulators`` so they never create a row,
+    # change a count or win a selection (D-95); used only to flag a row
+    # whose selection they are newer than.
+    unauthenticated: dict[str, list[MessageRef]] = {}
     seen: dict[str, "MessageMetadata"] = {}
 
     for metadata in graph.iter_message_metadata(INVENTORY_CUTOFF_UTC):
@@ -282,17 +307,22 @@ def run_inventory(
                 received_datetime_utc=metadata.received_datetime_utc,
             )
         except OriginUnauthenticated:
+            unauthenticated_message = MessageRef(
+                graph_message_id=metadata.graph_message_id,
+                received_datetime_utc=metadata.received_datetime_utc,
+                sender=metadata.sender,
+            )
             informational.append(
                 InformationalReference(
                     order_id=match.order_id,
                     note=InventoryNote.ORIGIN_UNAUTHENTICATED,
-                    message=MessageRef(
-                        graph_message_id=metadata.graph_message_id,
-                        received_datetime_utc=metadata.received_datetime_utc,
-                        sender=metadata.sender,
-                    ),
+                    message=unauthenticated_message,
                 )
             )
+            if match.kind in (MessageKind.READY, MessageKind.ORDER_ISSUE):
+                unauthenticated.setdefault(match.order_id, []).append(
+                    unauthenticated_message
+                )
             continue
 
         message_ref = MessageRef(
@@ -319,7 +349,13 @@ def run_inventory(
             )
 
     orders = [
-        _classify_order(order_id, accumulator, policy, reference_time)
+        _classify_order(
+            order_id,
+            accumulator,
+            policy,
+            reference_time,
+            unauthenticated=tuple(unauthenticated.get(order_id, ())),
+        )
         for order_id, accumulator in accumulators.items()
     ]
     orders.sort(key=lambda order: order.order_id)
@@ -423,6 +459,8 @@ def _classify_order(
     accumulator: _OrderAccumulator,
     policy: InventoryPolicy,
     reference_time: datetime,
+    *,
+    unauthenticated: tuple[MessageRef, ...] = (),
 ) -> OrderInventory:
     """Classify one order from its own authenticated messages only.
 
@@ -430,6 +468,12 @@ def _classify_order(
     the newest usable ready message competes with the newest order-issue
     message, and the later event wins. An unusable ready message never wins,
     because it cannot be acted on; it stays listed in ``anomalies``.
+
+    ``unauthenticated`` (this order's auth-failed ready/order-issue
+    messages) never affects the classification. Each one newer than the
+    selected message (or any one, when nothing is selected) is noted on the
+    row as ``newer_unauthenticated_message`` (review iteration 2 WR-02), so
+    a fallback to an older delivery is never silent.
     """
 
     usable = [entry for entry in accumulator.ready if entry.usable]
@@ -481,6 +525,12 @@ def _classify_order(
         # anomalies, never a fifth status.
         status = OrderStatus.NO_READY_NOTIFICATION
         selected_message = None
+
+    for message in unauthenticated:
+        if selected_message is None or _selection_key(message) > _selection_key(
+            selected_message
+        ):
+            notes.append(MessageNote(InventoryNote.NEWER_UNAUTHENTICATED_MESSAGE, message))
 
     every_message = (
         [entry.message for entry in accumulator.ready]

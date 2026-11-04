@@ -437,6 +437,107 @@ class OperatorActionsTest(unittest.TestCase):
         self.assertEqual(len(self.actions), self.doc["totals"]["operator_actions"])
 
 
+class NewerUnauthenticatedMessageReportTest(unittest.TestCase):
+    """Review iteration 2 WR-02: the row and the action list both carry it."""
+
+    def setUp(self) -> None:
+        r = REFERENCE_TIME
+        self.selected = _ref("AAA111-older", r - timedelta(days=3))
+        # An auth-failed message: its id and claimed sender must never leak.
+        self.rejected = MessageRef(
+            "CANARY-ID-" + uuid.uuid4().hex,
+            r - timedelta(days=1),
+            "canarylocalpart@datashare.maps.vic.gov.au",
+        )
+        self.order = _order(
+            "AAA111",
+            OrderStatus.DOWNLOADABLE,
+            selected=self.selected,
+            link_expires_at=self.selected.received_datetime_utc + timedelta(days=7),
+            evidence_message=self.selected,
+            notes=(
+                MessageNote(InventoryNote.NEWER_UNAUTHENTICATED_MESSAGE, self.rejected),
+            ),
+        )
+        self.result = _Fixture().result(
+            orders=(self.order,),
+            informational=(
+                InformationalReference(
+                    "AAA111", InventoryNote.ORIGIN_UNAUTHENTICATED, self.rejected
+                ),
+            ),
+        )
+        self.doc = _assemble(self.result)
+
+    def test_the_row_notes_it_by_fingerprint_and_time_only(self):
+        (row,) = self.doc["orders"]
+        self.assertEqual("downloadable", row["status"])
+        self.assertEqual(
+            [
+                {
+                    "note": "newer_unauthenticated_message",
+                    "message_fingerprint": _fp(self.rejected),
+                    "received_at": _ts(self.rejected.received_datetime_utc),
+                }
+            ],
+            row["notes"],
+        )
+
+    def test_an_operator_action_names_the_rejected_message(self):
+        self.assertEqual(
+            [
+                {
+                    "action": "review_newer_unauthenticated_message",
+                    "order_id": "AAA111",
+                    "evidence_message_fingerprint": _fp(self.rejected),
+                    "evidence_received_at": _ts(self.rejected.received_datetime_utc),
+                }
+            ],
+            self.doc["operator_actions"],
+        )
+        self.assertEqual(1, self.doc["totals"]["operator_actions"])
+
+    def test_the_rejected_message_id_and_sender_never_reach_the_bytes(self):
+        with tempfile.TemporaryDirectory() as root:
+            data = report.write_inventory_report(
+                Path(root) / "reports", self.doc, reference_time=REFERENCE_TIME
+            ).read_bytes()
+        self.assertNotIn(b"CANARY-ID-", data)
+        self.assertNotIn(b"canarylocalpart", data)
+        self.assertTrue(data.isascii())
+
+
+class ClosedVocabularyTest(unittest.TestCase):
+    """The report writes these enum values verbatim, so pin the exact sets."""
+
+    def test_note_vocabulary(self):
+        self.assertEqual(
+            {
+                "untrusted_sender",
+                "origin_unauthenticated",
+                "candidate_ambiguous",
+                "order_id_mismatch",
+                "link_expiry_unparseable",
+                "earlier_order_issue",
+                "link_not_allowlisted",
+                "newer_unauthenticated_message",
+            },
+            {note.value for note in InventoryNote},
+        )
+
+    def test_operator_action_vocabulary(self):
+        self.assertEqual(
+            {
+                "supply_zip",
+                "review_ready_message_anomaly",
+                "review_order_issue",
+                "follow_up_no_ready_notification",
+                "review_newer_unauthenticated_message",
+            },
+            {action.value for action in OperatorAction},
+        )
+
+
 class ReportDeterminismTest(unittest.TestCase):
     def _write(self, doc: dict) -> bytes:
         with tempfile.TemporaryDirectory() as root:

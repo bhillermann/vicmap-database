@@ -258,7 +258,7 @@ class ScanDispositionTest(unittest.TestCase):
         self.assertEqual((), result.informational)
         self.assertEqual(sorted(["a-1", "b-1", "c-1"]), sorted(graph.fetched))
 
-    def test_origin_failures_are_informational_and_change_nothing(self):
+    def test_origin_failures_are_informational_and_change_no_classification(self):
         baseline, _ = scan(three_trusted_orders())
         failing = [
             ready("a-bad", "AAA111", at(500), auth=DKIM_FAIL_AUTH),
@@ -267,7 +267,25 @@ class ScanDispositionTest(unittest.TestCase):
             ready("n-bad", "NNN000", at(503), auth=DKIM_FAIL_AUTH),
         ]
         result, _ = scan(three_trusted_orders() + failing)
-        self.assertEqual(baseline.orders, result.orders)
+        # Review iteration 2 WR-02: each row carries a note naming the newer
+        # failed message; nothing else about the row changes (D-95).
+        self.assertEqual(
+            tuple(
+                dataclasses.replace(
+                    order,
+                    notes=(
+                        MessageNote(
+                            InventoryNote.NEWER_UNAUTHENTICATED_MESSAGE,
+                            ref(bad_id, at(minute)),
+                        ),
+                    ),
+                )
+                for order, bad_id, minute in zip(
+                    baseline.orders, ("a-bad", "b-bad", "c-bad"), (500, 501, 502)
+                )
+            ),
+            result.orders,
+        )
         self.assertEqual(4, len(result.informational))
         self.assertEqual(
             {InventoryNote.ORIGIN_UNAUTHENTICATED},
@@ -280,7 +298,7 @@ class ScanDispositionTest(unittest.TestCase):
         # An order whose only mail failed authentication has no order row.
         self.assertNotIn("NNN000", order_map(result))
         self.assertEqual(
-            sum(1 for _ in required_actions_all(baseline)),
+            sum(1 for _ in required_actions_all(baseline)) + 3,
             sum(1 for _ in required_actions_all(result)),
         )
 
@@ -838,7 +856,25 @@ class ClassificationRulesTest(unittest.TestCase):
             ]
         )
         selected = ref("r-1", at(10))
-        self.assertEqual((downloadable_order("AAA111", selected),), result.orders)
+        # The failed ready and issue messages are noted, never counted; a
+        # failed confirmation cannot change a classification and is not noted.
+        self.assertEqual(
+            (
+                downloadable_order(
+                    "AAA111",
+                    selected,
+                    notes=(
+                        MessageNote(
+                            InventoryNote.NEWER_UNAUTHENTICATED_MESSAGE, ref("r-bad", at(20))
+                        ),
+                        MessageNote(
+                            InventoryNote.NEWER_UNAUTHENTICATED_MESSAGE, ref("i-bad", at(30))
+                        ),
+                    ),
+                ),
+            ),
+            result.orders,
+        )
         self.assertEqual(3, len(result.informational))
 
     def test_origin_failure_on_the_newest_message_falls_to_the_next_trusted_one(self):
@@ -849,12 +885,131 @@ class ClassificationRulesTest(unittest.TestCase):
             ]
         )
         self.assertEqual("r-old", order_map(result)["AAA111"].selected_message.graph_message_id)
-        # The auth-failed message is not a trusted ready message, so it is not a fallback.
+        # The auth-failed message is not a trusted ready message, so it is not
+        # a D-97 fallback, but the row says a newer message was rejected.
         self.assertFalse(order_map(result)["AAA111"].fallback_used)
+        self.assertEqual(
+            (MessageNote(InventoryNote.NEWER_UNAUTHENTICATED_MESSAGE, ref("r-new", at(20))),),
+            order_map(result)["AAA111"].notes,
+        )
         self.assertEqual(
             [(InventoryNote.ORIGIN_UNAUTHENTICATED, "r-new")],
             [(row.note, row.message.graph_message_id) for row in result.informational],
         )
+
+
+class NewerUnauthenticatedMessageTest(unittest.TestCase):
+    """Review iteration 2 WR-02: a rejected newer message is never silent."""
+
+    # Either side of the D-111 cutoff, both inside the 7-day test retention
+    # of a reference time just after the cutoff.
+    REFERENCE = datetime(2026, 10, 9, 0, 0, tzinfo=timezone.utc)
+    OLDER = datetime(2026, 10, 6, 22, 30, tzinfo=timezone.utc)
+    NEWER = datetime(2026, 10, 7, 3, 0, tzinfo=timezone.utc)
+
+    def _scan(self, messages):
+        return run_inventory(FakeGraph(messages), policy(), reference_time=self.REFERENCE)
+
+    def test_a_legacy_header_after_the_cutoff_flags_an_in_window_fallback(self):
+        result = self._scan(
+            [
+                ready("r-old", "AAA111", self.OLDER, auth=LEGACY_AUTH),
+                ready("r-new", "AAA111", self.NEWER, auth=LEGACY_AUTH),
+            ]
+        )
+        order = order_map(result)["AAA111"]
+        older, newer = ref("r-old", self.OLDER), ref("r-new", self.NEWER)
+        # The classification is unchanged: the older delivery is still in-window.
+        self.assertEqual(OrderStatus.DOWNLOADABLE, order.status)
+        self.assertEqual(older, order.selected_message)
+        self.assertEqual(1, order.ready_count)
+        self.assertEqual(older, order.evidence_message)
+        # The row and the operator actions both say a newer message was rejected.
+        self.assertEqual(
+            (MessageNote(InventoryNote.NEWER_UNAUTHENTICATED_MESSAGE, newer),), order.notes
+        )
+        self.assertEqual(
+            ((OperatorAction.REVIEW_NEWER_UNAUTHENTICATED_MESSAGE, newer),),
+            required_actions(order),
+        )
+        self.assertEqual(
+            [("AAA111", InventoryNote.ORIGIN_UNAUTHENTICATED, newer)],
+            [(row.order_id, row.note, row.message) for row in result.informational],
+        )
+
+    def test_an_older_rejected_message_adds_no_note(self):
+        result = self._scan(
+            [
+                ready("r-bad", "AAA111", self.OLDER, auth=DKIM_FAIL_AUTH),
+                ready("r-ok", "AAA111", self.NEWER),
+            ]
+        )
+        order = order_map(result)["AAA111"]
+        self.assertEqual((), order.notes)
+        self.assertEqual((), required_actions(order))
+
+    def test_the_action_names_the_newest_rejected_message(self):
+        later = self.NEWER + timedelta(hours=2)
+        result = self._scan(
+            [
+                ready("r-old", "AAA111", self.OLDER, auth=LEGACY_AUTH),
+                ready("r-bad-1", "AAA111", self.NEWER, auth=DKIM_FAIL_AUTH),
+                ready("r-bad-2", "AAA111", later, auth=OTHER_AUTHSERV_AUTH),
+            ]
+        )
+        order = order_map(result)["AAA111"]
+        self.assertEqual(
+            (
+                MessageNote(InventoryNote.NEWER_UNAUTHENTICATED_MESSAGE, ref("r-bad-1", self.NEWER)),
+                MessageNote(InventoryNote.NEWER_UNAUTHENTICATED_MESSAGE, ref("r-bad-2", later)),
+            ),
+            order.notes,
+        )
+        self.assertEqual(
+            ((OperatorAction.REVIEW_NEWER_UNAUTHENTICATED_MESSAGE, ref("r-bad-2", later)),),
+            required_actions(order),
+        )
+
+    def test_a_rejected_newer_order_issue_is_flagged_but_a_confirmation_is_not(self):
+        result = self._scan(
+            [
+                ready("r-old", "AAA111", self.OLDER, auth=LEGACY_AUTH),
+                msg("i-bad", ORDER_ISSUE.format(order_id="AAA111"), self.NEWER, auth=LEGACY_AUTH),
+                ready("b-old", "BBB222", self.OLDER, auth=LEGACY_AUTH),
+                msg("c-bad", CONFIRMATION.format(order_id="BBB222"), self.NEWER, auth=LEGACY_AUTH),
+            ]
+        )
+        orders = order_map(result)
+        self.assertEqual(OrderStatus.DOWNLOADABLE, orders["AAA111"].status)
+        self.assertEqual(
+            (MessageNote(InventoryNote.NEWER_UNAUTHENTICATED_MESSAGE, ref("i-bad", self.NEWER)),),
+            orders["AAA111"].notes,
+        )
+        self.assertEqual((), orders["BBB222"].notes)
+        self.assertEqual((), required_actions(orders["BBB222"]))
+
+    def test_a_rejected_ready_message_is_flagged_on_a_row_with_nothing_selected(self):
+        result = self._scan(
+            [
+                msg("c-1", CONFIRMATION.format(order_id="AAA111"), self.OLDER, auth=LEGACY_AUTH),
+                ready("r-bad", "AAA111", self.NEWER, auth=LEGACY_AUTH),
+            ]
+        )
+        order = order_map(result)["AAA111"]
+        newer = ref("r-bad", self.NEWER)
+        self.assertEqual(OrderStatus.NO_READY_NOTIFICATION, order.status)
+        self.assertEqual(
+            (MessageNote(InventoryNote.NEWER_UNAUTHENTICATED_MESSAGE, newer),), order.notes
+        )
+        self.assertIn(
+            (OperatorAction.REVIEW_NEWER_UNAUTHENTICATED_MESSAGE, newer),
+            required_actions(order),
+        )
+
+    def test_an_order_with_only_rejected_mail_still_has_no_row(self):
+        result = self._scan([ready("r-bad", "AAA111", self.NEWER, auth=LEGACY_AUTH)])
+        self.assertEqual((), result.orders)
+        self.assertEqual(1, len(result.informational))
 
 
 _S3_PATH = "/cl-isd-prd-datashare-s3-delivery/test/Order_AAA111.zip"
