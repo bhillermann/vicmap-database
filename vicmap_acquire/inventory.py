@@ -136,6 +136,10 @@ class InventoryResult:
     messages_scanned: int
     orders: tuple[OrderInventory, ...]
     informational: tuple[InformationalReference, ...]
+    # Review WR-05: allowlisted-sender mail whose subject matched no known
+    # template. Counted only -- never fetched, never reported by content --
+    # so subject-template drift cannot pass as an ordinary quiet scan.
+    allowlisted_unrecognised_subject: int
 
 
 def _selection_key(message: MessageRef) -> tuple[datetime, str]:
@@ -205,6 +209,7 @@ def run_inventory(
     )
 
     messages_scanned = 0
+    allowlisted_unrecognised_subject = 0
     informational: list[InformationalReference] = []
     accumulators: dict[str, _OrderAccumulator] = {}
     seen: dict[str, "MessageMetadata"] = {}
@@ -242,8 +247,10 @@ def run_inventory(
 
         match = classify_subject(metadata.subject)
         if match is None:
-            # Not a recognized template -- not a delivery, not reported.
-            # MIME is never fetched for a subject that fails this gate.
+            # Not a recognized template -- not a delivery, and nothing about
+            # it is reported but the count. MIME is never fetched for a
+            # subject that fails this gate.
+            allowlisted_unrecognised_subject += 1
             continue
 
         mime = graph.get_message_mime(metadata.graph_message_id)
@@ -313,6 +320,7 @@ def run_inventory(
         messages_scanned=messages_scanned,
         orders=tuple(orders),
         informational=tuple(informational),
+        allowlisted_unrecognised_subject=allowlisted_unrecognised_subject,
     )
 
 

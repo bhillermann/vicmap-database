@@ -245,6 +245,8 @@ class ScanDispositionTest(unittest.TestCase):
         ]
         result, graph = scan(ignored + three_trusted_orders())
         self.assertEqual(6, result.messages_scanned)
+        # Review WR-05: counted, so template drift is visible in the report.
+        self.assertEqual(3, result.allowlisted_unrecognised_subject)
         self.assertEqual(["AAA111", "BBB222", "CCC333"], [o.order_id for o in result.orders])
         self.assertEqual((), result.informational)
         self.assertEqual(sorted(["a-1", "b-1", "c-1"]), sorted(graph.fetched))

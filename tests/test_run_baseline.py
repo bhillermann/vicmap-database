@@ -779,6 +779,8 @@ class InventoryOnlyCliContractTest(_CliCase):
             [(row["order_id"], row["reason"]) for row in report["informational"]],
         )
         self.assertEqual(12, report["messages_scanned"])
+        # Review WR-05: the trusted "RE:" reply is counted, never described.
+        self.assertEqual(1, report["totals"]["allowlisted_unrecognised_subject"])
 
     def test_every_order_needing_action_still_exits_zero(self):
         old = RUN_TIME - timedelta(days=60)

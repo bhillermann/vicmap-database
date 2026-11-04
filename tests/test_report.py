@@ -191,6 +191,7 @@ class _Fixture:
         orders: tuple[OrderInventory, ...] | None = None,
         informational: tuple[InformationalReference, ...] | None = None,
         link_retention: timedelta = timedelta(days=7),
+        allowlisted_unrecognised_subject: int = 3,
     ) -> InventoryResult:
         return InventoryResult(
             reference_time=REFERENCE_TIME,
@@ -199,6 +200,7 @@ class _Fixture:
             messages_scanned=42,
             orders=self.orders if orders is None else orders,
             informational=self.informational if informational is None else informational,
+            allowlisted_unrecognised_subject=allowlisted_unrecognised_subject,
         )
 
 
@@ -337,12 +339,15 @@ class ReportShapeTest(unittest.TestCase):
                 "order_issue": 1,
                 "operator_actions": len(self.doc["operator_actions"]),
                 "informational": 2,
+                "allowlisted_unrecognised_subject": 3,
             },
             self.doc["totals"],
         )
 
     def test_empty_result_keeps_lists_and_zero_totals(self):
-        doc = _assemble(self.fx.result(orders=(), informational=()))
+        doc = _assemble(
+            self.fx.result(orders=(), informational=(), allowlisted_unrecognised_subject=0)
+        )
         self.assertEqual([], doc["orders"])
         self.assertEqual([], doc["operator_actions"])
         self.assertEqual([], doc["informational"])
@@ -355,6 +360,7 @@ class ReportShapeTest(unittest.TestCase):
                 "order_issue": 0,
                 "operator_actions": 0,
                 "informational": 0,
+                "allowlisted_unrecognised_subject": 0,
             },
             doc["totals"],
         )

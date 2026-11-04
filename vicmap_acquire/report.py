@@ -264,6 +264,10 @@ def assemble_inventory_report(
             ),
             "operator_actions": evidence._require_count(len(operator_actions)),
             "informational": evidence._require_count(len(informational)),
+            # Review WR-05: a count only, never subjects or fingerprints.
+            "allowlisted_unrecognised_subject": evidence._require_count(
+                result.allowlisted_unrecognised_subject
+            ),
         },
         "orders": orders,
         "operator_actions": operator_actions,
