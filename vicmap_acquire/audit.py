@@ -41,7 +41,7 @@ import psycopg  # noqa: F401 -- the driver boundary; driver errors are mapped by
 from psycopg import errors as pg_errors  # noqa: F401
 from psycopg import sql
 
-from vicmap_acquire import evidence, staging
+from vicmap_acquire import adoption, evidence, staging
 
 
 AUDIT_SCHEMA = "vicmap_audit"
@@ -61,6 +61,8 @@ _STATUS = re.compile(r"[a-z0-9_]+")
 # ZIP-04: an operator-supplied zip is a distinct provenance from an email
 # download, and the artifacts table records which one an archive came from.
 ARTIFACT_ORIGINS = ("email_download", "operator_zip")
+
+STAGING_VALIDATION_TABLE = "staging_validation"
 
 
 class OwnershipDecision(str, Enum):
@@ -464,3 +466,401 @@ def read_order_layers(cursor) -> tuple[OwnershipRecord, ...]:
         )
         for row in cursor.fetchall()
     )
+
+
+# ---------------------------------------------------------------------------
+# Adoption of legacy tables (D-118, D-120, D-121, D-122).
+#
+# A table that was published before ownership existed is live but unowned. The
+# operator adopts it by hand: ``list_unowned_tables`` shows exact live facts,
+# and ``adopt_table`` writes the ownership row and the adoption record only if
+# those facts still hold under a lock. Adoption records ownership and what was
+# observed, never that a run created the table.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class AuditPolicy:
+    """The connection and schema subset the adoption functions need: the same
+    field names and checks as ``PublishPolicy`` for the fields it has, with no
+    import of ``publish.py`` (``publish.py`` imports this module)."""
+
+    host: str
+    port: int
+    dbname: str
+    user: str
+    publish_schema: str
+    connect_timeout_seconds: int
+    statement_timeout_seconds: int
+    lock_timeout_seconds: int
+
+    def __post_init__(self) -> None:
+        staging._host(self.host)
+        staging._bounded_integer(self.port, 1, 65535)
+        staging._identifier(self.dbname)
+        staging._identifier(self.user)
+        staging._identifier(self.publish_schema)
+        if self.publish_schema in staging._FORBIDDEN_SCHEMA_NAMES:
+            raise ValueError("audit policy publish schema must not be public")
+        staging._positive_integer(self.connect_timeout_seconds)
+        staging._positive_integer(self.statement_timeout_seconds)
+        staging._positive_integer(self.lock_timeout_seconds)
+        if self.lock_timeout_seconds > self.statement_timeout_seconds:
+            raise ValueError(
+                "lock_timeout_seconds must not exceed statement_timeout_seconds"
+            )
+
+
+class ConnectionFailed(AuditFailure):
+    """Could not connect, or could not set the session up."""
+
+    code = "db_connection_failed"
+
+
+class ReadFailed(AuditFailure):
+    """A catalog or audit read failed, or a lock could not be taken in time."""
+
+    code = "db_audit_read_failed"
+
+
+class PrivilegeDenied(AuditFailure):
+    """The loader role lacks a privilege the step needs, for example SHARE
+    lock on a table it does not own (research A8). Nothing was written."""
+
+    code = "db_audit_privilege_denied"
+
+
+class RecordFailed(AuditFailure):
+    """The ownership or adoption write failed. Nothing was committed."""
+
+    code = "db_audit_record_failed"
+
+
+def _open_session(policy: AuditPolicy, password: str, *, read_only: bool):
+    """Connect and apply the timeouts, plus (for a read) a read-only
+    repeatable-read default so every statement sees one snapshot. Any connect
+    or setup failure becomes the one closed ``ConnectionFailed``; the driver's
+    own text is discarded."""
+
+    try:
+        connection = psycopg.connect(
+            host=policy.host,
+            port=policy.port,
+            dbname=policy.dbname,
+            user=policy.user,
+            password=password,
+            connect_timeout=policy.connect_timeout_seconds,
+        )
+    except Exception:
+        raise ConnectionFailed() from None
+
+    try:
+        with connection.cursor() as cursor:
+            # SET rejects a bind parameter; both values are validated positive
+            # integers, so composing them as a literal is as safe as a bind.
+            cursor.execute(
+                sql.SQL("SET statement_timeout = {}").format(
+                    sql.Literal(policy.statement_timeout_seconds * 1000)
+                )
+            )
+            cursor.execute(
+                sql.SQL("SET lock_timeout = {}").format(
+                    sql.Literal(policy.lock_timeout_seconds * 1000)
+                )
+            )
+            if read_only:
+                cursor.execute("SET default_transaction_read_only = on")
+                cursor.execute("SET default_transaction_isolation = 'repeatable read'")
+        connection.commit()
+    except Exception:
+        connection.close()
+        raise ConnectionFailed() from None
+    return connection
+
+
+def _connect_for_read(policy: AuditPolicy, password: str):
+    return _open_session(policy, password, read_only=True)
+
+
+def _connect_for_write(policy: AuditPolicy, password: str):
+    return _open_session(policy, password, read_only=False)
+
+
+_UNOWNED_SQL = (
+    "SELECT c.oid, c.relname "
+    "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = %s "
+    "AND c.relkind IN ('r', 'p') AND NOT c.relispartition "
+    "AND NOT EXISTS (SELECT 1 FROM pg_depend d "
+    "WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e') "
+    "AND c.relname ~ '^[a-z][a-z0-9_]{{0,62}}$' "
+    "AND NOT EXISTS (SELECT 1 FROM {order_layers} o WHERE o.target_table = c.relname) "
+    "ORDER BY c.relname"
+)
+_OID_SQL = (
+    "SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = %s AND c.relname = %s"
+)
+_COUNT_SQL = "SELECT count(*) FROM {relation}"
+_GEOMETRY_SQL = (
+    "SELECT f_geometry_column, type, srid FROM geometry_columns "
+    "WHERE f_table_schema = %s AND f_table_name = %s"
+)
+_COLUMNS_SQL = (
+    "SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull "
+    "FROM pg_attribute a "
+    "WHERE a.attrelid = %s::oid AND a.attnum > 0 AND NOT a.attisdropped "
+    "ORDER BY a.attnum"
+)
+_SEQUENCES_SQL = (
+    "SELECT s.relname FROM pg_depend d JOIN pg_class s ON s.oid = d.objid "
+    "WHERE d.refclassid = 'pg_class'::regclass AND d.classid = 'pg_class'::regclass "
+    "AND d.refobjid = %s::oid AND d.deptype IN ('a', 'i') AND s.relkind = 'S'"
+)
+_VALIDATIONS_SQL = (
+    "SELECT run_ts, manifest_digest, target_table, verdict, row_count "
+    "FROM {table} WHERE target_table = ANY(%s)"
+)
+_ADOPT_LAYER_SQL = (
+    "INSERT INTO {table} (target_table, order_id, source) "
+    "VALUES (%s, %s, 'adoption') "
+    "ON CONFLICT (target_table) DO NOTHING RETURNING order_id"
+)
+_ADOPTION_SQL = (
+    "INSERT INTO {table} (target_table, order_id, table_oid, row_count, "
+    "schema_digest, geometry_type, srid, suggested_order_id) "
+    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING adopted_at"
+)
+
+
+def _read_oid(cursor, *, schema: str, table: str) -> int | None:
+    cursor.execute(_OID_SQL, (schema, table))
+    row = cursor.fetchone()
+    return row[0] if row else None
+
+
+def _read_table_facts(
+    cursor, *, schema: str, table: str, table_oid: int
+) -> adoption.TableFacts:
+    """The one reader of live table facts, used by both the listing and the
+    in-transaction re-check, so the two can never disagree about what a fact
+    is. The row count is an exact ``count(*)``: the planner's estimate is off
+    by hundreds of rows and could never equal what the operator was shown."""
+
+    cursor.execute(
+        sql.SQL(_COUNT_SQL).format(relation=sql.Identifier(schema, table))
+    )
+    row_count = cursor.fetchone()[0]
+
+    cursor.execute(_GEOMETRY_SQL, (schema, table))
+    geometry = tuple(
+        sorted(
+            (
+                adoption.GeometryColumn(column=row[0], geometry_type=row[1], srid=row[2])
+                for row in cursor.fetchall()
+            ),
+            key=lambda column: column.column,
+        )
+    )
+
+    cursor.execute(_COLUMNS_SQL, (table_oid,))
+    columns = [(row[0], row[1], row[2]) for row in cursor.fetchall()]
+
+    cursor.execute(_SEQUENCES_SQL, (table_oid,))
+    sequence_names = tuple(sorted(row[0] for row in cursor.fetchall()))
+
+    return adoption.TableFacts(
+        target_table=table,
+        table_oid=table_oid,
+        row_count=row_count,
+        geometry=geometry,
+        schema_digest=adoption.schema_digest(columns),
+        sequence_names=sequence_names,
+    )
+
+
+@dataclass(frozen=True)
+class UnownedTable:
+    """A live table with no ownership row: its exact facts, and every
+    ``staging_validation`` row that names it."""
+
+    facts: adoption.TableFacts
+    validations: tuple[adoption.ValidationEvidence, ...]
+
+
+def list_unowned_tables(policy: AuditPolicy, password: str) -> tuple[UnownedTable, ...]:
+    """Every ordinary or partitioned, non-partition, non-extension table in the
+    publish schema whose name has the target-table shape and that has no
+    ``order_layers`` row (D-118, D-122), sorted by name.
+
+    One read-only, repeatable-read connection: the listing is one consistent
+    snapshot and issues no INSERT, LOCK, UPDATE or DELETE."""
+
+    connection = _connect_for_read(policy, password)
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                sql.SQL(_UNOWNED_SQL).format(order_layers=_order_layers_table()),
+                (policy.publish_schema,),
+            )
+            candidates = [(row[0], row[1]) for row in cursor.fetchall()]
+            facts = [
+                _read_table_facts(
+                    cursor,
+                    schema=policy.publish_schema,
+                    table=name,
+                    table_oid=oid,
+                )
+                for oid, name in candidates
+            ]
+            validations: dict[str, list[adoption.ValidationEvidence]] = {}
+            if candidates:
+                cursor.execute(
+                    sql.SQL(_VALIDATIONS_SQL).format(
+                        table=_table(STAGING_VALIDATION_TABLE)
+                    ),
+                    ([name for _oid, name in candidates],),
+                )
+                for row in cursor.fetchall():
+                    validations.setdefault(row[2], []).append(
+                        adoption.ValidationEvidence(
+                            run_ts=row[0],
+                            manifest_digest=row[1],
+                            target_table=row[2],
+                            verdict=row[3],
+                            row_count=row[4],
+                        )
+                    )
+        return tuple(
+            UnownedTable(
+                facts=table_facts,
+                validations=tuple(validations.get(table_facts.target_table, ())),
+            )
+            for table_facts in sorted(facts, key=lambda item: item.target_table)
+        )
+    except pg_errors.InsufficientPrivilege:
+        raise PrivilegeDenied() from None
+    except AuditFailure:
+        raise
+    except Exception:
+        raise ReadFailed() from None
+    finally:
+        connection.close()
+
+
+class AdoptionOutcome(str, Enum):
+    ADOPTED = "adopted"
+    CHANGED_SINCE_SHOWN = "changed_since_shown"
+    ALREADY_OWNED = "already_owned"
+
+
+@dataclass(frozen=True)
+class AdoptionResult:
+    """What ``adopt_table`` did. ``owner_order_id`` is set only for
+    ``ALREADY_OWNED``."""
+
+    outcome: AdoptionOutcome
+    target_table: str
+    owner_order_id: str | None
+
+
+def adopt_table(
+    policy: AuditPolicy,
+    password: str,
+    *,
+    shown: adoption.TableFacts,
+    order_id: str,
+    suggested_order_id: str | None,
+) -> AdoptionResult:
+    """Adopt one unowned table for ``order_id`` in one write transaction
+    (D-120, D-121).
+
+    The operator's confirmation must happen before this call: no prompt may
+    wait while the SHARE lock is held, because a queued ``DROP`` behind that
+    lock stalls every new reader, QGIS included (research Pitfall 5). The
+    transaction is only: ``LOCK TABLE ... IN SHARE MODE`` (writers and DROP
+    wait, readers continue), a re-read of the OID, exact row count, geometry
+    and schema digest under the lock, and two inserts.
+
+    Any difference from ``shown`` (or the table being gone) rolls back, writes
+    nothing and returns ``CHANGED_SINCE_SHOWN``. If the ownership insert
+    conflicts, it rolls back and returns ``ALREADY_OWNED`` with the owner. It
+    writes no marker that a run created the table: only ownership, and the
+    facts observed under the lock."""
+
+    if not isinstance(shown, adoption.TableFacts):
+        raise ValueError("shown must be the TableFacts the operator was shown")
+    order = evidence._require_order_id(order_id)
+    suggested = (
+        None
+        if suggested_order_id is None
+        else evidence._require_order_id(suggested_order_id)
+    )
+    table = shown.target_table
+    schema = policy.publish_schema
+
+    connection = _connect_for_write(policy, password)
+    writing = False
+    try:
+        with connection.cursor() as cursor:
+            try:
+                cursor.execute(
+                    sql.SQL("LOCK TABLE {relation} IN SHARE MODE").format(
+                        relation=sql.Identifier(schema, table)
+                    )
+                )
+            except pg_errors.UndefinedTable:
+                connection.rollback()
+                return AdoptionResult(AdoptionOutcome.CHANGED_SINCE_SHOWN, table, None)
+
+            live_oid = _read_oid(cursor, schema=schema, table=table)
+            if live_oid is None or live_oid != shown.table_oid:
+                connection.rollback()
+                return AdoptionResult(AdoptionOutcome.CHANGED_SINCE_SHOWN, table, None)
+            live = _read_table_facts(
+                cursor, schema=schema, table=table, table_oid=live_oid
+            )
+            if (
+                live.row_count != shown.row_count
+                or live.geometry != shown.geometry
+                or live.schema_digest != shown.schema_digest
+            ):
+                connection.rollback()
+                return AdoptionResult(AdoptionOutcome.CHANGED_SINCE_SHOWN, table, None)
+
+            writing = True
+            cursor.execute(
+                sql.SQL(_ADOPT_LAYER_SQL).format(table=_order_layers_table()),
+                (table, order),
+            )
+            if cursor.fetchone() is None:
+                owner = read_owner(cursor, target_table=table)
+                if owner is None:
+                    raise AuditFailure()
+                connection.rollback()
+                return AdoptionResult(AdoptionOutcome.ALREADY_OWNED, table, owner)
+            cursor.execute(
+                sql.SQL(_ADOPTION_SQL).format(table=_table(ADOPTIONS_TABLE)),
+                (
+                    table,
+                    order,
+                    live.table_oid,
+                    live.row_count,
+                    live.schema_digest,
+                    live.geometry_type,
+                    live.srid,
+                    suggested,
+                ),
+            )
+            if cursor.fetchone() is None:
+                raise AuditFailure()
+        connection.commit()
+        return AdoptionResult(AdoptionOutcome.ADOPTED, table, None)
+    except pg_errors.InsufficientPrivilege:
+        raise PrivilegeDenied() from None
+    except Exception:
+        # Everything else, the fail-closed branches above included: nothing
+        # was committed, and the stage says whether a read or a write failed.
+        raise (RecordFailed() if writing else ReadFailed()) from None
+    finally:
+        connection.close()

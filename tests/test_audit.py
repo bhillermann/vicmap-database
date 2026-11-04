@@ -9,15 +9,20 @@ provisioning step.
 
 from __future__ import annotations
 
+import ast
 import os
 import random
+import re
 import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
-from vicmap_acquire import audit
+from psycopg import errors as pg_errors
+
+from vicmap_acquire import adoption, audit, evidence
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 V2_SCRIPT = REPO_ROOT / "db" / "provision_vicmap_audit_v2.sql"
@@ -57,6 +62,16 @@ class _LiveAuditMixin:
         connection.autocommit = autocommit
         self.addCleanup(connection.close)
         return connection
+
+    def _require_provisioned(self, superuser):
+        with superuser.cursor() as cursor:
+            cursor.execute("SELECT to_regclass('vicmap_audit.order_layers')")
+            if cursor.fetchone()[0] is None:
+                self.skipTest(
+                    "vicmap_audit.order_layers not provisioned yet -- the "
+                    "operator runs the v2 script at the D-126 checkpoint "
+                    "(Plan 07-03); skipped, not failed"
+                )
 
     def _provisioned_transaction(self):
         """A non-autocommit superuser cursor that has already executed the v2
@@ -506,16 +521,6 @@ class LiveClaimRaceTest(_LiveAuditMixin, unittest.TestCase):
     """Two real loader transactions race to claim one new target. The unique
     key arbitrates: the second blocks until the first finishes."""
 
-    def _require_provisioned(self, superuser):
-        with superuser.cursor() as cursor:
-            cursor.execute("SELECT to_regclass('vicmap_audit.order_layers')")
-            if cursor.fetchone()[0] is None:
-                self.skipTest(
-                    "vicmap_audit.order_layers not provisioned yet -- the "
-                    "operator runs the v2 script at the D-126 checkpoint "
-                    "(Plan 07-03); skipped, not failed"
-                )
-
     def _race(self, *, first_commits: bool):
         import psycopg
 
@@ -950,6 +955,1000 @@ class LiveAuditRecordTest(_LiveAuditMixin, unittest.TestCase):
         self.assertEqual(order, mine[0].order_id)
         self.assertEqual("publish", mine[0].source)
         self.assertEqual("c" * 64, mine[0].manifest_digest)
+
+
+# ---------------------------------------------------------------------------
+# 07-03: adoption (D-118, D-120, D-121, D-122).
+# ---------------------------------------------------------------------------
+
+
+def _policy(**overrides):
+    fields = dict(
+        host="127.0.0.1",
+        port=5432,
+        dbname="vicmap",
+        user="vicmap_loader",
+        publish_schema="vicmap",
+        connect_timeout_seconds=5,
+        statement_timeout_seconds=60,
+        lock_timeout_seconds=30,
+    )
+    fields.update(overrides)
+    return audit.AuditPolicy(**fields)
+
+
+class AuditPolicyTest(unittest.TestCase):
+    def test_valid_policy_is_accepted_and_frozen(self):
+        policy = _policy()
+        with self.assertRaises(Exception):
+            policy.port = 1
+
+    def test_rejects_every_bad_field(self):
+        for overrides in (
+            {"host": ""},
+            {"host": "not a host;"},
+            {"port": 0},
+            {"port": 65536},
+            {"port": True},
+            {"dbname": "Bad;name"},
+            {"user": "x y"},
+            {"publish_schema": "bad-schema"},
+            {"publish_schema": "public"},
+            {"connect_timeout_seconds": 0},
+            {"statement_timeout_seconds": -1},
+            {"lock_timeout_seconds": 0},
+            {"lock_timeout_seconds": 61},
+            {"connect_timeout_seconds": True},
+        ):
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(ValueError):
+                    _policy(**overrides)
+
+    def test_lock_timeout_equal_to_statement_timeout_is_allowed(self):
+        _policy(lock_timeout_seconds=60)
+
+
+class _TableState:
+    """One scripted live table in the fake catalog."""
+
+    def __init__(
+        self,
+        *,
+        oid=4242,
+        count=3,
+        geometry=(("geom", "POINT", 7899),),
+        columns=(("gid", "bigint", True), ("geom", "geometry(Point,7899)", False)),
+        sequences=("t_gid_seq",),
+    ):
+        self.oid = oid
+        self.count = count
+        self.geometry = list(geometry)
+        self.columns = list(columns)
+        self.sequences = list(sequences)
+
+    def facts(self, name):
+        return adoption.TableFacts(
+            target_table=name,
+            table_oid=self.oid,
+            row_count=self.count,
+            geometry=tuple(
+                adoption.GeometryColumn(column=c, geometry_type=t, srid=s)
+                for c, t, s in self.geometry
+            ),
+            schema_digest=adoption.schema_digest(list(self.columns)),
+            sequence_names=tuple(sorted(self.sequences)),
+        )
+
+
+class _FakeDatabase:
+    """Scripted catalog plus a record of every statement and transaction
+    event. ``raise_on`` maps a statement key to an exception to raise."""
+
+    NOW = datetime(2026, 11, 5, tzinfo=timezone.utc)
+
+    def __init__(self, tables=None, *, candidates=None):
+        self.tables = dict(tables or {})
+        self.candidates = candidates
+        self.validations = []
+        self.owner = None  # None: the ownership insert wins
+        self.raise_on = {}
+        self.statements = []
+        self.params = []
+        self.events = []
+
+    def by_oid(self, oid):
+        for name, state in self.tables.items():
+            if state.oid == oid:
+                return name, state
+        return None, None
+
+    def post_setup(self):
+        """Statements after the session SETs."""
+        return [s for s in self.statements if not s.startswith("SET ")]
+
+    def writes(self):
+        return [s for s in self.statements if s.startswith("INSERT INTO")]
+
+
+class _FakeCursor:
+    def __init__(self, db):
+        self.db = db
+        self._rows = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def _maybe_raise(self, key):
+        if key in self.db.raise_on:
+            raise self.db.raise_on[key]
+
+    def execute(self, query, params=None):
+        db = self.db
+        text = query if isinstance(query, str) else query.as_string(None)
+        db.statements.append(text)
+        db.params.append(params)
+        self._rows = []
+        if text.startswith("SET "):
+            return
+        if text.startswith("LOCK TABLE"):
+            self._maybe_raise("lock")
+            return
+        if text.startswith("SELECT c.oid, c.relname"):
+            self._maybe_raise("candidates")
+            names = db.candidates if db.candidates is not None else sorted(db.tables)
+            self._rows = [(db.tables[n].oid, n) for n in names]
+        elif text.startswith("SELECT c.oid FROM"):
+            self._maybe_raise("oid")
+            state = db.tables.get(params[1])
+            self._rows = [] if state is None else [(state.oid,)]
+        elif text.startswith("SELECT count(*)"):
+            self._maybe_raise("count")
+            name = text.split('"."')[1].rstrip('"')
+            self._rows = [(db.tables[name].count,)]
+        elif "geometry_columns" in text:
+            self._rows = list(db.tables[params[1]].geometry)
+        elif "pg_attribute" in text:
+            self._rows = list(db.by_oid(params[0])[1].columns)
+        elif text.startswith("SELECT s.relname"):
+            self._rows = [(n,) for n in db.by_oid(params[0])[1].sequences]
+        elif text.startswith("SELECT run_ts, manifest_digest"):
+            self._maybe_raise("validations")
+            self._rows = [v for v in db.validations if v[2] in params[0]]
+        elif text.startswith("INSERT INTO") and "order_layers" in text:
+            self._maybe_raise("layer")
+            self._rows = [(params[1],)] if db.owner is None else []
+        elif text.startswith("INSERT INTO") and "adoptions" in text:
+            self._maybe_raise("adoption")
+            self._rows = [(db.NOW,)]
+        elif text.startswith("SELECT order_id FROM"):
+            self._rows = [] if db.owner is None else [(db.owner,)]
+        else:
+            raise AssertionError(text)
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+class _FakeConnection:
+    def __init__(self, db):
+        self.db = db
+
+    def cursor(self):
+        return _FakeCursor(self.db)
+
+    def commit(self):
+        self.db.events.append("commit")
+
+    def rollback(self):
+        self.db.events.append("rollback")
+
+    def close(self):
+        self.db.events.append("close")
+
+
+def _patched_connect(db):
+    return mock.patch.object(
+        audit.psycopg, "connect", return_value=_FakeConnection(db)
+    )
+
+
+class ListUnownedTablesTest(unittest.TestCase):
+    def _two_tables(self):
+        return _FakeDatabase(
+            {
+                "b_table": _TableState(oid=22, count=7, sequences=("b_table_gid_seq",)),
+                "a_table": _TableState(oid=11, count=5),
+            }
+        )
+
+    def test_returns_each_table_with_exact_facts_sorted_by_name(self):
+        db = self._two_tables()
+        db.validations = [
+            ("20260921T060958Z", "a" * 64, "a_table", "pass", 5),
+            ("20260924T083137Z", "b" * 64, "a_table", "pass", 5),
+            ("20260924T083137Z", "b" * 64, "other", "pass", 1),
+        ]
+        with _patched_connect(db):
+            result = audit.list_unowned_tables(_policy(), "pw")
+        self.assertEqual(["a_table", "b_table"], [t.facts.target_table for t in result])
+        a, b = result
+        self.assertEqual(db.tables["a_table"].facts("a_table"), a.facts)
+        self.assertEqual(7, b.facts.row_count)
+        self.assertEqual(("b_table_gid_seq",), b.facts.sequence_names)
+        self.assertEqual(
+            [("20260921T060958Z", 5), ("20260924T083137Z", 5)],
+            [(v.run_ts, v.row_count) for v in a.validations],
+        )
+        self.assertEqual((), b.validations)
+        self.assertEqual("close", db.events[-1])
+
+    def test_session_is_read_only_repeatable_read(self):
+        db = self._two_tables()
+        with _patched_connect(db):
+            audit.list_unowned_tables(_policy(), "pw")
+        self.assertIn("SET default_transaction_read_only = on", db.statements)
+        self.assertIn(
+            "SET default_transaction_isolation = 'repeatable read'", db.statements
+        )
+        self.assertIn("SET statement_timeout = 60000", db.statements)
+        self.assertIn("SET lock_timeout = 30000", db.statements)
+
+    def test_catalog_statement_filters_what_the_plan_requires(self):
+        db = self._two_tables()
+        with _patched_connect(db):
+            audit.list_unowned_tables(_policy(publish_schema="vicmap"), "pw")
+        index = next(
+            i for i, s in enumerate(db.statements) if s.startswith("SELECT c.oid, c.relname")
+        )
+        text = db.statements[index]
+        self.assertEqual(("vicmap",), db.params[index])
+        for needle in (
+            "c.relkind IN ('r', 'p')",
+            "NOT c.relispartition",
+            "d.deptype = 'e'",
+            "c.relname ~ '^[a-z][a-z0-9_]{0,62}$'",
+            'NOT EXISTS (SELECT 1 FROM "vicmap_audit"."order_layers" o '
+            "WHERE o.target_table = c.relname)",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, text)
+
+    def test_facts_are_exact_and_read_from_the_catalog(self):
+        db = self._two_tables()
+        with _patched_connect(db):
+            audit.list_unowned_tables(_policy(), "pw")
+        joined = "\n".join(db.statements)
+        self.assertNotIn("reltuples", joined)
+        self.assertIn('SELECT count(*) FROM "vicmap"."a_table"', joined)
+        for needle in (
+            "geometry_columns",
+            "a.attnum > 0",
+            "NOT a.attisdropped",
+            "ORDER BY a.attnum",
+            "d.deptype IN ('a', 'i')",
+            "s.relkind = 'S'",
+            "staging_validation",
+            "target_table = ANY(%s)",
+        ):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, joined)
+
+    def test_issues_no_write_or_lock_statement(self):
+        db = self._two_tables()
+        with _patched_connect(db):
+            audit.list_unowned_tables(_policy(), "pw")
+        for statement in db.statements:
+            with self.subTest(statement=statement[:40]):
+                self.assertFalse(
+                    statement.lstrip().upper().startswith(
+                        ("INSERT", "LOCK", "UPDATE", "DELETE")
+                    )
+                )
+
+    def test_no_candidates_returns_empty_and_skips_the_validation_read(self):
+        db = _FakeDatabase({})
+        with _patched_connect(db):
+            self.assertEqual((), audit.list_unowned_tables(_policy(), "pw"))
+        self.assertFalse(any("staging_validation" in s for s in db.statements))
+
+    def test_connect_failure_is_closed_and_carries_no_driver_text(self):
+        with mock.patch.object(
+            audit.psycopg, "connect", side_effect=OSError("secret host detail")
+        ):
+            with self.assertRaises(audit.ConnectionFailed) as caught:
+                audit.list_unowned_tables(_policy(), "pw")
+        self.assertEqual("db_connection_failed", str(caught.exception))
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertTrue(caught.exception.__suppress_context__)
+
+    def test_insufficient_privilege_is_privilege_denied(self):
+        db = self._two_tables()
+        db.raise_on["count"] = pg_errors.InsufficientPrivilege("secret detail")
+        with _patched_connect(db):
+            with self.assertRaises(audit.PrivilegeDenied) as caught:
+                audit.list_unowned_tables(_policy(), "pw")
+        self.assertEqual("db_audit_privilege_denied", str(caught.exception))
+        self.assertEqual("close", db.events[-1])
+
+    def test_any_other_read_failure_is_read_failed_without_text(self):
+        for key in ("candidates", "count", "validations"):
+            with self.subTest(key=key):
+                db = self._two_tables()
+                db.validations = []
+                db.raise_on[key] = RuntimeError("password=hunter2")
+                with _patched_connect(db):
+                    with self.assertRaises(audit.ReadFailed) as caught:
+                        audit.list_unowned_tables(_policy(), "pw")
+                self.assertEqual("db_audit_read_failed", str(caught.exception))
+                self.assertNotIn("hunter2", repr(caught.exception))
+                self.assertIsNone(caught.exception.__cause__)
+                self.assertEqual("close", db.events[-1])
+
+
+def _shown(name="t", **state_kwargs):
+    state = _TableState(**state_kwargs)
+    return state, state.facts(name)
+
+
+class AdoptTableCompositionTest(unittest.TestCase):
+    ORDER = "OK0VUZ"
+    SUGGESTED = "SUG123"
+
+    def _adopt(self, db, shown, **overrides):
+        kwargs = dict(shown=shown, order_id=self.ORDER, suggested_order_id=self.SUGGESTED)
+        kwargs.update(overrides)
+        with _patched_connect(db):
+            return audit.adopt_table(_policy(), "pw", **kwargs)
+
+    def _transaction_events(self, db):
+        events = [e for e in db.events if e != "close"]
+        return events[1:]  # the first commit ends the session setup
+
+    def test_lock_is_the_first_statement_after_the_session_setup(self):
+        state, shown = _shown()
+        db = _FakeDatabase({"t": state})
+        self._adopt(db, shown)
+        self.assertEqual(
+            'LOCK TABLE "vicmap"."t" IN SHARE MODE', db.post_setup()[0]
+        )
+
+    def test_matching_facts_insert_ownership_then_the_adoption_and_commit_once(self):
+        state, shown = _shown()
+        db = _FakeDatabase({"t": state})
+        result = self._adopt(db, shown)
+        self.assertEqual(
+            audit.AdoptionResult(audit.AdoptionOutcome.ADOPTED, "t", None), result
+        )
+        inserts = [
+            (s, p) for s, p in zip(db.statements, db.params) if s.startswith("INSERT INTO")
+        ]
+        self.assertEqual(2, len(inserts))
+        (layer, layer_params), (record, record_params) = inserts
+        self.assertIn('"vicmap_audit"."order_layers"', layer)
+        self.assertIn("'adoption'", layer)
+        self.assertEqual(("t", self.ORDER), layer_params)
+        self.assertIn('"vicmap_audit"."adoptions"', record)
+        self.assertEqual(
+            ("t", self.ORDER, 4242, 3, shown.schema_digest, "POINT", 7899, self.SUGGESTED),
+            record_params,
+        )
+        self.assertEqual(["commit"], self._transaction_events(db))
+        self.assertEqual("close", db.events[-1])
+
+    def test_a_null_suggestion_and_a_multi_geometry_table_record_nulls(self):
+        state, shown = _shown(
+            geometry=(("g1", "POINT", 7899), ("g2", "POLYGON", 7899))
+        )
+        db = _FakeDatabase({"t": state})
+        self._adopt(db, shown, suggested_order_id=None)
+        record_params = db.params[
+            max(i for i, s in enumerate(db.statements) if s.startswith("INSERT INTO"))
+        ]
+        self.assertEqual((None, None, None), (record_params[5], record_params[6], record_params[7]))
+
+    def _assert_changed(self, db, shown):
+        result = self._adopt(db, shown)
+        self.assertEqual(audit.AdoptionOutcome.CHANGED_SINCE_SHOWN, result.outcome)
+        self.assertEqual("t", result.target_table)
+        self.assertIsNone(result.owner_order_id)
+        self.assertEqual([], db.writes())
+        self.assertEqual(["rollback"], self._transaction_events(db))
+
+    def test_each_changed_fact_rolls_back_and_writes_nothing(self):
+        shown_state, shown = _shown()
+        for label, live in (
+            ("oid", _TableState(oid=9999)),
+            ("count", _TableState(count=4)),
+            ("geometry", _TableState(geometry=(("geom", "POINT", 7844),))),
+            (
+                "digest",
+                _TableState(
+                    columns=(("gid", "bigint", True), ("geom", "geometry(Point,7899)", True))
+                ),
+            ),
+        ):
+            with self.subTest(changed=label):
+                self._assert_changed(_FakeDatabase({"t": live}), shown)
+
+    def test_a_table_that_is_gone_is_changed_since_shown(self):
+        _state, shown = _shown()
+        self._assert_changed(_FakeDatabase({}), shown)
+
+    def test_undefined_table_on_the_lock_is_changed_since_shown(self):
+        state, shown = _shown()
+        db = _FakeDatabase({"t": state})
+        db.raise_on["lock"] = pg_errors.UndefinedTable("secret detail")
+        self._assert_changed(db, shown)
+
+    def test_insufficient_privilege_on_the_lock_is_privilege_denied(self):
+        state, shown = _shown()
+        db = _FakeDatabase({"t": state})
+        db.raise_on["lock"] = pg_errors.InsufficientPrivilege("secret detail")
+        with _patched_connect(db):
+            with self.assertRaises(audit.PrivilegeDenied) as caught:
+                audit.adopt_table(
+                    _policy(), "pw", shown=shown, order_id=self.ORDER, suggested_order_id=None
+                )
+        self.assertEqual("db_audit_privilege_denied", str(caught.exception))
+        self.assertEqual([], db.writes())
+        self.assertNotIn("commit", self._transaction_events(db))
+        self.assertEqual("close", db.events[-1])
+
+    def test_lock_not_available_is_read_failed(self):
+        state, shown = _shown()
+        db = _FakeDatabase({"t": state})
+        db.raise_on["lock"] = pg_errors.LockNotAvailable("secret detail")
+        with _patched_connect(db):
+            with self.assertRaises(audit.ReadFailed) as caught:
+                audit.adopt_table(
+                    _policy(), "pw", shown=shown, order_id=self.ORDER, suggested_order_id=None
+                )
+        self.assertEqual("db_audit_read_failed", str(caught.exception))
+        self.assertEqual([], db.writes())
+
+    def test_a_read_failure_under_the_lock_is_read_failed(self):
+        state, shown = _shown()
+        db = _FakeDatabase({"t": state})
+        db.raise_on["count"] = RuntimeError("password=hunter2")
+        with _patched_connect(db):
+            with self.assertRaises(audit.ReadFailed) as caught:
+                audit.adopt_table(
+                    _policy(), "pw", shown=shown, order_id=self.ORDER, suggested_order_id=None
+                )
+        self.assertNotIn("hunter2", repr(caught.exception))
+        self.assertEqual([], db.writes())
+
+    def test_a_lost_ownership_insert_rolls_back_and_names_the_owner(self):
+        state, shown = _shown()
+        db = _FakeDatabase({"t": state})
+        db.owner = "OTHER9"
+        result = self._adopt(db, shown)
+        self.assertEqual(
+            audit.AdoptionResult(audit.AdoptionOutcome.ALREADY_OWNED, "t", "OTHER9"),
+            result,
+        )
+        self.assertEqual(1, len(db.writes()))
+        self.assertEqual(["rollback"], self._transaction_events(db))
+
+    def test_any_other_insert_failure_is_record_failed(self):
+        for key, error in (
+            ("layer", pg_errors.CheckViolation("secret detail")),
+            ("adoption", pg_errors.UniqueViolation("secret detail")),
+            ("adoption", RuntimeError("password=hunter2")),
+        ):
+            with self.subTest(key=key, error=type(error).__name__):
+                state, shown = _shown()
+                db = _FakeDatabase({"t": state})
+                db.raise_on[key] = error
+                with _patched_connect(db):
+                    with self.assertRaises(audit.RecordFailed) as caught:
+                        audit.adopt_table(
+                            _policy(),
+                            "pw",
+                            shown=shown,
+                            order_id=self.ORDER,
+                            suggested_order_id=None,
+                        )
+                self.assertEqual("db_audit_record_failed", str(caught.exception))
+                self.assertNotIn("hunter2", repr(caught.exception))
+                self.assertNotIn("commit", self._transaction_events(db))
+                self.assertEqual("close", db.events[-1])
+
+    def test_invalid_identifiers_raise_before_connecting(self):
+        state, shown = _shown()
+        for overrides in (
+            {"order_id": "bad id"},
+            {"order_id": ""},
+            {"suggested_order_id": "bad id"},
+            {"shown": "not facts"},
+        ):
+            with self.subTest(overrides=overrides):
+                with mock.patch.object(audit.psycopg, "connect") as connect:
+                    with self.assertRaises(ValueError):
+                        kwargs = dict(
+                            shown=shown, order_id=self.ORDER, suggested_order_id=None
+                        )
+                        kwargs.update(overrides)
+                        audit.adopt_table(_policy(), "pw", **kwargs)
+                connect.assert_not_called()
+
+    def test_connect_failure_is_closed(self):
+        _state, shown = _shown()
+        with mock.patch.object(audit.psycopg, "connect", side_effect=OSError("secret")):
+            with self.assertRaises(audit.ConnectionFailed):
+                audit.adopt_table(
+                    _policy(), "pw", shown=shown, order_id=self.ORDER, suggested_order_id=None
+                )
+
+    def test_no_executed_statement_mentions_the_publication_marker(self):
+        state, shown = _shown()
+        for db in (_FakeDatabase({"t": state}), _FakeDatabase({})):
+            self._adopt(db, shown)
+            for statement in db.statements:
+                self.assertNotIn("publication", statement.lower())
+
+
+def _function_defs(tree):
+    return [n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+
+
+def _module_string_constants(tree):
+    constants = {}
+    for node in tree.body:
+        if (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            constants[node.targets[0].id] = node.value.value
+    return constants
+
+
+def _function_surface(func, constants):
+    """Every string the function holds or reaches through a module-level
+    constant it names (docstrings included), and every name it uses."""
+
+    strings, names = [], set()
+    for node in ast.walk(func):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            strings.append(node.value)
+        elif isinstance(node, ast.Name):
+            names.add(node.id)
+            if node.id in constants:
+                strings.append(constants[node.id])
+        elif isinstance(node, ast.Attribute):
+            names.add(node.attr)
+    return strings, names
+
+
+_INSERT_INTO = re.compile(r"INSERT\s+INTO", re.IGNORECASE)
+
+
+def _writers_of(table_constant, helper_name, table_word):
+    """(module, function) pairs that hold an INSERT INTO string while
+    referencing the table, across every module in the package."""
+
+    found = set()
+    for path in sorted((REPO_ROOT / "vicmap_acquire").glob("*.py")):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        constants = _module_string_constants(tree)
+        for func in _function_defs(tree):
+            strings, names = _function_surface(func, constants)
+            references = (
+                table_constant in names
+                or (helper_name is not None and helper_name in names)
+                or any(table_word in s.lower() for s in strings)
+            )
+            if references and any(_INSERT_INTO.search(s) for s in strings):
+                found.add((path.name, func.name))
+    return found
+
+
+class AuditWriterProvenanceTest(unittest.TestCase):
+    """No database. The package can write an ownership row only from
+    ``claim_targets`` and ``adopt_table``, an adoption row only from
+    ``adopt_table``, and adoption can never write a publication marker."""
+
+    def test_order_layers_is_inserted_only_by_claim_targets_and_adopt_table(self):
+        self.assertEqual(
+            {("audit.py", "claim_targets"), ("audit.py", "adopt_table")},
+            _writers_of("ORDER_LAYERS_TABLE", "_order_layers_table", "order_layers"),
+        )
+
+    def test_adoptions_is_inserted_only_by_adopt_table(self):
+        self.assertEqual(
+            {("audit.py", "adopt_table")},
+            _writers_of("ADOPTIONS_TABLE", None, "adoptions"),
+        )
+
+    def test_adoption_reaches_no_publication_table_or_text(self):
+        tree = ast.parse(Path(audit.__file__).read_text(encoding="utf-8"))
+        constants = _module_string_constants(tree)
+        functions = {f.name: f for f in _function_defs(tree)}
+        pending, seen = ["adopt_table"], set()
+        while pending:
+            name = pending.pop()
+            if name in seen:
+                continue
+            seen.add(name)
+            strings, names = _function_surface(functions[name], constants)
+            for string in strings:
+                self.assertNotIn("publication", string.lower(), name)
+            for used in names:
+                self.assertNotIn("publication", used.lower(), name)
+            pending.extend(n for n in names if n in functions and n not in seen)
+        # the closure really did walk the helpers adoption leans on
+        self.assertLessEqual(
+            {"adopt_table", "_read_table_facts", "read_owner", "_connect_for_write"},
+            seen,
+        )
+
+
+class AuditVocabularyTest(unittest.TestCase):
+    def _subclasses(self, cls):
+        for sub in cls.__subclasses__():
+            yield sub
+            yield from self._subclasses(sub)
+
+    def test_every_audit_failure_code_is_a_registered_reason_code(self):
+        registered = {reason.value for reason in evidence.ReasonCode}
+        failures = list(self._subclasses(audit.AuditFailure))
+        self.assertLessEqual(
+            {
+                audit.ConnectionFailed,
+                audit.ReadFailed,
+                audit.PrivilegeDenied,
+                audit.RecordFailed,
+                audit.OwnershipRefused,
+            },
+            set(failures),
+        )
+        for failure in failures:
+            with self.subTest(failure=failure.__name__):
+                self.assertIn(failure.code, registered)
+
+    def test_both_ownership_refusal_codes_are_registered(self):
+        registered = {reason.value for reason in evidence.ReasonCode}
+        self.assertEqual(2, len(audit._REFUSAL_CODES))
+        for code in audit._REFUSAL_CODES.values():
+            self.assertIn(code, registered)
+
+    def test_a_failure_renders_exactly_its_code(self):
+        for failure in (
+            audit.ConnectionFailed,
+            audit.ReadFailed,
+            audit.PrivilegeDenied,
+            audit.RecordFailed,
+        ):
+            self.assertEqual(failure.code, str(failure()))
+
+
+class _LiveAdoptionMixin(_LiveAuditMixin):
+    """A pid-scoped throwaway schema owned by the loader role, the superuser
+    that arranges and inspects it, and a cleanup that deletes the adoption and
+    ownership rows by target_table before dropping the schema."""
+
+    def _loader_policy(self, schema):
+        from psycopg.conninfo import conninfo_to_dict
+
+        info = conninfo_to_dict(os.environ[self._DSN_ENV_VAR])
+        if not info.get("host") or not info.get("user") or not info.get("dbname"):
+            self.skipTest("the loader DSN does not name host, user and dbname")
+        policy = audit.AuditPolicy(
+            host=info["host"],
+            port=int(info.get("port", 5432)),
+            dbname=info["dbname"],
+            user=info["user"],
+            publish_schema=schema,
+            connect_timeout_seconds=5,
+            statement_timeout_seconds=120,
+            lock_timeout_seconds=10,
+        )
+        return policy, info.get("password", ""), info["user"]
+
+    def _arrange(self, tables):
+        """Create ``livetest_adpub_<pid>`` and return (superuser, policy,
+        password, loader_role, schema). ``tables`` are the target names the
+        cleanup must clear."""
+
+        from psycopg import sql
+
+        pid = os.getpid()
+        schema = f"livetest_adpub_{pid}"
+        superuser = self._open_superuser(autocommit=True)
+        self._require_provisioned(superuser)
+        policy, password, loader = self._loader_policy(schema)
+
+        def cleanup():
+            with superuser.cursor() as cursor:
+                cursor.execute(
+                    "DELETE FROM vicmap_audit.adoptions WHERE target_table = ANY(%s)",
+                    (list(tables),),
+                )
+                cursor.execute(
+                    "DELETE FROM vicmap_audit.order_layers WHERE target_table = ANY(%s)",
+                    (list(tables),),
+                )
+                cursor.execute(
+                    sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(
+                        sql.Identifier(schema)
+                    )
+                )
+
+        cleanup()
+        self.addCleanup(cleanup)
+        with superuser.cursor() as cursor:
+            cursor.execute(
+                sql.SQL("CREATE SCHEMA {} AUTHORIZATION {}").format(
+                    sql.Identifier(schema), sql.Identifier(loader)
+                )
+            )
+        return superuser, policy, password, loader, schema
+
+    def _create_point_table(self, superuser, schema, table, loader, *, owner=None):
+        from psycopg import sql
+
+        relation = sql.Identifier(schema, table)
+        with superuser.cursor() as cursor:
+            cursor.execute(
+                sql.SQL(
+                    "CREATE TABLE {} (gid bigserial PRIMARY KEY, name text NOT NULL, "
+                    "geom geometry(Point, 7899))"
+                ).format(relation)
+            )
+            cursor.execute(
+                sql.SQL(
+                    "INSERT INTO {} (name, geom) SELECT 'p' || g, "
+                    "ST_SetSRID(ST_MakePoint(g, g), 7899) FROM generate_series(1, 3) g"
+                ).format(relation)
+            )
+            cursor.execute(
+                sql.SQL("CREATE INDEX ON {} USING gist (geom)").format(relation)
+            )
+            if owner != "superuser":
+                cursor.execute(
+                    sql.SQL("ALTER TABLE {} OWNER TO {}").format(
+                        relation, sql.Identifier(owner or loader)
+                    )
+                )
+
+    def _rows(self, superuser, query, params=()):
+        with superuser.cursor() as cursor:
+            cursor.execute(query, params)
+            return cursor.fetchall()
+
+
+class LiveListUnownedTablesTest(_LiveAdoptionMixin, unittest.TestCase):
+    def test_lists_a_loader_owned_table_with_exact_live_facts(self):
+        pid = os.getpid()
+        table = f"livetest_ad_{pid}"
+        superuser, policy, password, loader, schema = self._arrange([table])
+        self._create_point_table(superuser, schema, table, loader)
+
+        listed = audit.list_unowned_tables(policy, password)
+
+        self.assertEqual([table], [t.facts.target_table for t in listed])
+        facts = listed[0].facts
+        self.assertEqual(3, facts.row_count)
+        self.assertEqual(
+            (adoption.GeometryColumn(column="geom", geometry_type="POINT", srid=7899),),
+            facts.geometry,
+        )
+        [(oid,)] = self._rows(
+            superuser,
+            "SELECT c.oid::bigint FROM pg_class c JOIN pg_namespace n "
+            "ON n.oid = c.relnamespace WHERE n.nspname = %s AND c.relname = %s",
+            (schema, table),
+        )
+        self.assertEqual(oid, facts.table_oid)
+        columns = self._rows(
+            superuser,
+            "SELECT a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull "
+            "FROM pg_attribute a WHERE a.attrelid = %s::oid AND a.attnum > 0 "
+            "AND NOT a.attisdropped ORDER BY a.attnum",
+            (oid,),
+        )
+        self.assertEqual(adoption.schema_digest(columns), facts.schema_digest)
+        self.assertEqual((f"{table}_gid_seq",), facts.sequence_names)
+        self.assertEqual((), listed[0].validations)
+        # a listing writes nothing
+        self.assertEqual(
+            [],
+            self._rows(
+                superuser,
+                "SELECT 1 FROM vicmap_audit.order_layers WHERE target_table = %s",
+                (table,),
+            ),
+        )
+
+    def test_an_owned_table_is_not_listed(self):
+        pid = os.getpid()
+        table = f"livetest_ad_{pid}"
+        superuser, policy, password, loader, schema = self._arrange([table])
+        self._create_point_table(superuser, schema, table, loader)
+        self.assertEqual(1, len(audit.list_unowned_tables(policy, password)))
+        with superuser.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO vicmap_audit.order_layers (target_table, order_id, source) "
+                "VALUES (%s, %s, 'adoption')",
+                (table, f"LAD{pid}"),
+            )
+        self.assertEqual((), audit.list_unowned_tables(policy, password))
+
+
+class LiveAdoptTableTest(_LiveAdoptionMixin, unittest.TestCase):
+    def _listed(self, policy, password, table):
+        [item] = [
+            t
+            for t in audit.list_unowned_tables(policy, password)
+            if t.facts.target_table == table
+        ]
+        return item.facts
+
+    def _assert_nothing_written(self, superuser, table):
+        for name in ("order_layers", "adoptions"):
+            self.assertEqual(
+                [],
+                self._rows(
+                    superuser,
+                    f"SELECT 1 FROM vicmap_audit.{name} WHERE target_table = %s",
+                    (table,),
+                ),
+                name,
+            )
+
+    def test_adopts_once_records_the_facts_and_writes_no_publication_row(self):
+        pid = os.getpid()
+        table = f"livetest_ad_{pid}"
+        order = f"LAD{pid}"
+        superuser, policy, password, loader, schema = self._arrange([table])
+        self._create_point_table(superuser, schema, table, loader)
+        shown = self._listed(policy, password, table)
+
+        result = audit.adopt_table(
+            policy, password, shown=shown, order_id=order, suggested_order_id=f"LSG{pid}"
+        )
+
+        self.assertEqual(
+            audit.AdoptionResult(audit.AdoptionOutcome.ADOPTED, table, None), result
+        )
+        self.assertEqual(
+            [(table, order, "adoption")],
+            self._rows(
+                superuser,
+                "SELECT target_table, order_id, source FROM vicmap_audit.order_layers "
+                "WHERE target_table = %s",
+                (table,),
+            ),
+        )
+        self.assertEqual(
+            [
+                (
+                    table,
+                    order,
+                    shown.table_oid,
+                    3,
+                    shown.schema_digest,
+                    "POINT",
+                    7899,
+                    f"LSG{pid}",
+                )
+            ],
+            self._rows(
+                superuser,
+                "SELECT target_table, order_id, table_oid::bigint, row_count, "
+                "schema_digest, geometry_type, srid, suggested_order_id "
+                "FROM vicmap_audit.adoptions WHERE target_table = %s",
+                (table,),
+            ),
+        )
+        self.assertEqual(
+            [],
+            self._rows(
+                superuser,
+                "SELECT 1 FROM vicmap_audit.publication WHERE target_table = %s",
+                (table,),
+            ),
+            "adoption must never write a publication marker",
+        )
+        self.assertEqual((), audit.list_unowned_tables(policy, password))
+
+        again = audit.adopt_table(
+            policy, password, shown=shown, order_id=f"LZZ{pid}", suggested_order_id=None
+        )
+        self.assertEqual(
+            audit.AdoptionResult(audit.AdoptionOutcome.ALREADY_OWNED, table, order),
+            again,
+        )
+        self.assertEqual(
+            [(order,)],
+            self._rows(
+                superuser,
+                "SELECT order_id FROM vicmap_audit.order_layers WHERE target_table = %s",
+                (table,),
+            ),
+        )
+
+    def test_a_row_inserted_after_listing_is_changed_since_shown(self):
+        pid = os.getpid()
+        table = f"livetest_ad_{pid}"
+        superuser, policy, password, loader, schema = self._arrange([table])
+        self._create_point_table(superuser, schema, table, loader)
+        shown = self._listed(policy, password, table)
+        with superuser.cursor() as cursor:
+            cursor.execute(
+                f'INSERT INTO "{schema}"."{table}" (name, geom) '
+                "VALUES ('late', ST_SetSRID(ST_MakePoint(9, 9), 7899))"
+            )
+
+        result = audit.adopt_table(
+            policy, password, shown=shown, order_id=f"LAD{pid}", suggested_order_id=None
+        )
+
+        self.assertEqual(audit.AdoptionOutcome.CHANGED_SINCE_SHOWN, result.outcome)
+        self._assert_nothing_written(superuser, table)
+
+    def test_a_dropped_table_is_changed_since_shown(self):
+        pid = os.getpid()
+        table = f"livetest_ad_{pid}"
+        superuser, policy, password, loader, schema = self._arrange([table])
+        self._create_point_table(superuser, schema, table, loader)
+        shown = self._listed(policy, password, table)
+        with superuser.cursor() as cursor:
+            cursor.execute(f'DROP TABLE "{schema}"."{table}"')
+
+        result = audit.adopt_table(
+            policy, password, shown=shown, order_id=f"LAD{pid}", suggested_order_id=None
+        )
+
+        self.assertEqual(audit.AdoptionOutcome.CHANGED_SINCE_SHOWN, result.outcome)
+        self._assert_nothing_written(superuser, table)
+
+    def test_a_dropped_and_recreated_identical_table_is_changed_since_shown(self):
+        pid = os.getpid()
+        table = f"livetest_ad_{pid}"
+        superuser, policy, password, loader, schema = self._arrange([table])
+        self._create_point_table(superuser, schema, table, loader)
+        shown = self._listed(policy, password, table)
+        with superuser.cursor() as cursor:
+            cursor.execute(f'DROP TABLE "{schema}"."{table}"')
+        self._create_point_table(superuser, schema, table, loader)
+        recreated = self._listed(policy, password, table)
+        self.assertEqual(shown.row_count, recreated.row_count)
+        self.assertEqual(shown.schema_digest, recreated.schema_digest)
+        self.assertNotEqual(shown.table_oid, recreated.table_oid)
+
+        result = audit.adopt_table(
+            policy, password, shown=shown, order_id=f"LAD{pid}", suggested_order_id=None
+        )
+
+        self.assertEqual(audit.AdoptionOutcome.CHANGED_SINCE_SHOWN, result.outcome)
+        self._assert_nothing_written(superuser, table)
+
+    def test_a_table_the_loader_does_not_own_is_privilege_denied(self):
+        pid = os.getpid()
+        table = f"livetest_adsu_{pid}"
+        superuser, policy, password, loader, schema = self._arrange([table])
+        self._create_point_table(superuser, schema, table, loader, owner="superuser")
+        with superuser.cursor() as cursor:
+            cursor.execute(f'GRANT SELECT ON "{schema}"."{table}" TO "{loader}"')
+        shown = self._listed(policy, password, table)
+
+        with self.assertRaises(audit.PrivilegeDenied) as caught:
+            audit.adopt_table(
+                policy, password, shown=shown, order_id=f"LAD{pid}", suggested_order_id=None
+            )
+
+        self.assertEqual("db_audit_privilege_denied", str(caught.exception))
+        self._assert_nothing_written(superuser, table)
 
 
 if __name__ == "__main__":
