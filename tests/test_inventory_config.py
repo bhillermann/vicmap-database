@@ -77,6 +77,9 @@ class SharedConfigRegressionTest(_ConfigCase):
         self.assertEqual(15, inventory.link_retention_days)
         self.assertEqual("reports", inventory.report_root.name)
         self.assertEqual(REPO_ROOT.resolve(), inventory.report_root.parent)
+        # Review WR-06: the inventory carries the same [download] URL policy.
+        self.assertEqual(mailbox.allowed_hosts, inventory.allowed_hosts)
+        self.assertEqual(mailbox.allowed_url_prefixes, inventory.allowed_url_prefixes)
 
     def test_removing_inventory_block_leaves_v01_loaders_unchanged(self):
         path = self.write(SHIPPED)
@@ -177,6 +180,10 @@ class InventoryConfigValidationTest(_ConfigCase):
             expiry_margin_seconds=3600,
             report_root=self.root.resolve() / "reports",
             link_retention_days=7,
+            allowed_hosts=("s3.ap-southeast-2.amazonaws.com",),
+            allowed_url_prefixes=(
+                "https://s3.ap-southeast-2.amazonaws.com/cl-isd-prd-datashare-s3-delivery/",
+            ),
         )
         values.update(overrides)
         return InventoryRunConfig(**values)
@@ -193,6 +200,17 @@ class InventoryConfigValidationTest(_ConfigCase):
             "margin above ceiling": {"expiry_margin_seconds": 604801},
             "non-Inbox folder": {"folder": "Archive"},
             "no senders": {"allowed_senders": ()},
+            "no allowed hosts": {"allowed_hosts": ()},
+            "no url prefixes": {"allowed_url_prefixes": ()},
+            "http url prefix": {
+                "allowed_url_prefixes": (
+                    "http://s3.ap-southeast-2.amazonaws.com/cl-isd-prd-datashare-s3-delivery/",
+                )
+            },
+            "prefix host not allowed": {
+                "allowed_url_prefixes": ("https://other.example/cl-isd-prd-datashare-s3-delivery/",)
+            },
+            "uppercase host": {"allowed_hosts": ("S3.ap-southeast-2.amazonaws.com",)},
         }
         for label, overrides in cases.items():
             with self.subTest(case=label):

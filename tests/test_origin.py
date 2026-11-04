@@ -724,6 +724,10 @@ class TrustedAuthservPolicyTest(unittest.TestCase):
             allow_order_id_mismatch=False,
             expiry_margin=timedelta(0),
             link_retention=timedelta(days=7),
+            allowed_hosts=("s3.ap-southeast-2.amazonaws.com",),
+            allowed_url_prefixes=(
+                "https://s3.ap-southeast-2.amazonaws.com/cl-isd-prd-datashare-s3-delivery/",
+            ),
         )
         for policy in (origin, candidate, inventory):
             with self.subTest(policy=type(policy).__name__):

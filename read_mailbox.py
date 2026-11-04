@@ -199,6 +199,10 @@ class InventoryRunConfig:
     expiry_margin_seconds: int
     report_root: Path
     link_retention_days: int
+    # Review WR-06: the shared [download] policy, so a ready link is only
+    # ever called downloadable when download.py would accept it.
+    allowed_hosts: tuple[str, ...]
+    allowed_url_prefixes: tuple[str, ...]
     trusted_authserv_ids: tuple[str, ...] = DEFAULT_TRUSTED_AUTHSERV_IDS
 
 
@@ -342,6 +346,41 @@ def _validate_trusted_authserv_ids(value: object) -> None:
         raise AcquisitionFailure("config_invalid")
 
 
+def _validate_download_targets(
+    allowed_hosts: object, allowed_url_prefixes: object
+) -> None:
+    """The ``[download]`` host and URL-prefix rules, shared by v0.1 and inventory."""
+
+    if not isinstance(allowed_hosts, tuple) or not allowed_hosts:
+        raise AcquisitionFailure("config_invalid")
+    for host in allowed_hosts:
+        if (
+            not isinstance(host, str)
+            or host != host.casefold()
+            or host.endswith(".")
+            or _HOSTNAME.fullmatch(host) is None
+        ):
+            raise AcquisitionFailure("config_invalid")
+    if len(set(allowed_hosts)) != len(allowed_hosts):
+        raise AcquisitionFailure("config_invalid")
+
+    if not isinstance(allowed_url_prefixes, tuple) or not allowed_url_prefixes:
+        raise AcquisitionFailure("config_invalid")
+    allowed_host_set = set(allowed_hosts)
+    normalized_prefixes = []
+    for prefix in allowed_url_prefixes:
+        try:
+            normalized = _normalize_url_prefix(prefix)
+        except ValueError:
+            raise AcquisitionFailure("config_invalid") from None
+        prefix_host = urlsplit(normalized).hostname
+        if prefix_host is None or prefix_host not in allowed_host_set:
+            raise AcquisitionFailure("config_invalid")
+        normalized_prefixes.append(normalized)
+    if len(set(normalized_prefixes)) != len(normalized_prefixes):
+        raise AcquisitionFailure("config_invalid")
+
+
 def validate_acquisition_policy(config: AcquisitionConfig) -> None:
     """The one configuration contract enforced identically by every entry point.
 
@@ -380,37 +419,7 @@ def validate_acquisition_policy(config: AcquisitionConfig) -> None:
     if len(set(config.allowed_order_ids)) != len(config.allowed_order_ids):
         raise AcquisitionFailure("config_invalid")
 
-    if not isinstance(config.allowed_hosts, tuple) or not config.allowed_hosts:
-        raise AcquisitionFailure("config_invalid")
-    for host in config.allowed_hosts:
-        if (
-            not isinstance(host, str)
-            or host != host.casefold()
-            or host.endswith(".")
-            or _HOSTNAME.fullmatch(host) is None
-        ):
-            raise AcquisitionFailure("config_invalid")
-    if len(set(config.allowed_hosts)) != len(config.allowed_hosts):
-        raise AcquisitionFailure("config_invalid")
-
-    if (
-        not isinstance(config.allowed_url_prefixes, tuple)
-        or not config.allowed_url_prefixes
-    ):
-        raise AcquisitionFailure("config_invalid")
-    allowed_host_set = set(config.allowed_hosts)
-    normalized_prefixes = []
-    for prefix in config.allowed_url_prefixes:
-        try:
-            normalized = _normalize_url_prefix(prefix)
-        except ValueError:
-            raise AcquisitionFailure("config_invalid") from None
-        prefix_host = urlsplit(normalized).hostname
-        if prefix_host is None or prefix_host not in allowed_host_set:
-            raise AcquisitionFailure("config_invalid")
-        normalized_prefixes.append(normalized)
-    if len(set(normalized_prefixes)) != len(normalized_prefixes):
-        raise AcquisitionFailure("config_invalid")
+    _validate_download_targets(config.allowed_hosts, config.allowed_url_prefixes)
 
     if (
         not isinstance(config.required_authentication_results, tuple)
@@ -619,6 +628,7 @@ def validate_inventory_policy(config: InventoryRunConfig) -> None:
     ):
         raise AcquisitionFailure("config_invalid")
     _validate_trusted_authserv_ids(config.trusted_authserv_ids)
+    _validate_download_targets(config.allowed_hosts, config.allowed_url_prefixes)
 
     if not isinstance(config.allow_order_id_mismatch, bool):
         raise AcquisitionFailure("config_invalid")
@@ -1162,6 +1172,8 @@ def load_inventory_config(path: Path) -> InventoryRunConfig:
             link_retention_days=_bounded_integer(
                 inventory["link_retention_days"], *_LINK_RETENTION_DAYS_BOUNDS
             ),
+            allowed_hosts=acquisition_config.allowed_hosts,
+            allowed_url_prefixes=acquisition_config.allowed_url_prefixes,
             trusted_authserv_ids=acquisition_config.trusted_authserv_ids,
         )
         validate_inventory_policy(config)

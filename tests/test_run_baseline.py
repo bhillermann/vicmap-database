@@ -46,6 +46,10 @@ AUTH_RESULTS_DKIM_FAIL = AUTH_RESULTS_PASS.replace("dkim=pass", "dkim=fail")
 REFERENCE_TIME = datetime(2026, 9, 30, 5, 0, tzinfo=timezone.utc)
 READY_SUBJECT = "Your DataShare Order {order_id} is ready to download"
 SIGNATURE = "ab" * 32
+ALLOWED_HOSTS = ("s3.ap-southeast-2.amazonaws.com",)
+ALLOWED_URL_PREFIXES = (
+    "https://s3.ap-southeast-2.amazonaws.com/cl-isd-prd-datashare-s3-delivery/",
+)
 
 
 def _config_text(*, lookback_days: int = 15, allowed_order_ids: str = '["OK0VUZ"]') -> str:
@@ -483,6 +487,8 @@ class AgeBasedExpiryEndToEndTest(unittest.TestCase):
             allow_order_id_mismatch=False,
             expiry_margin=timedelta(hours=1),
             link_retention=timedelta(days=10),
+            allowed_hosts=ALLOWED_HOSTS,
+            allowed_url_prefixes=ALLOWED_URL_PREFIXES,
         )
         graph = _FakeGraph(
             [
@@ -506,6 +512,8 @@ class AgeBasedExpiryEndToEndTest(unittest.TestCase):
                     allow_order_id_mismatch=False,
                     expiry_margin=timedelta(hours=1),
                     link_retention=retention,
+                    allowed_hosts=ALLOWED_HOSTS,
+                    allowed_url_prefixes=ALLOWED_URL_PREFIXES,
                 )
                 with self.assertRaises(ValueError):
                     inventory.run_inventory(
@@ -977,6 +985,7 @@ _INVENTORY_PATHS = (
     "vicmap_acquire/report.py",
     "vicmap_acquire/subjects.py",
     "vicmap_acquire/expiry.py",
+    "vicmap_acquire/url_policy.py",
 )
 
 

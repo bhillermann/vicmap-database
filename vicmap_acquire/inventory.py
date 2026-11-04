@@ -43,6 +43,11 @@ from vicmap_acquire.origin import (
     verify_authenticated_origin,
 )
 from vicmap_acquire.graph import GraphScanFailed
+from vicmap_acquire.url_policy import (
+    allowed_https_target,
+    normalize_allowed_host,
+    normalize_url_prefix,
+)
 from vicmap_acquire.subjects import (
     MessageKind,
     classify_subject,
@@ -74,6 +79,8 @@ class InventoryNote(str, Enum):
     ORDER_ID_MISMATCH = "order_id_mismatch"
     LINK_EXPIRY_UNPARSEABLE = "link_expiry_unparseable"
     EARLIER_ORDER_ISSUE = "earlier_order_issue"
+    # Review WR-06: the link fails the [download] host/prefix/https policy.
+    LINK_NOT_ALLOWLISTED = "link_not_allowlisted"
 
 
 class OperatorAction(str, Enum):
@@ -90,6 +97,10 @@ class InventoryPolicy:
     allow_order_id_mismatch: bool
     expiry_margin: timedelta
     link_retention: timedelta
+    # Review WR-06: the same [download] policy download.py enforces. A ready
+    # link outside it is unusable (a D-97 anomaly), never downloadable.
+    allowed_hosts: tuple[str, ...]
+    allowed_url_prefixes: tuple[str, ...]
     trusted_authserv_ids: tuple[str, ...] = DEFAULT_TRUSTED_AUTHSERV_IDS
 
 
@@ -184,8 +195,9 @@ def run_inventory(
 ) -> InventoryResult:
     """Scan the whole Inbox once and classify every trusted order.
 
-    Raises ``ValueError`` unless ``reference_time`` is timezone-aware and
-    ``policy.link_retention`` is a positive ``timedelta`` (D-107). Any
+    Raises ``ValueError`` unless ``reference_time`` is timezone-aware,
+    ``policy.link_retention`` is a positive ``timedelta`` (D-107), and the
+    download host/prefix policy is non-empty and valid (WR-06). Any
     ``GraphFailure`` from ``graph.iter_message_metadata``/
     ``graph.get_message_mime`` is never caught here -- it propagates to
     abort the whole run (D-102). ``OriginUnauthenticated`` and malformed
@@ -200,6 +212,7 @@ def run_inventory(
         raise ValueError("reference_time must be timezone-aware")
     if not isinstance(policy.link_retention, timedelta) or policy.link_retention <= timedelta(0):
         raise ValueError("link_retention must be a positive timedelta")
+    url_policy = _normalized_url_policy(policy)
 
     allowed_senders_cf = {sender.strip().casefold() for sender in policy.allowed_senders}
     origin_policy = OriginPolicy(
@@ -296,7 +309,12 @@ def run_inventory(
         elif match.kind == MessageKind.READY:
             accumulator.ready.append(
                 _classify_ready(
-                    mime, message_ref, match.order_id, policy, accumulator.notes
+                    mime,
+                    message_ref,
+                    match.order_id,
+                    policy,
+                    url_policy,
+                    accumulator.notes,
                 )
             )
 
@@ -324,6 +342,22 @@ def run_inventory(
     )
 
 
+def _normalized_url_policy(
+    policy: InventoryPolicy,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Normalize the download URL policy exactly as ``DownloadPolicy`` does."""
+
+    hosts = policy.allowed_hosts
+    prefixes = policy.allowed_url_prefixes
+    if not isinstance(hosts, tuple) or not hosts:
+        raise ValueError("allowed_hosts must be a non-empty tuple")
+    if not isinstance(prefixes, tuple) or not prefixes:
+        raise ValueError("allowed_url_prefixes must be a non-empty tuple")
+    normalized_hosts = tuple(normalize_allowed_host(host) for host in hosts)
+    normalized_prefixes = tuple(normalize_url_prefix(prefix) for prefix in prefixes)
+    return normalized_hosts, normalized_prefixes
+
+
 class _ReadyEntry(NamedTuple):
     message: MessageRef
     usable: bool
@@ -346,14 +380,17 @@ def _classify_ready(
     message_ref: MessageRef,
     order_id: str,
     policy: InventoryPolicy,
+    url_policy: tuple[tuple[str, ...], tuple[str, ...]],
     order_notes: list[MessageNote],
 ) -> _ReadyEntry:
     """Judge one authenticated ready message (D-97, D-99, D-107, D-108).
 
     A message is unusable, never fatal, when it has no link, several links, an
-    unreadable body, or (with the shared mismatch flag off) a filename that
-    names another order. A Safe Links wrapper has no ``Order_<ID>.zip`` path,
-    so it falls into the zero-link case and is never unwrapped (D-108).
+    unreadable body, a link the ``[download]`` policy would refuse (https,
+    allowed host, allowed prefix -- review WR-06), or (with the shared
+    mismatch flag off) a filename that names another order. A Safe Links
+    wrapper has no ``Order_<ID>.zip`` path, so it falls into the zero-link
+    case and is never unwrapped (D-108).
     """
 
     try:
@@ -364,6 +401,9 @@ def _classify_ready(
         return _ReadyEntry(message_ref, False, InventoryNote.CANDIDATE_AMBIGUOUS, None)
 
     url, filename_order_id = links[0]
+    allowed_hosts, allowed_url_prefixes = url_policy
+    if allowed_https_target(url, allowed_hosts, allowed_url_prefixes) is None:
+        return _ReadyEntry(message_ref, False, InventoryNote.LINK_NOT_ALLOWLISTED, None)
     if filename_order_id != order_id:
         if not policy.allow_order_id_mismatch:
             return _ReadyEntry(message_ref, False, InventoryNote.ORDER_ID_MISMATCH, None)

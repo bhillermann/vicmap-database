@@ -54,6 +54,11 @@ BESTGUESS_AUTH = TRUSTED_AUTH.replace("dmarc=pass", "dmarc=bestguesspass")
 OTHER_AUTHSERV_AUTH = "evil.example.net 1; " + _BODY
 
 REFERENCE_TIME = datetime(2026, 11, 4, 0, 0, tzinfo=timezone.utc)
+# The shipped [download] policy, re-declared (WR-06).
+ALLOWED_HOSTS = ("s3.ap-southeast-2.amazonaws.com",)
+ALLOWED_URL_PREFIXES = (
+    "https://s3.ap-southeast-2.amazonaws.com/cl-isd-prd-datashare-s3-delivery/",
+)
 MARGIN = timedelta(hours=1)
 RETENTION = timedelta(days=7)
 T0 = datetime(2026, 11, 2, 0, 0, tzinfo=timezone.utc)
@@ -196,6 +201,8 @@ def policy(**overrides) -> InventoryPolicy:
         allow_order_id_mismatch=False,
         expiry_margin=MARGIN,
         link_retention=RETENTION,
+        allowed_hosts=ALLOWED_HOSTS,
+        allowed_url_prefixes=ALLOWED_URL_PREFIXES,
     )
     values.update(overrides)
     return InventoryPolicy(**values)
@@ -310,6 +317,67 @@ class ScanDispositionTest(unittest.TestCase):
         )
         self.assertEqual((), result.orders)
         self.assertEqual(2, len(result.informational))
+
+
+class DownloadPolicyLinkTest(unittest.TestCase):
+    """Review WR-06: downloadable only for a link download.py would accept."""
+
+    def test_the_review_example_is_an_anomaly_not_downloadable(self):
+        result, _ = scan(
+            [ready("r-1", "AAA111", at(1), url="http://other.example/Order_AAA111.zip")]
+        )
+        (order,) = result.orders
+        self.assertEqual(OrderStatus.NO_READY_NOTIFICATION, order.status)
+        self.assertEqual(
+            (MessageNote(InventoryNote.LINK_NOT_ALLOWLISTED, ref("r-1", at(1))),),
+            order.anomalies,
+        )
+
+    def test_an_allowlisted_link_stays_downloadable_including_an_explicit_443(self):
+        for url in (
+            _unsigned_url("AAA111"),
+            "https://s3.ap-southeast-2.amazonaws.com:443" + _S3_PATH,
+            "HTTPS://S3.AP-SOUTHEAST-2.AMAZONAWS.COM" + _S3_PATH,
+        ):
+            with self.subTest(url=url):
+                result, _ = scan([ready("r-1", "AAA111", at(1), url=url)])
+                (order,) = result.orders
+                self.assertEqual(OrderStatus.DOWNLOADABLE, order.status)
+                self.assertEqual((), order.anomalies)
+
+    def test_the_policy_comes_from_the_inventory_policy_not_a_constant(self):
+        other_policy = dict(
+            allowed_hosts=("downloads.example.net",),
+            allowed_url_prefixes=("https://downloads.example.net/orders/",),
+        )
+        result, _ = scan([ready("r-1", "AAA111", at(1))], **other_policy)
+        self.assertEqual(OrderStatus.NO_READY_NOTIFICATION, result.orders[0].status)
+        result, _ = scan(
+            [
+                ready(
+                    "r-1",
+                    "AAA111",
+                    at(1),
+                    url="https://downloads.example.net/orders/x/Order_AAA111.zip",
+                )
+            ],
+            **other_policy,
+        )
+        self.assertEqual(OrderStatus.DOWNLOADABLE, result.orders[0].status)
+
+    def test_a_missing_or_invalid_download_policy_is_refused_before_the_scan(self):
+        for overrides in (
+            {"allowed_hosts": ()},
+            {"allowed_url_prefixes": ()},
+            {"allowed_hosts": ["s3.ap-southeast-2.amazonaws.com"]},
+            {"allowed_url_prefixes": ("http://s3.ap-southeast-2.amazonaws.com/x/",)},
+            {"allowed_url_prefixes": ("https://s3.ap-southeast-2.amazonaws.com/",)},
+        ):
+            with self.subTest(overrides=overrides):
+                graph = FakeGraph(three_trusted_orders())
+                with self.assertRaises(ValueError):
+                    run_inventory(graph, policy(**overrides), reference_time=REFERENCE_TIME)
+                self.assertEqual([], graph.calls)
 
 
 def required_actions_all(result: InventoryResult):
@@ -789,6 +857,24 @@ class ClassificationRulesTest(unittest.TestCase):
         )
 
 
+_S3_PATH = "/cl-isd-prd-datashare-s3-delivery/test/Order_AAA111.zip"
+_OFF_POLICY_LINKS = {
+    "http_scheme": "http://s3.ap-southeast-2.amazonaws.com" + _S3_PATH,
+    "other_host": "https://other.example" + _S3_PATH,
+    "outside_prefix": "https://s3.ap-southeast-2.amazonaws.com/other-bucket/Order_AAA111.zip",
+    "non_443_port": "https://s3.ap-southeast-2.amazonaws.com:8443" + _S3_PATH,
+    "userinfo": "https://user@s3.ap-southeast-2.amazonaws.com" + _S3_PATH,
+    "lookalike_host": "https://s3.ap-southeast-2.amazonaws.com.evil.example" + _S3_PATH,
+}
+_DEFECTS = (
+    "zero_links",
+    "two_links",
+    "unparseable_body",
+    "order_id_mismatch",
+    "safe_links",
+) + tuple(_OFF_POLICY_LINKS)
+
+
 class ReadyAnomalyFallbackTest(unittest.TestCase):
     OLD = at(10)
     NEW = at(20)
@@ -835,16 +921,16 @@ class ReadyAnomalyFallbackTest(unittest.TestCase):
                 ),
                 InventoryNote.CANDIDATE_AMBIGUOUS,
             )
+        if kind in _OFF_POLICY_LINKS:
+            # Review WR-06: a link the [download] policy would refuse.
+            return (
+                ready("r-new", "AAA111", self.NEW, url=_OFF_POLICY_LINKS[kind]),
+                InventoryNote.LINK_NOT_ALLOWLISTED,
+            )
         raise AssertionError(kind)
 
     def test_each_defect_in_the_newest_message_falls_back_visibly(self):
-        for kind in (
-            "zero_links",
-            "two_links",
-            "unparseable_body",
-            "order_id_mismatch",
-            "safe_links",
-        ):
+        for kind in _DEFECTS:
             with self.subTest(defect=kind):
                 defective, note = self._defective(kind)
                 result, _ = scan([ready("r-old", "AAA111", self.OLD), defective])
@@ -865,13 +951,7 @@ class ReadyAnomalyFallbackTest(unittest.TestCase):
                 )
 
     def test_every_ready_message_unusable_is_no_ready_notification_with_a_review_action(self):
-        for kind in (
-            "zero_links",
-            "two_links",
-            "unparseable_body",
-            "order_id_mismatch",
-            "safe_links",
-        ):
+        for kind in _DEFECTS:
             with self.subTest(defect=kind):
                 defective, note = self._defective(kind)
                 result, _ = scan([defective])

@@ -15,6 +15,12 @@ from urllib.parse import SplitResult, unquote, urljoin, urlsplit
 
 import requests
 
+from vicmap_acquire.url_policy import (
+    allowed_https_target,
+    normalize_allowed_host,
+    normalize_url_prefix,
+)
+
 
 _REDIRECTS = frozenset({301, 302, 303, 307, 308})
 _NO_PROGRESS: Callable[[dict[str, object]], None] = lambda event: None
@@ -83,71 +89,10 @@ def _positive_integer(value: object) -> int:
     return value
 
 
-def _normalize_url_prefix(value: object) -> str:
-    """Validate and normalize one exact HTTPS URL prefix.
-
-    Requires an exact ``https://`` scheme, no userinfo, no query, no
-    fragment, no control characters, no whitespace, a hostname that is a
-    valid exact hostname by the ``_normalize_allowed_host`` rules, and a
-    path that starts with ``/``, contains at least one non-empty segment,
-    and ends with ``/``. Returns the value with scheme and authority
-    casefolded and the path left byte-exact.
-    """
-
-    if (
-        not isinstance(value, str)
-        or not value
-        or value != value.strip()
-        or any(ord(character) < 32 for character in value)
-        or any(character.isspace() for character in value)
-    ):
-        raise ValueError("allowed_url_prefixes entries must be safe scalar strings")
-    if value[:8].casefold() != "https://":
-        raise ValueError("allowed_url_prefixes entries must use https")
-
-    parsed = urlsplit(value)
-    if (
-        parsed.scheme.casefold() != "https"
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise ValueError(
-            "allowed_url_prefixes entries must be a bare https authority and path"
-        )
-
-    hostname = parsed.hostname
-    if hostname is None or parsed.netloc.casefold() != hostname.casefold():
-        raise ValueError(
-            "allowed_url_prefixes entries must name an exact host with no port"
-        )
-    normalized_host = _normalize_allowed_host(hostname)
-
-    path = parsed.path
-    segments = [segment for segment in path.split("/") if segment]
-    if not path.startswith("/") or not path.endswith("/") or not segments:
-        raise ValueError(
-            "allowed_url_prefixes path must be a non-root directory prefix"
-        )
-
-    return f"https://{normalized_host}{path}"
-
-
-def _normalize_allowed_host(value: object) -> str:
-    if not isinstance(value, str) or not value or value != value.strip():
-        raise ValueError("allowed hosts must be exact hostnames")
-    normalized = value.casefold()
-    if (
-        normalized.endswith(".")
-        or any(character in normalized for character in "/\\@:#?[]")
-        or any(character.isspace() or ord(character) < 32 for character in normalized)
-    ):
-        raise ValueError("allowed hosts must be exact hostnames")
-    parsed = urlsplit(f"https://{normalized}/")
-    if parsed.hostname != normalized or parsed.netloc != normalized:
-        raise ValueError("allowed hosts must be exact hostnames")
-    return normalized
+# The URL rules live in the pure url_policy module so the inventory applies the
+# identical policy without importing this module (review WR-06, INV-06).
+_normalize_url_prefix = normalize_url_prefix
+_normalize_allowed_host = normalize_allowed_host
 
 
 @dataclass(frozen=True)
@@ -246,43 +191,9 @@ def validate_https_target(
 ) -> SplitResult:
     """Validate a target completely before transport connects to it."""
 
-    try:
-        if (
-            not isinstance(url, str)
-            or not url
-            or url != url.strip()
-            or any(ord(character) < 32 for character in url)
-        ):
-            raise ValueError
-        target = urlsplit(url)
-        port = target.port
-        hostname = target.hostname
-    except (TypeError, ValueError):
-        raise DownloadUrlRejected() from None
-
-    allowed = {host.casefold() for host in allowed_hosts}
-    authority = target.netloc.casefold()
-    normalized_hostname = hostname.casefold() if hostname else ""
-    permitted_authorities = {normalized_hostname, f"{normalized_hostname}:443"}
-    if (
-        target.scheme.casefold() != "https"
-        or not hostname
-        or normalized_hostname not in allowed
-        or target.username is not None
-        or target.password is not None
-        or port not in (None, 443)
-        or authority not in permitted_authorities
-        or not target.path.startswith("/")
-        or bool(target.fragment)
-    ):
+    target = allowed_https_target(url, allowed_hosts, allowed_url_prefixes)
+    if target is None:
         raise DownloadUrlRejected()
-
-    normalized_target = f"{target.scheme.casefold()}://{normalized_hostname}{target.path}"
-    if not any(
-        normalized_target.startswith(prefix) for prefix in allowed_url_prefixes
-    ):
-        raise DownloadUrlRejected()
-
     return target
 
 

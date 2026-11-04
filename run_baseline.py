@@ -87,6 +87,8 @@ def run_inventory_only(
         allow_order_id_mismatch=config.allow_order_id_mismatch,
         expiry_margin=timedelta(seconds=config.expiry_margin_seconds),
         link_retention=timedelta(days=config.link_retention_days),
+        allowed_hosts=config.allowed_hosts,
+        allowed_url_prefixes=config.allowed_url_prefixes,
         trusted_authserv_ids=config.trusted_authserv_ids,
     )
     result = run_inventory(graph, policy, reference_time=reference_time)
