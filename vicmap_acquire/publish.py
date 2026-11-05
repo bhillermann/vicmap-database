@@ -64,7 +64,28 @@ gate, classification, or ``read_layer_validations``) gives
 classification outcome gives ``pub_generation_superseded`` or
 ``pub_generation_ambiguous`` (D-87); ``assemble_summary``/``write_summary``
 give ``pub_summary_failed`` (D-91); ``verify_reader_access`` keeps its own
-``db_reader_verify`` codes, unaffected.
+``db_reader_verify`` codes, unaffected. Ownership (D-123/D-125, below) adds
+two: ``pub_target_unowned`` and ``pub_target_owned_by_other_order``, both
+raised from inside the promotion transaction after a rollback, and neither
+ever ``pub_promotion_failed``.
+
+D-123/D-124/D-125 (Phase 7): every target table has at most one owning order
+(``vicmap_audit.order_layers``). Right after ``SELECT version()`` and before
+any DDL for any layer, the promotion transaction calls
+``audit.claim_targets`` for all of the order's targets. A target that is live
+but unowned refuses the whole order (``TargetUnowned``: adopt it first); a
+target owned by a different order hard-stops it (``TargetOwnedByOtherOrder``,
+naming the owner); a target this order already owns proceeds and writes
+nothing; a target that does not exist yet is claimed by an ``order_layers``
+row. The claim runs on the same cursor and commits at the same commit as the
+DDL and the D-81 markers, so a rollback un-claims and the owner row's
+``claimed_at`` equals the marker's ``published_at``. This guard sits in the
+one shared promotion path, so ``publish_order.py`` (a deliberate D-124
+amendment of D-99) and Phase 9's batch both get it. ``RESUME`` never enters
+the promotion transaction, so it never claims and never checks ownership:
+ownership was recorded at the first promotion. A marker written before this
+guard existed would resume without an owner row; none exists
+(``publication`` had 0 rows at planning).
 """
 
 from __future__ import annotations
@@ -81,7 +102,7 @@ import psycopg
 from psycopg import sql
 from psycopg import errors as pg_errors
 
-from vicmap_acquire import download, evidence, staging
+from vicmap_acquire import audit, download, evidence, staging
 from vicmap_acquire.evidence import SuccessEvent
 from vicmap_acquire.manifest import ImportManifest
 from vicmap_acquire.staging import AuditPrivilegeDenied
@@ -323,6 +344,50 @@ class PublicationAmbiguous(PublishFailure):
     DDL; the fail-closed outcome issues no ``DROP`` and no DDL."""
 
     code = "pub_generation_ambiguous"
+
+
+class TargetUnowned(PublishFailure):
+    """D-123: a target table already exists live and no order owns it (a
+    legacy table, published before ownership was tracked). Refused inside
+    the promotion transaction before any DDL for any layer, then rolled
+    back: the live table, its OID and its rows are untouched. The operator
+    adopts the table first (``adopt_tables.py``), then re-runs.
+    ``owner_order_id`` is always ``None``."""
+
+    code = "pub_target_unowned"
+
+    def __init__(self, *, target_table: str, owner_order_id: str | None = None) -> None:
+        self.target_table = evidence._require_target_table(target_table)
+        if owner_order_id is not None:
+            raise ValueError("an unowned target has no owner")
+        self.owner_order_id = None
+        super().__init__()
+
+
+class TargetOwnedByOtherOrder(PublishFailure):
+    """D-125: a target table is owned by a different order. The order is
+    hard-stopped before any DDL for any layer, and the failure names both
+    orders: this one on the failure line, the owner here."""
+
+    code = "pub_target_owned_by_other_order"
+
+    def __init__(self, *, target_table: str, owner_order_id: str) -> None:
+        self.target_table = evidence._require_target_table(target_table)
+        self.owner_order_id = evidence._require_order_id(owner_order_id)
+        super().__init__()
+
+
+def _ownership_failure(refusal: "audit.OwnershipRefused") -> PublishFailure:
+    """Map the audit module's refusal onto this module's closed hierarchy, so
+    ``publish_order.py``'s existing ``except publish.PublishFailure`` catches
+    it unchanged. Never ``PromotionFailed``: an ownership refusal is not a
+    promotion failure, and the D-92 raiser set stays pinned."""
+
+    if refusal.decision is audit.OwnershipDecision.UNOWNED_LIVE:
+        return TargetUnowned(target_table=refusal.target_table)
+    return TargetOwnedByOtherOrder(
+        target_table=refusal.target_table, owner_order_id=refusal.owner_order_id
+    )
 
 
 class PublicationSuperseded(PublishFailure):
@@ -619,6 +684,15 @@ def classify_publication_state(
     the promotion transaction. ``RESUME`` and every fail-closed verdict never
     run this check.
 
+    Research Open Question 4 (Phase 7): the same single statement also
+    requires ``vicmap_audit.order_layers`` to exist (via ``to_regclass``) and
+    the loader to hold SELECT and INSERT on it, because the promotion
+    transaction claims ownership there before any DDL. An unprovisioned or
+    ungranted ``order_layers`` therefore fails closed here as
+    ``db_audit_privilege_denied`` (with the provisioning hint) rather than as
+    a vague ``pub_promotion_failed``. A NULL regclass gives NULL privileges,
+    which ``coalesce`` turns into false, so the absent table never raises.
+
     On a ``SUPERSEDED`` verdict this raises ``PublicationSuperseded``
     directly, and on an ``AMBIGUOUS`` verdict it raises
     ``PublicationAmbiguous`` directly -- both after this function's own
@@ -679,9 +753,19 @@ def classify_publication_state(
 
             if verdict == PublicationVerdict.PROMOTE:
                 marker_relation = f"{AUDIT_SCHEMA}.{PUBLICATION_TABLE}"
+                ownership_relation = f"{AUDIT_SCHEMA}.{audit.ORDER_LAYERS_TABLE}"
+                # One statement (Research Open Question 4): INSERT on the
+                # marker table, and SELECT + INSERT on order_layers. The
+                # to_regclass guard makes an unprovisioned order_layers a
+                # NULL regclass, so the coalesce gives false instead of
+                # raising UndefinedTable (measured at planning).
                 cursor.execute(
-                    "SELECT has_table_privilege(current_user, %s, 'INSERT')",
-                    (marker_relation,),
+                    "SELECT has_table_privilege(current_user, %s, 'INSERT') "
+                    "AND coalesce("
+                    "has_table_privilege(current_user, to_regclass(%s), 'SELECT') "
+                    "AND has_table_privilege(current_user, to_regclass(%s), 'INSERT'), "
+                    "false)",
+                    (marker_relation, ownership_relation, ownership_relation),
                 )
                 (can_insert,) = cursor.fetchone()
                 if can_insert is not True:
@@ -954,7 +1038,15 @@ def _promote_in_transaction(
     ``promote_or_resume``'s own D-86 classification has already determined
     every layer is freshly staged -- this function issues DDL unconditionally
     for every layer it is given (D-92: ``PromotionFailed`` is raised only
-    from inside this transaction)."""
+    from inside this transaction).
+
+    D-123/D-125: between ``SELECT version()`` and the first layer's DDL,
+    ``audit.claim_targets`` claims every target for ``manifest.order_id`` (in
+    sorted order) or refuses the whole order. A refusal rolls back and raises
+    ``TargetUnowned`` or ``TargetOwnedByOtherOrder`` with no DROP, ALTER,
+    GRANT or marker issued for any layer, even one that sorts before the
+    refused target. A claim shares this transaction with the DDL and the
+    markers, so a rollback for any later reason removes it too."""
 
     connection = _connect(policy, password)
     published: list[str] = []
@@ -963,6 +1055,18 @@ def _promote_in_transaction(
         with connection.cursor() as cursor:
             cursor.execute("SELECT version()")
             (server_version,) = cursor.fetchone()
+            # D-123/D-124/D-125: claim every target, or refuse the whole
+            # order, before any DDL for any layer. The claim shares this one
+            # transaction with the DDL and the D-81 markers, so a rollback
+            # un-claims and a commit records owner and marker together.
+            audit.claim_targets(
+                cursor,
+                order_id=manifest.order_id,
+                run_ts=run_timestamp,
+                manifest_digest=manifest_digest,
+                publish_schema=policy.publish_schema,
+                target_tables=tuple(layer.target_table for layer in manifest.layers),
+            )
             for layer in manifest.layers:
                 target = layer.target_table
                 staging_table = staging.staging_table_name(target, run_timestamp)
@@ -984,6 +1088,9 @@ def _promote_in_transaction(
     except PublishFailure:
         connection.rollback()
         raise
+    except audit.OwnershipRefused as refusal:
+        connection.rollback()
+        raise _ownership_failure(refusal) from None
     except Exception:
         connection.rollback()
         raise PromotionFailed() from None

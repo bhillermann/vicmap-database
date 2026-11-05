@@ -65,14 +65,21 @@ def _publish_policy(**overrides) -> publish.PublishPolicy:
     return publish.PublishPolicy(**kwargs)
 
 
-def _one_layer_manifest(target_table: str = "vmadd_address"):
+_TEST_ORDER_ID = "TESTORDER"
+
+
+def _one_layer_manifest(
+    target_table: str = "vmadd_address", order_id: str = _TEST_ORDER_ID
+):
     """A stand-in manifest carrying only what ``promote_order`` reads --
-    ``.layers`` and each layer's ``.target_table``. A real ``ImportManifest``
-    would work identically; this keeps the offline test independent of the
-    (heavier) discovery/profile machinery ``promote_order`` never touches."""
+    ``.order_id`` (the D-123 ownership claim), ``.layers`` and each layer's
+    ``.target_table``. A real ``ImportManifest`` would work identically; this
+    keeps the offline test independent of the (heavier) discovery/profile
+    machinery ``promote_order`` never touches."""
 
     return types.SimpleNamespace(
-        layers=(types.SimpleNamespace(target_table=target_table),)
+        order_id=order_id,
+        layers=(types.SimpleNamespace(target_table=target_table),),
     )
 
 
@@ -111,6 +118,23 @@ class _FakeCursor:
             self._rows = [("PostgreSQL 18.6 (fake build)",)]
         elif "has_table_privilege" in text:
             self._rows = [(self._connection.insert_privilege,)]
+        elif "INSERT INTO" in text and "order_layers" in text:
+            # D-123 claim: INSERT ... ON CONFLICT DO NOTHING RETURNING order_id.
+            # params are (target, order_id, run_ts, manifest_digest).
+            self._connection.claims.append(tuple(params))
+            self._rows = (
+                [(params[1],)] if self._connection.claim_returns_row else []
+            )
+        elif "order_layers" in text and "pg_class" not in text:
+            # Owner re-read after a lost claim race; params are (target,).
+            owner = self._connection.owner_reread.get(params[0])
+            self._rows = [(owner,)] if owner is not None else []
+        elif "order_layers" in text and "pg_class" in text:
+            # One-snapshot state read; params are (schema, target, target).
+            self._connection.state_reads.append(params[1])
+            self._rows = [
+                self._connection.ownership_state.get(params[1], (None, None))
+            ]
         elif "INSERT INTO" in text and "publication" in text:
             self._rows = list(self._connection.marker_rows)
         elif "staging_validation" in text:
@@ -148,6 +172,9 @@ class _FakeConnection:
         fail_on=None,
         audit_error=None,
         insert_privilege=True,
+        ownership_state=None,
+        claim_returns_row=True,
+        owner_reread=None,
     ):
         self.executed: list[str] = []
         self.executed_params: list = []
@@ -168,6 +195,15 @@ class _FakeConnection:
         # marker table -- answers classify_publication_state's PROMOTE-only
         # has_table_privilege pre-check.
         self.insert_privilege = insert_privilege
+        # D-123: target -> (live_oid, owner) for claim_targets' state read;
+        # an absent target is (None, None) -- no live table, no owner -- so
+        # every pre-Phase-7 promotion fixture claims its target as new.
+        self.ownership_state = ownership_state if ownership_state is not None else {}
+        self.claim_returns_row = claim_returns_row
+        # target -> owner seen by the re-read after a lost claim race.
+        self.owner_reread = owner_reread if owner_reread is not None else {}
+        self.claims: list[tuple] = []
+        self.state_reads: list[str] = []
 
     def cursor(self):
         return _FakeCursor(self)
@@ -431,7 +467,9 @@ class PromotionRollbackCompositionTest(unittest.TestCase):
         connection = _FakeConnection(
             constraint_rows=(_PK_ROW, _NOT_NULL_ROW),
             index_rows=(_GEOM_INDEX_ROW,),
-            fail_on="INSERT INTO",
+            # The marker insert specifically: the D-123 ownership claim is an
+            # earlier INSERT INTO in the same transaction.
+            fail_on='INSERT INTO "vicmap_audit"."publication"',
         )
         with patch.object(
             publish.psycopg, "connect", side_effect=[gate_conn, connection]
@@ -469,6 +507,297 @@ class PromotionRollbackCompositionTest(unittest.TestCase):
                 )
         self.assertEqual(1, connection.rollback_count)
         self.assertEqual(1, connection.commit_count)
+
+
+class OwnershipGuardCompositionTest(unittest.TestCase):
+    """No database. D-123/D-125 composed through ``promote_order`` against the
+    fake promotion connection: the claim runs after ``SELECT version()`` and
+    before any DDL for any layer; an unowned live target or one owned by a
+    different order rolls back with no DDL, no reader grant and no marker; a
+    target this order owns proceeds and writes no ownership row; a new target
+    is claimed; and a lost claim race is decided by the re-read owner."""
+
+    _DDL_MARKERS = ("DROP TABLE", "ALTER TABLE", "ALTER INDEX", "GRANT SELECT")
+
+    def _promote(self, connection, manifest=None, targets=("vmadd_address",)):
+        gate_conn = _FakeConnection(audit_rows=tuple((t, "pass") for t in targets))
+        with patch.object(
+            publish.psycopg, "connect", side_effect=[gate_conn, connection]
+        ):
+            return publish.promote_order(
+                manifest if manifest is not None else _one_layer_manifest(),
+                _publish_policy(),
+                "sentinel-secret",
+                _RUN_TS,
+                "a" * 64,
+            )
+
+    def _connection(self, **overrides):
+        params = dict(
+            constraint_rows=(_PK_ROW, _NOT_NULL_ROW), index_rows=(_GEOM_INDEX_ROW,)
+        )
+        params.update(overrides)
+        return _FakeConnection(**params)
+
+    def _assert_no_ddl_and_no_marker(self, connection):
+        for statement in connection.executed:
+            for marker in self._DDL_MARKERS:
+                self.assertNotIn(marker, statement)
+            self.assertFalse(
+                "INSERT INTO" in statement and '"publication"' in statement,
+                statement,
+            )
+
+    def _claims(self, connection):
+        return [
+            s for s in connection.executed if "INSERT INTO" in s and "order_layers" in s
+        ]
+
+    def _markers(self, connection):
+        return [
+            s
+            for s in connection.executed
+            if "INSERT INTO" in s and '"publication"' in s
+        ]
+
+    def test_unowned_live_target_is_refused_before_any_ddl(self):
+        connection = self._connection(ownership_state={"vmadd_address": (4242, None)})
+        with self.assertRaises(publish.TargetUnowned) as caught:
+            self._promote(connection)
+        self.assertEqual("vmadd_address", caught.exception.target_table)
+        self.assertIsNone(caught.exception.owner_order_id)
+        self.assertEqual("pub_target_unowned", caught.exception.code)
+        self.assertEqual(1, connection.rollback_count)
+        # Only _connect's setup commit ran; the promotion commit did not.
+        self.assertEqual(1, connection.commit_count)
+        self.assertTrue(connection.closed)
+        self._assert_no_ddl_and_no_marker(connection)
+        self.assertEqual([], self._claims(connection))
+
+    def test_target_owned_by_another_order_is_hard_stopped_before_any_ddl(self):
+        connection = self._connection(
+            ownership_state={"vmadd_address": (4242, "OTHER1")}
+        )
+        with self.assertRaises(publish.TargetOwnedByOtherOrder) as caught:
+            self._promote(connection)
+        self.assertEqual("vmadd_address", caught.exception.target_table)
+        self.assertEqual("OTHER1", caught.exception.owner_order_id)
+        self.assertEqual(1, connection.rollback_count)
+        self.assertEqual(1, connection.commit_count)
+        self._assert_no_ddl_and_no_marker(connection)
+        self.assertEqual([], self._claims(connection))
+
+    def test_target_owned_by_this_order_proceeds_without_a_new_ownership_row(self):
+        connection = self._connection(
+            ownership_state={"vmadd_address": (4242, _TEST_ORDER_ID)}
+        )
+        result = self._promote(connection)
+        self.assertEqual(("vmadd_address",), result.published_tables)
+        self.assertEqual([], self._claims(connection))
+        self.assertEqual(1, len(self._markers(connection)))
+        self.assertEqual(2, connection.commit_count)
+        self.assertEqual(0, connection.rollback_count)
+
+    def test_new_target_is_claimed_after_version_and_before_the_first_drop(self):
+        connection = self._connection()
+        self._promote(connection)
+        executed = connection.executed
+        claims = self._claims(connection)
+        self.assertEqual(1, len(claims))
+        version_index = next(i for i, s in enumerate(executed) if "version()" in s)
+        claim_index = executed.index(claims[0])
+        drop_index = next(i for i, s in enumerate(executed) if "DROP TABLE" in s)
+        self.assertLess(version_index, claim_index)
+        self.assertLess(claim_index, drop_index)
+        self.assertEqual(
+            [("vmadd_address", _TEST_ORDER_ID, _RUN_TS, "a" * 64)], connection.claims
+        )
+        self.assertIn("'publish'", claims[0])
+        # The claim and the marker share the one commit.
+        self.assertEqual(2, connection.commit_count)
+
+    def test_refusal_on_a_later_sorted_layer_issues_no_ddl_for_an_earlier_one(self):
+        manifest = types.SimpleNamespace(
+            order_id=_TEST_ORDER_ID,
+            layers=(
+                types.SimpleNamespace(target_table="vmadd_b"),
+                types.SimpleNamespace(target_table="vmadd_a"),
+            ),
+        )
+        connection = self._connection(ownership_state={"vmadd_b": (4242, None)})
+        with self.assertRaises(publish.TargetUnowned) as caught:
+            self._promote(connection, manifest, targets=("vmadd_b", "vmadd_a"))
+        self.assertEqual("vmadd_b", caught.exception.target_table)
+        # Sorted order: vmadd_a is read (and claimed) first, then vmadd_b.
+        self.assertEqual(["vmadd_a", "vmadd_b"], connection.state_reads)
+        self._assert_no_ddl_and_no_marker(connection)
+        self.assertEqual(1, connection.rollback_count)
+        self.assertEqual(1, connection.commit_count)
+
+    def test_lost_claim_race_to_another_order_is_refused(self):
+        connection = self._connection(
+            claim_returns_row=False, owner_reread={"vmadd_address": "OTHER1"}
+        )
+        with self.assertRaises(publish.TargetOwnedByOtherOrder) as caught:
+            self._promote(connection)
+        self.assertEqual("OTHER1", caught.exception.owner_order_id)
+        self._assert_no_ddl_and_no_marker(connection)
+        self.assertEqual(1, connection.rollback_count)
+
+    def test_lost_claim_race_to_this_order_proceeds(self):
+        connection = self._connection(
+            claim_returns_row=False, owner_reread={"vmadd_address": _TEST_ORDER_ID}
+        )
+        result = self._promote(connection)
+        self.assertEqual(("vmadd_address",), result.published_tables)
+        self.assertEqual(1, len(self._markers(connection)))
+        self.assertEqual(0, connection.rollback_count)
+
+    def test_promote_or_resume_reaches_the_same_guard(self):
+        gate_conn = _FakeConnection(audit_rows=(("vmadd_address", "pass"),))
+        classify_conn = _FakeConnection(
+            relation_oids={
+                (
+                    "vicmap_staging",
+                    staging.staging_table_name("vmadd_address", _RUN_TS),
+                ): (111,)
+            }
+        )
+        promote_conn = self._connection(
+            ownership_state={"vmadd_address": (4242, "OTHER1")}
+        )
+        with patch.object(
+            publish.psycopg,
+            "connect",
+            side_effect=[gate_conn, classify_conn, promote_conn],
+        ):
+            with self.assertRaises(publish.TargetOwnedByOtherOrder):
+                publish.promote_or_resume(
+                    _one_layer_manifest(),
+                    _publish_policy(),
+                    "sentinel-secret",
+                    _RUN_TS,
+                    "a" * 64,
+                )
+        self._assert_no_ddl_and_no_marker(promote_conn)
+        self.assertEqual(1, promote_conn.rollback_count)
+
+    def test_failure_text_is_only_the_code(self):
+        unowned = publish.TargetUnowned(target_table="vmadd_address")
+        other = publish.TargetOwnedByOtherOrder(
+            target_table="vmadd_address", owner_order_id="OTHER1"
+        )
+        self.assertEqual("pub_target_unowned", str(unowned))
+        self.assertEqual("pub_target_owned_by_other_order", str(other))
+        for failure in (unowned, other):
+            self.assertIsInstance(failure, publish.PublishFailure)
+            self.assertNotIsInstance(failure, publish.PromotionFailed)
+
+    def test_failure_fields_are_validated(self):
+        with self.assertRaises(ValueError):
+            publish.TargetUnowned(target_table="Bad Name")
+        with self.assertRaises(ValueError):
+            publish.TargetUnowned(target_table="vmadd_address", owner_order_id="OTHER1")
+        with self.assertRaises(ValueError):
+            publish.TargetOwnedByOtherOrder(
+                target_table="vmadd_address", owner_order_id="not-an-id"
+            )
+        with self.assertRaises(ValueError):
+            publish.TargetOwnedByOtherOrder(
+                target_table="vmadd_address", owner_order_id=None
+            )
+
+
+class OwnershipClaimPlacementTest(unittest.TestCase):
+    """No database. AST proof of where the D-123 claim sits: only
+    ``_promote_in_transaction`` calls ``audit.claim_targets``; the call comes
+    after the ``SELECT version()`` execute and before the first
+    ``_promote_layer`` call; and the ``except audit.OwnershipRefused``
+    handler precedes the generic ``except Exception`` in the same try, so a
+    refusal is never reported as ``pub_promotion_failed`` (D-124)."""
+
+    def _module_tree(self) -> ast.AST:
+        source = Path(publish.__file__).read_text(encoding="utf-8")
+        return ast.parse(source, filename=publish.__file__)
+
+    @staticmethod
+    def _is_claim_call(node) -> bool:
+        return (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "claim_targets"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "audit"
+        )
+
+    def _promote_in_transaction(self):
+        tree = self._module_tree()
+        return next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef)
+            and node.name == "_promote_in_transaction"
+        )
+
+    def test_only_promote_in_transaction_calls_claim_targets(self):
+        tree = self._module_tree()
+        callers = [
+            func.name
+            for func in ast.walk(tree)
+            if isinstance(func, ast.FunctionDef)
+            for node in ast.walk(func)
+            if self._is_claim_call(node)
+        ]
+        self.assertEqual(["_promote_in_transaction"], callers)
+
+    def test_claim_lies_after_version_and_before_the_first_promote_layer(self):
+        func = self._promote_in_transaction()
+        claim_lines = [n.lineno for n in ast.walk(func) if self._is_claim_call(n)]
+        version_lines = [
+            n.lineno
+            for n in ast.walk(func)
+            if isinstance(n, ast.Call)
+            and n.args
+            and isinstance(n.args[0], ast.Constant)
+            and n.args[0].value == "SELECT version()"
+        ]
+        promote_lines = [
+            n.lineno
+            for n in ast.walk(func)
+            if isinstance(n, ast.Call)
+            and isinstance(n.func, ast.Name)
+            and n.func.id == "_promote_layer"
+        ]
+        self.assertEqual(1, len(claim_lines))
+        self.assertEqual(1, len(version_lines))
+        self.assertTrue(promote_lines)
+        self.assertLess(version_lines[0], claim_lines[0])
+        self.assertLess(claim_lines[0], min(promote_lines))
+
+    def test_ownership_refused_handler_precedes_the_generic_handler(self):
+        func = self._promote_in_transaction()
+        tries = [
+            node
+            for node in ast.walk(func)
+            if isinstance(node, ast.Try)
+            and any(self._is_claim_call(n) for n in ast.walk(node))
+        ]
+        self.assertEqual(1, len(tries))
+
+        def _name(handler):
+            kind = handler.type
+            if isinstance(kind, ast.Attribute) and isinstance(kind.value, ast.Name):
+                return f"{kind.value.id}.{kind.attr}"
+            if isinstance(kind, ast.Name):
+                return kind.id
+            return None
+
+        names = [_name(handler) for handler in tries[0].handlers]
+        self.assertIn("audit.OwnershipRefused", names)
+        self.assertIn("Exception", names)
+        self.assertLess(
+            names.index("audit.OwnershipRefused"), names.index("Exception")
+        )
 
 
 class ClosedFailureVocabularyTest(unittest.TestCase):
@@ -885,10 +1214,11 @@ class SupersededClassificationTest(unittest.TestCase):
             },
         )
         manifest = types.SimpleNamespace(
+            order_id=_TEST_ORDER_ID,
             layers=(
                 types.SimpleNamespace(target_table=target_a),
                 types.SimpleNamespace(target_table=target_b),
-            )
+            ),
         )
         with patch.object(
             publish.psycopg,
@@ -1182,17 +1512,18 @@ class FailClosedNoDdlTest(unittest.TestCase):
             },
         )
         manifest = types.SimpleNamespace(
+            order_id=_TEST_ORDER_ID,
             layers=(
                 types.SimpleNamespace(target_table=target_a),
                 types.SimpleNamespace(target_table=target_b),
-            )
+            ),
         )
         self._run(manifest, gate_conn, classify_conn)
 
     def test_empty_target_set_fails_closed(self):
         gate_conn = _FakeConnection()
         classify_conn = _FakeConnection()
-        manifest = types.SimpleNamespace(layers=())
+        manifest = types.SimpleNamespace(order_id=_TEST_ORDER_ID, layers=())
         self._run(manifest, gate_conn, classify_conn)
 
 
@@ -1326,6 +1657,49 @@ class PublicationInsertPrivilegeTest(unittest.TestCase):
             s for s in classify_conn.executed if "has_table_privilege" in s
         ]
         self.assertEqual(1, len(privilege_checks))
+
+    def test_promote_precheck_also_requires_order_layers_in_the_same_statement(self):
+        # Research Open Question 4: one statement, still the only one naming
+        # has_table_privilege, that also requires order_layers to exist (via
+        # to_regclass) and SELECT + INSERT on it. Its False answer -- an
+        # unprovisioned or ungranted order_layers -- fails closed before any
+        # promotion connection opens.
+        gate_conn = self._gate_connection()
+        classify_conn = _FakeConnection(
+            relation_oids={("vicmap_staging", self._staging_table()): (111,)},
+            insert_privilege=False,
+        )
+
+        def _no_third_connection(*args, **kwargs):
+            self.fail("an unprovisioned order_layers must not open a promotion")
+
+        with patch.object(
+            publish.psycopg,
+            "connect",
+            side_effect=[gate_conn, classify_conn, _no_third_connection],
+        ):
+            with self.assertRaises(publish.AuditPrivilegeDenied):
+                publish.promote_or_resume(
+                    _one_layer_manifest(self._TARGET),
+                    _publish_policy(),
+                    "sentinel-secret",
+                    _RUN_TS,
+                    self._DIGEST,
+                )
+        checks = [
+            (statement, params)
+            for statement, params in zip(
+                classify_conn.executed, classify_conn.executed_params
+            )
+            if "has_table_privilege" in statement
+        ]
+        self.assertEqual(1, len(checks))
+        statement, params = checks[0]
+        self.assertIn("to_regclass", statement)
+        self.assertIn("coalesce", statement)
+        self.assertIn("'SELECT'", statement)
+        self.assertIn("vicmap_audit.order_layers", tuple(params))
+        self.assertIn("vicmap_audit.publication", tuple(params))
 
     def test_resume_verdict_issues_no_privilege_check(self):
         marker_row = (
@@ -2194,6 +2568,44 @@ class WriteSummaryTest(unittest.TestCase):
         self.assertEqual(prior_bytes, after_bytes)
 
 
+def _require_livetest_target(target: str) -> str:
+    """PROHIB-22: a live test may only ever name a pid-scoped ``livetest_*``
+    target in the shared, schema-agnostic ``vicmap_audit.order_layers``."""
+
+    if not target.startswith("livetest_") or target == "vmadd_address":
+        raise AssertionError(f"live ownership target must be livetest_*: {target!r}")
+    return target
+
+
+def _delete_ownership_rows(cursor, targets) -> None:
+    """Superuser cleanup of this test's adoption then ownership rows, by
+    ``target_table`` (the adoption row references the ownership row)."""
+
+    if not targets:
+        return
+    for table in ("adoptions", "order_layers"):
+        cursor.execute("SELECT to_regclass(%s)", (f"vicmap_audit.{table}",))
+        (oid,) = cursor.fetchone()
+        if oid is not None:
+            cursor.execute(
+                f"DELETE FROM vicmap_audit.{table} WHERE target_table = ANY(%s)",
+                (list(targets),),
+            )
+
+
+def _seed_owner(cursor, *, target, order_id, run_ts, digest) -> None:
+    """Superuser insert of a ``source = 'publish'`` ownership row: the owner
+    a prior-table fixture's table would have recorded at its own first
+    publish (D-123)."""
+
+    cursor.execute(
+        "INSERT INTO vicmap_audit.order_layers "
+        "(target_table, order_id, source, run_ts, manifest_digest) "
+        "VALUES (%s, %s, 'publish', %s, %s)",
+        (_require_livetest_target(target), order_id, run_ts, digest),
+    )
+
+
 class _LivePublishMixin:
     """Skips -- never fails -- unless both a live loader DSN and a superuser
     DSN are present and reachable. Real promotion fixtures (a throwaway audit
@@ -2309,12 +2721,34 @@ class _LivePublishMixin:
         if publication_oid is None:
             cursor.execute(_provisioned_publication_ddl())
             created["publication_table"] = True
+        # D-123: every promotion now claims its targets in order_layers, so
+        # a live promotion needs the v2 audit tables. They are provisioned
+        # only by hand (D-114/D-126), never by a test: skip, never fail.
+        cursor.execute(
+            "SELECT to_regclass('vicmap_audit.order_layers') IS NOT NULL "
+            "AND to_regclass('vicmap_audit.adoptions') IS NOT NULL"
+        )
+        (v2_provisioned,) = cursor.fetchone()
+        if not v2_provisioned:
+            self.skipTest(
+                "vicmap_audit.order_layers/adoptions not provisioned -- run "
+                "db/provision_vicmap_audit_v2.sql by hand (D-126); skipped, not failed"
+            )
 
     def _register_fixture_cleanup(
-        self, connection, *, schemas=(), roles=(), audit_keys=(), created=None
+        self,
+        connection,
+        *,
+        schemas=(),
+        roles=(),
+        audit_keys=(),
+        created=None,
+        owned_targets=(),
     ):
         """Drop exactly the throwaway objects a live test made: its audit rows
         (by ``(run_ts, manifest_digest)`` only, never a real run's), its
+        ownership and adoption rows (by ``target_table`` in ``owned_targets``
+        only -- always pid-scoped ``livetest_*`` names, PROHIB-22), its
         schemas, and its roles -- ``DROP OWNED BY`` first so a role's grants on
         the shared ``vicmap_audit`` table never block ``DROP ROLE`` -- then the
         audit table/schema only if this test created them. Also run once
@@ -2323,9 +2757,11 @@ class _LivePublishMixin:
 
         sql = publish.sql
         created = created if created is not None else {}
+        owned = [_require_livetest_target(target) for target in owned_targets]
 
         def _cleanup():
             with connection.cursor() as cur:
+                _delete_ownership_rows(cur, owned)
                 cur.execute("SELECT to_regclass('vicmap_audit.staging_validation')")
                 (audit_oid,) = cur.fetchone()
                 if audit_oid is not None:
@@ -2448,6 +2884,8 @@ class LivePromoteOneLayerTest(_LivePublishMixin, unittest.TestCase):
 
     _RUN_TS = "20260928t000001z"
     _DIGEST = "e" * 64
+    _PRIOR_RUN_TS = "20260901t000001z"
+    _PRIOR_DIGEST = "1" * 64
 
     def test_single_layer_promotes_into_publish_schema(self):
         self._require_live()
@@ -2469,6 +2907,7 @@ class LivePromoteOneLayerTest(_LivePublishMixin, unittest.TestCase):
             roles=(reader_role,),
             audit_keys=((self._RUN_TS, self._DIGEST),),
             created=created,
+            owned_targets=(target,),
         )
 
         with connection.cursor() as cursor:
@@ -2482,7 +2921,9 @@ class LivePromoteOneLayerTest(_LivePublishMixin, unittest.TestCase):
             cursor.execute(
                 sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(reader_role))
             )
-            # The prior published table the promotion must replace (D-71).
+            # The prior published table the promotion must replace (D-71),
+            # owned by this same order from an earlier run (D-123): an
+            # unowned prior table would now fail closed as pub_target_unowned.
             cursor.execute(
                 sql.SQL("CREATE TABLE {} (gid bigint, note text)").format(
                     sql.Identifier(pub_schema, target)
@@ -2501,6 +2942,13 @@ class LivePromoteOneLayerTest(_LivePublishMixin, unittest.TestCase):
                 points=self._VICTORIA_POINTS,
             )
             self._ensure_audit_table(cursor, created)
+            _seed_owner(
+                cursor,
+                target=target,
+                order_id=_TEST_ORDER_ID,
+                run_ts=self._PRIOR_RUN_TS,
+                digest=self._PRIOR_DIGEST,
+            )
             self._insert_pass_row(
                 cursor,
                 run_ts=self._RUN_TS,
@@ -2583,6 +3031,18 @@ class LivePromoteOneLayerTest(_LivePublishMixin, unittest.TestCase):
                 (reader_role, qualified),
             )
         )
+        # D-123: this order already owned the target, so the promotion wrote
+        # no new ownership row -- the seeded one is still the only one.
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT order_id, source, run_ts, manifest_digest "
+                "FROM vicmap_audit.order_layers WHERE target_table = %s",
+                (target,),
+            )
+            self.assertEqual(
+                [(_TEST_ORDER_ID, "publish", self._PRIOR_RUN_TS, self._PRIOR_DIGEST)],
+                cursor.fetchall(),
+            )
 
 
 class LiveMultiLayerPromotionTest(_LivePublishMixin, unittest.TestCase):
@@ -2614,6 +3074,7 @@ class LiveMultiLayerPromotionTest(_LivePublishMixin, unittest.TestCase):
             roles=(reader_role,),
             audit_keys=((self._RUN_TS, self._DIGEST),),
             created=created,
+            owned_targets=targets,
         )
 
         with connection.cursor() as cursor:
@@ -2645,7 +3106,8 @@ class LiveMultiLayerPromotionTest(_LivePublishMixin, unittest.TestCase):
                 )
 
         manifest = types.SimpleNamespace(
-            layers=tuple(types.SimpleNamespace(target_table=t) for t in targets)
+            order_id=_TEST_ORDER_ID,
+            layers=tuple(types.SimpleNamespace(target_table=t) for t in targets),
         )
         policy = self._superuser_loader_policy(
             stg_schema=stg_schema, pub_schema=pub_schema, reader_role=reader_role
@@ -2697,6 +3159,8 @@ class LivePromotionRollbackTest(_LivePublishMixin, unittest.TestCase):
     _READER_ROLE_PREFIX = "livetest_rbrdr_"
     _RUN_TS = "20260925t000000z"
     _DIGEST = "d" * 64
+    _PRIOR_RUN_TS = "20260901t000002z"
+    _PRIOR_DIGEST = "2" * 64
 
     def test_induced_failure_preserves_every_prior_table(self):
         self._require_live()
@@ -2717,9 +3181,11 @@ class LivePromotionRollbackTest(_LivePublishMixin, unittest.TestCase):
         # mid-transaction failure on the second layer (PUB-03).
 
         created = {"audit_schema": False, "audit_table": False, "publication_table": False}
+        owned = [_require_livetest_target(t) for t in (target_a, target_b)]
 
         def _cleanup():
             with connection.cursor() as cur:
+                _delete_ownership_rows(cur, owned)
                 cur.execute("SELECT to_regclass('vicmap_audit.staging_validation')")
                 (audit_oid,) = cur.fetchone()
                 if audit_oid is not None:
@@ -2809,6 +3275,16 @@ class LivePromotionRollbackTest(_LivePublishMixin, unittest.TestCase):
             # D-68 gate rows: both layers PASS, so promotion is gated in and the
             # failure is the induced DDL error on layer B, not a missing PASS row.
             self._ensure_audit_table(cursor, created)
+            _delete_ownership_rows(cursor, owned)
+            # D-123: layer A's prior table is owned by this order from an
+            # earlier run; layer B is new and is claimed inside the promotion.
+            _seed_owner(
+                cursor,
+                target=target_a,
+                order_id=_TEST_ORDER_ID,
+                run_ts=self._PRIOR_RUN_TS,
+                digest=self._PRIOR_DIGEST,
+            )
             for target in (target_a, target_b):
                 cursor.execute(
                     "INSERT INTO vicmap_audit.staging_validation "
@@ -2824,10 +3300,11 @@ class LivePromotionRollbackTest(_LivePublishMixin, unittest.TestCase):
                 )
 
         manifest = types.SimpleNamespace(
+            order_id=_TEST_ORDER_ID,
             layers=(
                 types.SimpleNamespace(target_table=target_a),
                 types.SimpleNamespace(target_table=target_b),
-            )
+            ),
         )
         policy = _publish_policy(
             host=su["host"],
@@ -2867,6 +3344,12 @@ class LivePromotionRollbackTest(_LivePublishMixin, unittest.TestCase):
                 (self._RUN_TS,),
             )
             (publication_row_count,) = cursor.fetchone()
+            cursor.execute(
+                "SELECT target_table, order_id, run_ts FROM vicmap_audit.order_layers "
+                "WHERE target_table = ANY(%s) ORDER BY target_table",
+                ([target_a, target_b],),
+            )
+            ownership_rows = cursor.fetchall()
 
         # Prior published table and its exact marker row are untouched...
         self.assertEqual(1, marker_count)
@@ -2876,6 +3359,11 @@ class LivePromotionRollbackTest(_LivePublishMixin, unittest.TestCase):
         self.assertIsNotNone(staging_a_regclass)
         # D-79: a rolled-back promotion leaves no publication marker row.
         self.assertEqual(0, publication_row_count)
+        # D-123: layer B's claim rolled back with everything else -- no
+        # ownership row for the new layer -- and layer A's owner is the seed.
+        self.assertEqual(
+            [(target_a, _TEST_ORDER_ID, self._PRIOR_RUN_TS)], ownership_rows
+        )
 
 
 class LiveReaderVerificationTest(_LivePublishMixin, unittest.TestCase):
@@ -2902,7 +3390,10 @@ class LiveReaderVerificationTest(_LivePublishMixin, unittest.TestCase):
         hidden = f"livetest_rvhidden_{pid}"
 
         self._register_fixture_cleanup(
-            connection, schemas=(pub_schema,), roles=(reader_role,)
+            connection,
+            schemas=(pub_schema,),
+            roles=(reader_role,),
+            owned_targets=(target, hidden),
         )
 
         with connection.cursor() as cursor:
@@ -2989,6 +3480,7 @@ class LiveReaderWriteDenialTest(_LivePublishMixin, unittest.TestCase):
             roles=(reader_role,),
             audit_keys=((self._RUN_TS, self._DIGEST),),
             created=created,
+            owned_targets=(target,),
         )
 
         with connection.cursor() as cursor:
@@ -3311,6 +3803,7 @@ class _LivePublishOrderMixin(_LivePublishMixin):
             roles=(loader_role, reader_role),
             audit_keys=((run_dir_name, digest),),
             created=created,
+            owned_targets=(target,),
         )
 
         staging_table = staging.staging_table_name(target, run_dir_name)
@@ -3373,6 +3866,13 @@ class _LivePublishOrderMixin(_LivePublishMixin):
             cursor.execute(
                 sql.SQL(
                     "GRANT SELECT, INSERT ON vicmap_audit.publication TO {}"
+                ).format(sql.Identifier(loader_role))
+            )
+            # D-115/D-123: the loader reads and appends ownership rows; the
+            # promotion claims its target there before any DDL.
+            cursor.execute(
+                sql.SQL(
+                    "GRANT SELECT, INSERT ON vicmap_audit.order_layers TO {}"
                 ).format(sql.Identifier(loader_role))
             )
             self._insert_pass_row(
