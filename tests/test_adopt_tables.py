@@ -11,8 +11,14 @@ from __future__ import annotations
 import ast
 import io
 import json
+import os
+import re
+import select
 import shutil
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from collections.abc import Mapping
 from pathlib import Path
@@ -538,6 +544,313 @@ class AdoptTablesFlagSurfaceTest(unittest.TestCase):
         text = (REPO_ROOT / "adopt_tables.py").read_text(encoding="utf-8")
         for token in ("psycopg", "sqlalchemy", "asyncpg", "pg8000"):
             self.assertNotIn(token, text)
+
+
+class _LiveAdoptTablesMixin:
+    """The real CLI as a subprocess against a pid-scoped throwaway schema,
+    ``livetest_atpub_<pid>``, owned by the loader DSN's role and holding two
+    loader-owned point tables. Skips -- never fails -- without psycopg,
+    either test DSN, a reachable superuser, or the D-126 v2 tables. Cleanup
+    deletes the adoption and ownership rows for exactly those two tables,
+    then drops the schema. Never names schema vicmap or vmadd_address."""
+
+    _DSN_ENV_VAR = "VICMAP_TEST_POSTGRES_DSN"
+    _SUPERUSER_DSN_ENV_VAR = "VICMAP_TEST_POSTGRES_SUPERUSER_DSN"
+    _CONNECT_TIMEOUT_SECONDS = 5
+    _ROW_COUNTS = (3, 2)
+
+    def _arrange(self):
+        try:
+            import psycopg
+            from psycopg import sql
+            from psycopg.conninfo import conninfo_to_dict
+        except ImportError:
+            self.skipTest("no psycopg installed -- live adopt_tables check skipped")
+        for name in (self._DSN_ENV_VAR, self._SUPERUSER_DSN_ENV_VAR):
+            if not os.environ.get(name):
+                self.skipTest(f"{name} unset -- live check skipped, not failed")
+        try:
+            superuser = psycopg.connect(
+                os.environ[self._SUPERUSER_DSN_ENV_VAR],
+                connect_timeout=self._CONNECT_TIMEOUT_SECONDS,
+            )
+        except Exception:  # noqa: BLE001 -- any connect failure just skips
+            self.skipTest("no reachable PostgreSQL superuser connection")
+        superuser.autocommit = True
+        self.addCleanup(superuser.close)
+        with superuser.cursor() as cursor:
+            for relation in ("order_layers", "adoptions"):
+                cursor.execute("SELECT to_regclass(%s)", (f"vicmap_audit.{relation}",))
+                if cursor.fetchone()[0] is None:
+                    self.skipTest(
+                        f"vicmap_audit.{relation} not provisioned -- the operator runs "
+                        "the v2 script at the D-126 checkpoint; skipped, not failed"
+                    )
+
+        info = conninfo_to_dict(os.environ[self._DSN_ENV_VAR])
+        if not all(info.get(key) for key in ("host", "dbname", "user", "password")):
+            self.skipTest("the loader DSN does not name host, dbname, user and password")
+        loader = info["user"]
+        pid = os.getpid()
+        schema = f"livetest_atpub_{pid}"
+        tables = (f"livetest_at1_{pid}", f"livetest_at2_{pid}")
+        for name in (schema, *tables):
+            assert name.startswith("livetest_") and "vmadd_address" not in name
+
+        def cleanup():
+            with superuser.cursor() as cursor:
+                cursor.execute(
+                    "DELETE FROM vicmap_audit.adoptions WHERE target_table = ANY(%s)",
+                    (list(tables),),
+                )
+                cursor.execute(
+                    "DELETE FROM vicmap_audit.order_layers WHERE target_table = ANY(%s)",
+                    (list(tables),),
+                )
+                cursor.execute(
+                    sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(sql.Identifier(schema))
+                )
+
+        cleanup()
+        self.addCleanup(cleanup)
+        with superuser.cursor() as cursor:
+            cursor.execute(
+                sql.SQL("CREATE SCHEMA {} AUTHORIZATION {}").format(
+                    sql.Identifier(schema), sql.Identifier(loader)
+                )
+            )
+            for table, rows in zip(tables, self._ROW_COUNTS):
+                relation = sql.Identifier(schema, table)
+                cursor.execute(
+                    sql.SQL(
+                        "CREATE TABLE {} (gid bigserial PRIMARY KEY, name text NOT NULL, "
+                        "geom geometry(Point, 7899))"
+                    ).format(relation)
+                )
+                cursor.execute(
+                    sql.SQL(
+                        "INSERT INTO {} (name, geom) SELECT 'p' || g, "
+                        "ST_SetSRID(ST_MakePoint(g, g), 7899) FROM generate_series(1, %s) g"
+                    ).format(relation),
+                    (rows,),
+                )
+                cursor.execute(
+                    sql.SQL("ALTER TABLE {} OWNER TO {}").format(
+                        relation, sql.Identifier(loader)
+                    )
+                )
+
+        root = Path(tempfile.mkdtemp(prefix="adopt-tables-live-"))
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        text = (REPO_ROOT / "vicmap.toml").read_text(encoding="utf-8")
+        for old, new in (
+            ('host = "127.0.0.1"', f'host = "{info["host"]}"'),
+            ("port = 5432", f"port = {int(info.get('port') or 5432)}"),
+            ('dbname = "vicmap"', f'dbname = "{info["dbname"]}"'),
+            ('user = "vicmap_loader"', f'user = "{loader}"'),
+            ('publish_schema = "vicmap"', f'publish_schema = "{schema}"'),
+        ):
+            self.assertEqual(1, text.count(old), f"vicmap.toml drifted: {old!r}")
+            text = text.replace(old, new)
+        config_path = root / "vicmap.toml"
+        config_path.write_text(text, encoding="utf-8")
+
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key not in (self._DSN_ENV_VAR, self._SUPERUSER_DSN_ENV_VAR)
+        }
+        env["VICMAP_DB_PASSWORD"] = info["password"]
+        self.superuser = superuser
+        self.schema = schema
+        self.tables = tables
+        self.config_path = config_path
+        self.child_env = env
+        self.password = info["password"]
+
+    def _rows(self, query, params=()):
+        with self.superuser.cursor() as cursor:
+            cursor.execute(query, params)
+            return cursor.fetchall()
+
+    def _audit_rows(self, relation, columns):
+        return self._rows(
+            f"SELECT {columns} FROM vicmap_audit.{relation} "
+            "WHERE target_table = ANY(%s) ORDER BY target_table",
+            (list(self.tables),),
+        )
+
+    def _live_oid(self, table):
+        [(oid,)] = self._rows(
+            "SELECT c.oid::bigint FROM pg_class c JOIN pg_namespace n "
+            "ON n.oid = c.relnamespace WHERE n.nspname = %s AND c.relname = %s",
+            (self.schema, table),
+        )
+        return oid
+
+    def _cli(self, *args, **kwargs):
+        return subprocess.run(
+            [sys.executable, "adopt_tables.py", "--config", str(self.config_path), *args],
+            cwd=REPO_ROOT,
+            env=self.child_env,
+            capture_output=True,
+            timeout=60,
+            **kwargs,
+        )
+
+    def _listing(self):
+        """Run ``--list`` through pipes: {table: (oid, rows)} from its output."""
+
+        result = self._cli("--list", stdin=subprocess.DEVNULL)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(b"", result.stderr)
+        out = result.stdout.decode("utf-8")
+        self.assertNotIn(self.password, out)
+        listed = {}
+        for block in out.split("\n\n"):
+            match = re.search(
+                r"\] (\S+)\n    rows: (\d+)\n.*?    table OID: (\d+)\n", block, re.S
+            )
+            if match is not None:
+                listed[match.group(1)] = (int(match.group(3)), int(match.group(2)))
+        self.assertIn("nothing was written.", out.splitlines()[-1])
+        return listed, out
+
+
+class LiveAdoptTablesListTest(_LiveAdoptTablesMixin, unittest.TestCase):
+    def test_list_through_pipes_names_both_tables_and_writes_nothing(self):
+        self._arrange()
+        listed, out = self._listing()
+        self.assertEqual(
+            {
+                self.tables[0]: (self._live_oid(self.tables[0]), 3),
+                self.tables[1]: (self._live_oid(self.tables[1]), 2),
+            },
+            listed,
+        )
+        self.assertIn("geometry: geom POINT SRID 7899", out)
+        self.assertIn("suggested owner: none (no_evidence)", out)
+        self.assertEqual([], self._audit_rows("order_layers", "target_table"))
+        self.assertEqual([], self._audit_rows("adoptions", "target_table"))
+
+    def test_piped_accept_without_list_is_refused_and_writes_nothing(self):
+        self._arrange()
+        result = self._cli(input=b"accept\n")
+        self.assertEqual(1, result.returncode)
+        self.assertEqual(b"", result.stdout)
+        [line] = result.stderr.decode("utf-8").splitlines()
+        self.assertEqual("adopt_not_interactive", json.loads(line)["reason"])
+        self.assertEqual([], self._audit_rows("order_layers", "target_table"))
+        self.assertEqual([], self._audit_rows("adoptions", "target_table"))
+
+
+@unittest.skipUnless(hasattr(os, "openpty"), "no os.openpty on this platform")
+class LiveAdoptTablesPtyTest(_LiveAdoptTablesMixin, unittest.TestCase):
+    _DEADLINE_SECONDS = 30
+
+    def test_accept_in_a_real_terminal_adopts_one_table_and_reject_leaves_the_other(self):
+        self._arrange()
+        first, second = self.tables
+        listed, _ = self._listing()
+
+        master, slave = os.openpty()
+        process = subprocess.Popen(
+            [sys.executable, "adopt_tables.py", "--config", str(self.config_path)],
+            cwd=REPO_ROOT,
+            env=self.child_env,
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.PIPE,
+            close_fds=True,
+        )
+        os.close(slave)
+        self.addCleanup(os.close, master)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        self.addCleanup(process.stderr.close)
+
+        deadline = time.monotonic() + self._DEADLINE_SECONDS
+        output = bytearray()
+        position = 0
+
+        def read_until(marker):
+            nonlocal position
+            while True:
+                found = output.find(marker, position)
+                if found >= 0:
+                    position = found + len(marker)
+                    return
+                remaining = deadline - time.monotonic()
+                self.assertGreater(remaining, 0, f"timed out waiting for {marker!r}")
+                ready, _, _ = select.select([master], [], [], remaining)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:  # EIO: the child closed the terminal
+                    chunk = b""
+                self.assertTrue(chunk, f"terminal closed before {marker!r}")
+                output.extend(chunk)
+
+        read_until(f"Adopt {first}? ".encode())
+        os.write(master, b"LAT1AA\n")
+        read_until(f"Adopt {first} for order LAT1AA? Type accept to confirm: ".encode())
+        os.write(master, b"accept\n")
+        read_until(f"Adopt {second}? ".encode())
+        os.write(master, b"reject\n")
+        read_until(b"Adoption review finished: ")
+
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([master], [], [], deadline - time.monotonic())
+            if not ready:
+                continue
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            output.extend(chunk)
+        code = process.wait(timeout=max(1, deadline - time.monotonic()))
+        stderr = process.stderr.read()
+        text = output.decode("utf-8")
+
+        self.assertEqual(0, code, stderr)
+        self.assertEqual(b"", stderr)
+        self.assertNotIn(self.password, text)
+        self.assertIn("1 adopted, 1 rejected, 0 unanswered, 0 failed", text)
+        events = [
+            json.loads(line[line.index('{"event"'):].strip())
+            for line in text.splitlines()
+            if '{"event"' in line
+        ]
+        self.assertEqual(
+            [
+                {
+                    "event": "table_adopted",
+                    "order_id": "LAT1AA",
+                    "row_count": 3,
+                    "table_oid": listed[first][0],
+                    "target_table": first,
+                }
+            ],
+            events,
+        )
+        self.assertEqual(
+            [(first, "LAT1AA", "adoption")],
+            self._audit_rows("order_layers", "target_table, order_id, source"),
+        )
+        self.assertEqual(
+            [(first, "LAT1AA", listed[first][0], 3, None)],
+            self._audit_rows(
+                "adoptions",
+                "target_table, order_id, table_oid::bigint, row_count, suggested_order_id",
+            ),
+        )
+        self.assertEqual(listed[first], (self._live_oid(first), 3))
+
+        relisted, out = self._listing()
+        self.assertEqual({second: listed[second]}, relisted)
+        self.assertNotIn(first, out)
 
 
 if __name__ == "__main__":
