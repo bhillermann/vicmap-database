@@ -215,7 +215,7 @@ class AdoptTablesListTest(_CliHarness):
             DIGEST_TWO[:12],
             "conflicting_orders",
             "AAA111, BBB222",
-            "skipped: 1",
+            "skipped as unverifiable: 1",
         ):
             self.assertIn(expected, out)
         self.assertNotIn(DIGEST_ONE[:13], out)
@@ -321,7 +321,13 @@ class AdoptTablesPromptTest(_CliHarness):
         return [call.kwargs for call in self.adopt_mock.call_args_list]
 
     def _success_lines(self, out):
-        return [json.loads(line) for line in out.splitlines() if line.startswith("{")]
+        # A StringIO terminal does not echo the typed newline, so an event
+        # follows the prompt text on the same line.
+        return [
+            json.loads(line[line.index('{"event"'):])
+            for line in out.splitlines()
+            if '{"event"' in line
+        ]
 
     def test_accept_adopts_the_suggestion_and_prints_one_success_event(self):
         self.listed = (_unowned(T_ONE),)
@@ -389,7 +395,9 @@ class AdoptTablesPromptTest(_CliHarness):
         self.assertIn("0 adopted, 0 rejected, 1 unanswered", out)
 
     def test_each_unrecognised_answer_reprompts_and_three_reject(self):
-        for bad in ("", "ACCEPT", "yes", "ok0vuz", "ZZ9ZZ", "ZZ9ZZ9Z", " accep", "y"):
+        for bad in (
+            "", "ACCEPT", "REJECT", "Accept", "yes", "ok0vuz", "ZZ9ZZ", "ZZ9ZZ9Z", " accep", "y",
+        ):
             with self.subTest(bad=bad):
                 self.adopt_mock.reset_mock()
                 self.listed = (_unowned(T_ONE),)
