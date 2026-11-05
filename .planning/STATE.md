@@ -5,16 +5,16 @@ milestone_name: Load All Layers
 current_phase: 07
 current_phase_name: Audit Foundation and Legacy Adoption
 status: executing
-stopped_at: Completed 07-04-PLAN.md
-last_updated: "2026-11-05T22:23:03.510Z"
+stopped_at: Completed 07-05-PLAN.md
+last_updated: "2026-11-05T22:34:11.256Z"
 last_activity: 2026-11-05
 last_activity_desc: Phase 07 execution started
-state_head: b03008f9390c4100c4c2ef3448ccc2a11fb1341a
+state_head: 3fd7dfa9cb9dd380a9a250fd141db720aca4cea0
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 13
-  completed_plans: 11
+  completed_plans: 12
   percent: 20
 ---
 
@@ -47,7 +47,7 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 ## Current Position
 
 Phase: 07 (Audit Foundation and Legacy Adoption) — EXECUTING
-Plan: 5 of 6
+Plan: 6 of 6
 Status: Ready to execute
 Last activity: 2026-11-05 — Phase 07 execution started
 
@@ -55,8 +55,8 @@ Progress: [████████████████████] 7/7 pla
 
 ## Session
 
-**Last session:** 2026-11-05T22:23:03.444Z
-**Stopped at:** Completed 07-04-PLAN.md
+**Last session:** 2026-11-05T22:34:11.180Z
+**Stopped at:** Completed 07-05-PLAN.md
 **Resume file:** None
 
 Next: /gsd-discuss-phase 7 (no 07-CONTEXT.md yet)
@@ -110,6 +110,7 @@ Next: /gsd-discuss-phase 7 (no 07-CONTEXT.md yet)
 | Phase 07 P02 | 10min | 2 tasks | 3 files |
 | Phase 07 P03 | 13min | 3 tasks | 4 files |
 | Phase 07 P04 | 45min | 2 tasks | 4 files |
+| Phase 07 P05 | 15min | 2 tasks | 2 files |
 
 ## Decisions
 
@@ -226,6 +227,9 @@ Next: /gsd-discuss-phase 7 (no 07-CONTEXT.md yet)
 - [Phase 07]: 07-03 D-126: operator provisioned real vicmap_audit v2 (gisuser, run twice, exit 0); vmadd_address OID 1560522 unchanged; live audit tests unskipped
 - [Phase 07]: 07-04: ownership refusals are PublishFailure subclasses (TargetUnowned, TargetOwnedByOtherOrder), never PromotionFailed; D-92 raiser set unchanged
 - [Phase 07]: 07-04: PROMOTE precheck stays one has_table_privilege statement; order_layers guarded by coalesce over to_regclass (absent table gives false)
+- [Phase 07]: 07-05: ACCEPT/REJECT never start an adopt_tables override although they fit [A-Z0-9]{6}
+- [Phase 07]: 07-05: adopt_tables prints inventory status only from closed OrderStatus and geometry column names only as plain identifiers
+- [Phase 07]: 07-05: a changed or already-owned table does not stop the adoption review; the run exits 1 at the end
 
 ### Pending Todos
 
