@@ -32,7 +32,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import publish_order
-from vicmap_acquire import discovery, download, publish, staging
+from vicmap_acquire import audit, discovery, download, publish, staging
 from vicmap_acquire import manifest as manifest_module
 
 
@@ -4398,6 +4398,353 @@ class LivePublishOrderResumeTest(_LivePublishOrderMixin, unittest.TestCase):
         self.assertNotIn(fixture.loader_password, output)
         self.assertNotIn(fixture.reader_password, output)
         self.assertNotIn(str(fixture.config_path.parent), output)
+
+
+class LiveOwnershipGuardTest(_LivePublishOrderMixin, unittest.TestCase):
+    """Skips without live DSNs or before D-126. The four D-127 scenarios
+    against throwaway ``livetest_og*`` schemas on the real server, with a
+    superuser-loader policy (the order-fixture leg of (c) uses a genuine
+    non-superuser loader). Every target is a pid-scoped ``livetest_*`` name
+    and its ownership/adoption rows are deleted by target_table on cleanup;
+    the real ``vicmap`` schema and ``vmadd_address`` are never named
+    (PROHIB-22).
+
+    (a) a fresh publish into an unowned live table fails closed and changes
+        nothing;
+    (b) after adoption, the owning order publishes and the adopted
+        ownership row is unchanged;
+    (c) a different order is hard-stopped naming both orders, through
+        ``promote_order`` and through ``publish_order.main``;
+    (d) a brand-new table publishes and records its owner, with
+        ``claimed_at`` equal to the marker's ``published_at``."""
+
+    _DIGEST = "7" * 64
+    _OTHER_RUN_TS = "20260901T000003Z"
+    _OTHER_DIGEST = "3" * 64
+
+    def _arrange(self, letter: str, *, run_ts: str, prior: bool):
+        connection = self._open_superuser()
+        self.addCleanup(connection.close)
+        sql = publish.sql
+        pid = os.getpid()
+        pub_schema = f"livetest_og{letter}pub_{pid}"
+        stg_schema = f"livetest_og{letter}stg_{pid}"
+        reader_role = f"livetest_og{letter}rdr_{pid}"
+        target = f"livetest_og{letter}_{pid}"
+        staging_table = staging.staging_table_name(target, run_ts)
+
+        created = {"audit_schema": False, "audit_table": False}
+        self._register_fixture_cleanup(
+            connection,
+            schemas=(pub_schema, stg_schema),
+            roles=(reader_role,),
+            audit_keys=((run_ts, self._DIGEST),),
+            created=created,
+            owned_targets=(target,),
+        )
+        with connection.cursor() as cursor:
+            for schema in (pub_schema, stg_schema):
+                cursor.execute(
+                    sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema))
+                )
+            cursor.execute(
+                sql.SQL("CREATE ROLE {} NOLOGIN").format(sql.Identifier(reader_role))
+            )
+            if prior:
+                cursor.execute(
+                    sql.SQL("CREATE TABLE {} (gid bigint, note text)").format(
+                        sql.Identifier(pub_schema, target)
+                    )
+                )
+                cursor.execute(
+                    sql.SQL("INSERT INTO {} VALUES (999, 'prior-marker')").format(
+                        sql.Identifier(pub_schema, target)
+                    )
+                )
+            self._create_point_table(
+                cursor,
+                stg_schema,
+                staging_table,
+                gist_index=f"livetest_og{letter}_gix_{pid}",
+                points=self._VICTORIA_POINTS,
+            )
+            self._ensure_audit_table(cursor, created)
+            self._insert_pass_row(
+                cursor,
+                run_ts=run_ts,
+                digest=self._DIGEST,
+                target=target,
+                row_count=len(self._VICTORIA_POINTS),
+            )
+        return types.SimpleNamespace(
+            connection=connection,
+            pub_schema=pub_schema,
+            stg_schema=stg_schema,
+            target=target,
+            staging_table=staging_table,
+            run_ts=run_ts,
+            order_id=f"LOA{pid}",
+            other_order_id=f"LOB{pid}",
+            policy=self._superuser_loader_policy(
+                stg_schema=stg_schema, pub_schema=pub_schema, reader_role=reader_role
+            ),
+            password=self._superuser_params()["password"],
+        )
+
+    def _promote(self, f):
+        return publish.promote_order(
+            _one_layer_manifest(f.target, order_id=f.order_id),
+            f.policy,
+            f.password,
+            run_timestamp=f.run_ts,
+            manifest_digest=self._DIGEST,
+        )
+
+    def _rows(self, connection, query, params=()):
+        with connection.cursor() as cursor:
+            cursor.execute(query, params)
+            return cursor.fetchall()
+
+    def _live_oid(self, f):
+        return self._scalar(
+            f.connection, "SELECT to_regclass(%s)::oid", (f"{f.pub_schema}.{f.target}",)
+        )
+
+    def _owner_rows(self, f):
+        return self._rows(
+            f.connection,
+            "SELECT order_id, source, run_ts, manifest_digest "
+            "FROM vicmap_audit.order_layers WHERE target_table = %s",
+            (f.target,),
+        )
+
+    def _publication_count(self, f):
+        return self._scalar(
+            f.connection,
+            "SELECT count(*) FROM vicmap_audit.publication "
+            "WHERE run_ts = %s AND manifest_digest = %s",
+            (f.run_ts, self._DIGEST),
+        )
+
+    def _assert_prior_state_intact(self, f, prior_oid):
+        sql = publish.sql
+        self.assertEqual(prior_oid, self._live_oid(f))
+        self.assertEqual(
+            [(999, "prior-marker")],
+            self._rows(
+                f.connection,
+                sql.SQL("SELECT gid, note FROM {}").format(
+                    sql.Identifier(f.pub_schema, f.target)
+                ),
+            ),
+        )
+        self.assertIsNotNone(
+            self._scalar(
+                f.connection,
+                "SELECT to_regclass(%s)",
+                (f"{f.stg_schema}.{f.staging_table}",),
+            )
+        )
+        self.assertEqual(0, self._publication_count(f))
+
+    def test_a_fresh_publish_into_an_unowned_live_table_fails_closed(self):
+        self._require_live()
+        f = self._arrange("a", run_ts="20261105T000001Z", prior=True)
+        prior_oid = self._live_oid(f)
+
+        with self.assertRaises(publish.TargetUnowned) as caught:
+            self._promote(f)
+
+        self.assertEqual(f.target, caught.exception.target_table)
+        self.assertIsNone(caught.exception.owner_order_id)
+        self._assert_prior_state_intact(f, prior_oid)
+        self.assertEqual([], self._owner_rows(f))
+        self.assertEqual(
+            0,
+            self._scalar(
+                f.connection,
+                "SELECT count(*) FROM vicmap_audit.adoptions WHERE target_table = %s",
+                (f.target,),
+            ),
+        )
+
+    def test_b_after_adoption_the_owning_order_publishes(self):
+        self._require_live()
+        f = self._arrange("b", run_ts="20261105T000002Z", prior=True)
+        prior_oid = self._live_oid(f)
+        su = self._superuser_params()
+        audit_policy = audit.AuditPolicy(
+            host=su["host"],
+            port=su["port"],
+            dbname=su["dbname"],
+            user=su["user"],
+            publish_schema=f.pub_schema,
+            connect_timeout_seconds=self._CONNECT_TIMEOUT_SECONDS,
+            statement_timeout_seconds=120,
+            lock_timeout_seconds=10,
+        )
+
+        listed = [
+            entry.facts
+            for entry in audit.list_unowned_tables(audit_policy, f.password)
+            if entry.facts.target_table == f.target
+        ]
+        self.assertEqual(1, len(listed))
+        self.assertEqual(prior_oid, listed[0].table_oid)
+        adopted = audit.adopt_table(
+            audit_policy,
+            f.password,
+            shown=listed[0],
+            order_id=f.order_id,
+            suggested_order_id=None,
+        )
+        self.assertEqual(audit.AdoptionOutcome.ADOPTED, adopted.outcome)
+        owner_before = self._owner_rows(f)
+        self.assertEqual([(f.order_id, "adoption", None, None)], owner_before)
+
+        result = self._promote(f)
+
+        self.assertEqual((f.target,), result.published_tables)
+        self.assertNotEqual(prior_oid, self._live_oid(f))
+        self.assertEqual(
+            len(self._VICTORIA_POINTS),
+            self._scalar(
+                f.connection,
+                publish.sql.SQL("SELECT count(*) FROM {}").format(
+                    publish.sql.Identifier(f.pub_schema, f.target)
+                ),
+            ),
+        )
+        self.assertEqual(1, self._publication_count(f))
+        # The adopted ownership row is the owner still: no new row written.
+        self.assertEqual(owner_before, self._owner_rows(f))
+
+    def test_c_a_different_order_is_hard_stopped_naming_both_orders(self):
+        self._require_live()
+        f = self._arrange("c", run_ts="20261105T000003Z", prior=True)
+        with f.connection.cursor() as cursor:
+            _seed_owner(
+                cursor,
+                target=f.target,
+                order_id=f.other_order_id,
+                run_ts=self._OTHER_RUN_TS,
+                digest=self._OTHER_DIGEST,
+            )
+        prior_oid = self._live_oid(f)
+
+        with self.assertRaises(publish.TargetOwnedByOtherOrder) as caught:
+            self._promote(f)
+
+        self.assertEqual(f.target, caught.exception.target_table)
+        self.assertEqual(f.other_order_id, caught.exception.owner_order_id)
+        self._assert_prior_state_intact(f, prior_oid)
+        self.assertEqual(
+            [(f.other_order_id, "publish", self._OTHER_RUN_TS, self._OTHER_DIGEST)],
+            self._owner_rows(f),
+        )
+
+    _OWNED_RUN_DIR_NAME = "20261105T000005Z"
+
+    def test_c_publish_order_main_names_both_orders_on_the_failure_line(self):
+        self._require_live()
+        fixture = self._provision_order_fixture(
+            tag="ogm", run_dir_name=self._OWNED_RUN_DIR_NAME
+        )
+        other_order_id = f"LOB{os.getpid()}"
+        with fixture.connection.cursor() as cursor:
+            _seed_owner(
+                cursor,
+                target=fixture.target,
+                order_id=other_order_id,
+                run_ts=self._OTHER_RUN_TS,
+                digest=self._OTHER_DIGEST,
+            )
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.dict(
+            os.environ,
+            {
+                staging.PASSWORD_ENV_VAR: fixture.loader_password,
+                publish.READER_PASSWORD_ENV_VAR: fixture.reader_password,
+            },
+        ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            exit_code = publish_order.main(["--config", str(fixture.config_path)])
+        output = stdout.getvalue() + stderr.getvalue()
+        self.assertEqual(1, exit_code, output)
+
+        failure_lines = [line for line in stderr.getvalue().splitlines() if line]
+        self.assertEqual(1, len(failure_lines), output)
+        failure = json.loads(failure_lines[0])
+        self.assertEqual("pub_target_owned_by_other_order", failure["reason"])
+        self.assertEqual("db_publish", failure["stage"])
+        self.assertEqual(fixture.order_id, failure["order_id"])
+        self.assertEqual(other_order_id, failure["owner_order_id"])
+        self.assertEqual(fixture.target, failure["target_table"])
+        self.assertNotEqual(failure["order_id"], failure["owner_order_id"])
+
+        # Nothing moved: the staged table is still staged, no table was
+        # published, no marker or summary was written, the owner is unchanged.
+        self.assertIsNotNone(
+            self._scalar(
+                fixture.connection,
+                "SELECT to_regclass(%s)",
+                (f"{fixture.stg_schema}.{fixture.staging_table}",),
+            )
+        )
+        self.assertIsNone(
+            self._scalar(
+                fixture.connection,
+                "SELECT to_regclass(%s)",
+                (f"{fixture.pub_schema}.{fixture.target}",),
+            )
+        )
+        self.assertEqual(
+            0,
+            self._scalar(
+                fixture.connection,
+                "SELECT count(*) FROM vicmap_audit.publication "
+                "WHERE run_ts = %s AND manifest_digest = %s",
+                (self._OWNED_RUN_DIR_NAME, fixture.digest),
+            ),
+        )
+        self.assertEqual(
+            [(other_order_id, "publish")],
+            self._rows(
+                fixture.connection,
+                "SELECT order_id, source FROM vicmap_audit.order_layers "
+                "WHERE target_table = %s",
+                (fixture.target,),
+            ),
+        )
+        self.assertFalse((fixture.run_directory / "summary.json").exists())
+        self.assertNotIn(fixture.loader_password, output)
+        self.assertNotIn(fixture.reader_password, output)
+        self.assertNotIn(str(fixture.config_path.parent), output)
+
+    def test_d_a_brand_new_table_publishes_and_records_its_owner(self):
+        self._require_live()
+        f = self._arrange("d", run_ts="20261105T000004Z", prior=False)
+        self.assertIsNone(self._live_oid(f))
+
+        result = self._promote(f)
+
+        self.assertEqual((f.target,), result.published_tables)
+        self.assertEqual(
+            [(f.order_id, "publish", f.run_ts, self._DIGEST)], self._owner_rows(f)
+        )
+        rows = self._rows(
+            f.connection,
+            "SELECT o.claimed_at, p.published_at, p.table_oid "
+            "FROM vicmap_audit.order_layers o "
+            "JOIN vicmap_audit.publication p ON p.target_table = o.target_table "
+            "WHERE o.target_table = %s AND p.run_ts = %s AND p.manifest_digest = %s",
+            (f.target, f.run_ts, self._DIGEST),
+        )
+        self.assertEqual(1, len(rows))
+        claimed_at, published_at, table_oid = rows[0]
+        # One transaction: the owner and the marker share now().
+        self.assertEqual(published_at, claimed_at)
+        self.assertEqual(self._live_oid(f), table_oid)
 
 
 if __name__ == "__main__":

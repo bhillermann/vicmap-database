@@ -82,6 +82,8 @@ class _FakeManifestLayer:
 
 class _FakeManifest:
     def __init__(self, target_tables=("vmadd_address",)) -> None:
+        # D-123: the promotion claims targets for the manifest's own order.
+        self.order_id = _ORDER_ID
         self.layers = tuple(_FakeManifestLayer(table) for table in target_tables)
 
 
@@ -497,6 +499,71 @@ class PromotionFailureTest(unittest.TestCase):
         self.assertEqual("db_publish", failure["stage"])
         self.assertEqual("pub_promotion_failed", failure["reason"])
         _forbidden_text_absent(self, stdout, stderr)
+
+
+class OwnershipRefusalRenderingTest(unittest.TestCase):
+    """No database. D-124/D-125: an ownership refusal renders as one stderr
+    line naming the target table and both orders -- ``order_id`` is this
+    run's order, ``owner_order_id`` the owner -- and exits 1. Every other
+    publish failure still renders exactly the base key set."""
+
+    def _render(self, error):
+        def _raise(*a, **k):
+            raise error
+
+        with _patched_pipeline(promote_or_resume=_raise):
+            exit_code, stdout, stderr = _run_main_capturing_output()
+        self.assertEqual(1, exit_code)
+        lines = [line for line in stderr.splitlines() if line]
+        self.assertEqual(1, len(lines), stderr)
+        self.assertEqual("", stdout)
+        _forbidden_text_absent(self, stdout, stderr)
+        return json.loads(lines[0])
+
+    def test_owned_by_other_order_names_both_orders_and_the_table(self):
+        failure = self._render(
+            publish.TargetOwnedByOtherOrder(
+                target_table="vmadd_address", owner_order_id="OTHER1"
+            )
+        )
+        self.assertEqual(
+            {
+                "event": "failure",
+                "hint": failure["hint"],
+                "order_id": _ORDER_ID,
+                "owner_order_id": "OTHER1",
+                "reason": "pub_target_owned_by_other_order",
+                "stage": "db_publish",
+                "target_table": "vmadd_address",
+            },
+            failure,
+        )
+        self.assertTrue(failure["hint"])
+
+    def test_unowned_target_names_the_table_and_no_owner(self):
+        failure = self._render(publish.TargetUnowned(target_table="vmadd_address"))
+        self.assertEqual(
+            {"event", "hint", "order_id", "reason", "stage", "target_table"},
+            set(failure),
+        )
+        self.assertEqual("pub_target_unowned", failure["reason"])
+        self.assertEqual("db_publish", failure["stage"])
+        self.assertEqual("vmadd_address", failure["target_table"])
+        self.assertEqual(_ORDER_ID, failure["order_id"])
+
+    def test_other_publish_failures_render_exactly_as_before(self):
+        for error in (
+            publish.PromotionFailed(),
+            publish.PublicationAmbiguous(),
+            publish.PublicationSuperseded(),
+            publish.AuditReadFailed(),
+        ):
+            with self.subTest(error=type(error).__name__):
+                failure = self._render(error)
+                self.assertEqual(
+                    {"event", "hint", "order_id", "reason", "stage"}, set(failure)
+                )
+                self.assertEqual(error.code, failure["reason"])
 
 
 class ReaderVerificationFailureTest(unittest.TestCase):

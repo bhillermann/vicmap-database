@@ -32,6 +32,15 @@ promotes a freshly staged order or resumes a committed one by reconstructing
 ``publish.read_layer_validations`` re-reads the same durable ``vicmap_audit``
 rows independently (D-76) for the EVID-01 summary, never threading the
 gate's own in-memory pass/fail result forward.
+
+D-124 deliberately amends Phase 6 D-99 ("the four v0.1 CLIs stay unchanged")
+for this CLI only: the replace guard lives in ``publish``'s shared promotion
+transaction, so a single-order run can no longer replace a live table that
+no order owns (``pub_target_unowned``: adopt it first with
+``adopt_tables.py``), nor one another order owns
+(``pub_target_owned_by_other_order``). An ownership refusal's failure line
+names the target table and both orders: ``order_id`` is this run's order and
+``owner_order_id`` the owner (D-125).
 """
 
 from __future__ import annotations
@@ -221,7 +230,14 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except (publish.PublishFailure, staging.StagingFailure) as error:
         try:
-            render_failure(SafeFailure(_reason_for(error.code), order_id=order_id))
+            render_failure(
+                SafeFailure(
+                    _reason_for(error.code),
+                    order_id=order_id,
+                    target_table=getattr(error, "target_table", None),
+                    owner_order_id=getattr(error, "owner_order_id", None),
+                )
+            )
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception:
