@@ -76,7 +76,7 @@ Plans:
 
 *Premise corrected 2026-11-05 (07-CONTEXT.md D-113): a fresh OK0VUZ publish never failed as UNPROVEN; the real gap was that publishing silently replaced any live table no order owns.*
 
-**Plans**: 3/6 plans executed
+**Plans**: 4/6 plans executed
 
 Plans:
 **Wave 1**
@@ -87,7 +87,7 @@ Plans:
 - [x] 07-03-PLAN.md — Closed vocabulary for the guard and adoption, `list_unowned_tables` and `adopt_table` (in-transaction OID/count re-check, no marker), then the BLOCKING D-126 operator provisioning checkpoint
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 07-04-PLAN.md — Replace guard in the shared promote path (`pub_target_unowned`, hard-stop naming both orders, new-table claim with the marker), live-fixture fixes and the four D-127 live scenarios
+- [x] 07-04-PLAN.md — Replace guard in the shared promote path (`pub_target_unowned`, hard-stop naming both orders, new-table claim with the marker), live-fixture fixes and the four D-127 live scenarios
 - [ ] 07-05-PLAN.md — Interactive `adopt_tables.py` (`--list` read-only, TTY refusal, explicit `accept`, override confirmation) with a real-pty end-to-end test
 
 **Wave 4** *(blocked on Wave 3 completion)*
