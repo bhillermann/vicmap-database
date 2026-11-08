@@ -99,7 +99,8 @@ def _geometry_text(facts: adoption.TableFacts) -> str:
             if _PRINTABLE_COLUMN.fullmatch(column.column) is not None
             else "(unprintable column name)"
         )
-        parts.append(f"{name} {column.geometry_type} SRID {column.srid}")
+        srid = "unconstrained" if column.srid == 0 else column.srid
+        parts.append(f"{name} {column.geometry_type} SRID {srid}")
     return "; ".join(parts)
 
 
@@ -318,6 +319,19 @@ def main(
         for index, (facts, suggestion) in enumerate(reviewed, start=1):
             current_table = facts.target_table
             _say(stdout, "\n" + _table_block(index, total, facts, suggestion, inventory))
+            if facts.has_unconstrained_srid:
+                # WR-01: shown, never offered. One such table must not stop the
+                # healthy ones; it counts as handled and failed, not unanswered.
+                answered += 1
+                failed += 1
+                _render_failure_safely(
+                    SafeFailure(
+                        ReasonCode.ADOPT_GEOMETRY_UNCONSTRAINED,
+                        target_table=facts.target_table,
+                    ),
+                    stderr,
+                )
+                continue
             try:
                 order_id = _choose_order(facts, suggestion, inventory, stdin, stdout)
             except _EndOfInput:

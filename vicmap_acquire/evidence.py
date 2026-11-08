@@ -166,6 +166,8 @@ class ReasonCode(str, Enum):
     PUB_TARGET_OWNED_BY_OTHER_ORDER = "pub_target_owned_by_other_order"
     ADOPT_NOT_INTERACTIVE = "adopt_not_interactive"
     ADOPT_TARGET_CHANGED = "adopt_target_changed"
+    # Review WR-01: a legacy table whose geometry column has no SRID (0).
+    ADOPT_GEOMETRY_UNCONSTRAINED = "adopt_geometry_unconstrained"
 
 
 _FAILURE_POLICY = MappingProxyType(
@@ -452,6 +454,12 @@ _FAILURE_POLICY = MappingProxyType(
         ReasonCode.ADOPT_TARGET_CHANGED: (
             Stage.DB_AUDIT,
             "rerun_adopt_tables_to_review_the_current_state",
+        ),
+        # WR-01: an unconstrained geometry column has no SRID to record or
+        # re-check, so that one table is shown but never adopted.
+        ReasonCode.ADOPT_GEOMETRY_UNCONSTRAINED: (
+            Stage.DB_AUDIT,
+            "constrain_the_geometry_column_srid_then_rerun_adopt_tables",
         ),
     }
 )

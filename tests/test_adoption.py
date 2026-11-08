@@ -111,7 +111,7 @@ class GeometryColumnTest(unittest.TestCase):
             ("geom", "Point", 7899),
             ("geom", "", 7899),
             ("geom", "P" * 33, 7899),
-            ("geom", "POINT", 0),
+            ("geom", "POINT", -1),
             ("geom", "POINT", 999000),
             ("geom", "POINT", True),
             ("geom", "POINT", "7899"),
@@ -121,8 +121,15 @@ class GeometryColumnTest(unittest.TestCase):
                     adoption.GeometryColumn(*args)
 
     def test_srid_bounds_are_inclusive(self):
+        adoption.GeometryColumn("geom", "POINT", 0)
         adoption.GeometryColumn("geom", "POINT", 1)
         adoption.GeometryColumn("geom", "POINT", 998999)
+
+    def test_unconstrained_srid_is_representable_not_an_error(self):
+        # WR-01: PostGIS reports srid 0 for an unconstrained column, which a
+        # legacy table can have; the model must hold it so the listing survives.
+        column = adoption.GeometryColumn("geom", "GEOMETRY", 0)
+        self.assertEqual(0, column.srid)
 
 
 class TableFactsTest(unittest.TestCase):
@@ -143,6 +150,17 @@ class TableFactsTest(unittest.TestCase):
                 facts = _facts(geometry=geometry)
                 self.assertIsNone(facts.geometry_type)
                 self.assertIsNone(facts.srid)
+
+    def test_unconstrained_srid_is_flagged_and_a_constrained_one_is_not(self):
+        self.assertFalse(_facts().has_unconstrained_srid)
+        self.assertFalse(_facts(geometry=()).has_unconstrained_srid)
+        loose = _facts(
+            geometry=(
+                adoption.GeometryColumn("a", "POINT", 7899),
+                adoption.GeometryColumn("b", "GEOMETRY", 0),
+            )
+        )
+        self.assertTrue(loose.has_unconstrained_srid)
 
     def test_facts_are_frozen(self):
         with self.assertRaises(Exception):

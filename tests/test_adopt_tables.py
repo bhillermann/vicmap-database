@@ -319,6 +319,50 @@ class AdoptTablesListTest(_CliHarness):
         self.assertIn("unrecognised", out)
 
 
+class AdoptTablesUnconstrainedGeometryTest(_CliHarness):
+    """WR-01: one table with an SRID-0 geometry column is shown and refused on
+    its own; it never stops the listing or the healthy tables."""
+
+    def setUp(self):
+        super().setUp()
+        loose_column = adoption.GeometryColumn(
+            column="geom", geometry_type="GEOMETRY", srid=0
+        )
+        self.loose = _facts("t_loose", oid=41009, rows=5, geometry=(loose_column,))
+        self.listed = (_unowned(self.loose), _unowned(T_ONE))
+
+    def test_list_renders_the_unconstrained_column_and_the_healthy_table(self):
+        code, out, err = self.run_cli("--list", stdin=io.StringIO(""))
+        self.assertEqual(0, code, err)
+        self.assertIn("geom GEOMETRY SRID unconstrained", out)
+        self.assertIn("t_one", out)
+        self.assertIn("2 unowned table(s) listed", out)
+
+    def test_interactive_refuses_that_table_with_a_reason_and_goes_on(self):
+        code, out, err = self.run_cli(stdin=_Tty("accept\n"), stdout=_Tty())
+        self.assertEqual(1, code)
+        refusals = [json.loads(line) for line in err.splitlines()]
+        self.assertEqual(
+            [
+                {
+                    "event": "failure",
+                    "hint": "constrain_the_geometry_column_srid_then_rerun_adopt_tables",
+                    "reason": "adopt_geometry_unconstrained",
+                    "stage": "db_audit",
+                    "target_table": "t_loose",
+                }
+            ],
+            refusals,
+        )
+        # the loose table is never offered; the only answer goes to t_one
+        [call] = [c.kwargs for c in self.adopt_mock.call_args_list]
+        self.assertEqual("t_one", call["shown"].target_table)
+        self.assertEqual("OK0VUZ", call["order_id"])
+        self.assertIn("1 adopted, 0 rejected, 0 unanswered, 1 failed", out)
+        self.assertEqual(1, out.count("Adopt t_one?"))
+        self.assertNotIn("Adopt t_loose?", out)
+
+
 class AdoptTablesPromptTest(_CliHarness):
     def _interactive(self, answers):
         return self.run_cli(stdin=_Tty(answers), stdout=_Tty())

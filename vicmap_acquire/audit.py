@@ -530,6 +530,13 @@ class PrivilegeDenied(AuditFailure):
     code = "db_audit_privilege_denied"
 
 
+class GeometryUnconstrained(AuditFailure):
+    """The table has a geometry column with no SRID constraint (``srid`` 0), so
+    there is no SRID to record or re-check. Raised before any connection."""
+
+    code = "adopt_geometry_unconstrained"
+
+
 class RecordFailed(AuditFailure):
     """The ownership or adoption write failed. Nothing was committed."""
 
@@ -790,6 +797,8 @@ def adopt_table(
 
     if not isinstance(shown, adoption.TableFacts):
         raise ValueError("shown must be the TableFacts the operator was shown")
+    if shown.has_unconstrained_srid:
+        raise GeometryUnconstrained()
     order = evidence._require_order_id(order_id)
     suggested = (
         None

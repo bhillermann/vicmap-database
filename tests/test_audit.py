@@ -1188,6 +1188,22 @@ class ListUnownedTablesTest(unittest.TestCase):
         self.assertEqual((), b.validations)
         self.assertEqual("close", db.events[-1])
 
+    def test_an_unconstrained_geometry_does_not_abort_the_listing(self):
+        # WR-01: PostGIS reports srid 0 for an unconstrained column. One such
+        # table must be listed (and flagged), not turn the whole read into a
+        # generic db_audit_read_failed that hides every healthy table.
+        db = self._two_tables()
+        db.tables["b_table"] = _TableState(
+            oid=22, count=7, geometry=(("geom", "GEOMETRY", 0),)
+        )
+        with _patched_connect(db):
+            result = audit.list_unowned_tables(_policy(), "pw")
+        self.assertEqual(["a_table", "b_table"], [t.facts.target_table for t in result])
+        a, b = result
+        self.assertFalse(a.facts.has_unconstrained_srid)
+        self.assertTrue(b.facts.has_unconstrained_srid)
+        self.assertEqual(0, b.facts.srid)
+
     def test_session_is_read_only_repeatable_read(self):
         db = self._two_tables()
         with _patched_connect(db):
@@ -1460,6 +1476,17 @@ class AdoptTableCompositionTest(unittest.TestCase):
                 self.assertNotIn("commit", self._transaction_events(db))
                 self.assertEqual("close", db.events[-1])
 
+    def test_an_unconstrained_geometry_is_refused_before_connecting(self):
+        # WR-01: no SRID to record or re-check, so nothing is ever written.
+        state, shown = _shown(geometry=(("geom", "GEOMETRY", 0),))
+        with mock.patch.object(audit.psycopg, "connect") as connect:
+            with self.assertRaises(audit.GeometryUnconstrained) as caught:
+                audit.adopt_table(
+                    _policy(), "pw", shown=shown, order_id=self.ORDER, suggested_order_id=None
+                )
+        connect.assert_not_called()
+        self.assertEqual("adopt_geometry_unconstrained", str(caught.exception))
+
     def test_invalid_identifiers_raise_before_connecting(self):
         state, shown = _shown()
         for overrides in (
@@ -1608,6 +1635,7 @@ class AuditVocabularyTest(unittest.TestCase):
                 audit.PrivilegeDenied,
                 audit.RecordFailed,
                 audit.OwnershipRefused,
+                audit.GeometryUnconstrained,
             },
             set(failures),
         )
@@ -1627,6 +1655,7 @@ class AuditVocabularyTest(unittest.TestCase):
             audit.ReadFailed,
             audit.PrivilegeDenied,
             audit.RecordFailed,
+            audit.GeometryUnconstrained,
         ):
             self.assertEqual(failure.code, str(failure()))
 
@@ -1768,6 +1797,34 @@ class LiveListUnownedTablesTest(_LiveAdoptionMixin, unittest.TestCase):
                 (table,),
             ),
         )
+
+    def test_a_table_with_an_unconstrained_geometry_is_listed_with_srid_zero(self):
+        from psycopg import sql
+
+        pid = os.getpid()
+        table = f"livetest_ad_{pid}"
+        loose = f"livetest_ad_loose_{pid}"
+        superuser, policy, password, loader, schema = self._arrange([table, loose])
+        self._create_point_table(superuser, schema, table, loader)
+        with superuser.cursor() as cursor:
+            cursor.execute(
+                sql.SQL("CREATE TABLE {} (gid integer, geom geometry)").format(
+                    sql.Identifier(schema, loose)
+                )
+            )
+            cursor.execute(
+                sql.SQL("ALTER TABLE {} OWNER TO {}").format(
+                    sql.Identifier(schema, loose), sql.Identifier(loader)
+                )
+            )
+
+        listed = audit.list_unowned_tables(policy, password)
+
+        self.assertEqual([table, loose], [t.facts.target_table for t in listed])
+        by_name = {t.facts.target_table: t.facts for t in listed}
+        self.assertTrue(by_name[loose].has_unconstrained_srid)
+        self.assertEqual(0, by_name[loose].srid)
+        self.assertFalse(by_name[table].has_unconstrained_srid)
 
     def test_an_owned_table_is_not_listed(self):
         pid = os.getpid()

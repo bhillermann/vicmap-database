@@ -49,7 +49,11 @@ def _require_run_timestamp(value: object) -> str:
 
 @dataclass(frozen=True)
 class GeometryColumn:
-    """One geometry column of a live table (``geometry_columns``)."""
+    """One geometry column of a live table (``geometry_columns``).
+
+    PostGIS reports ``srid = 0`` for an unconstrained column. A legacy table
+    can have one, so it must be representable (so the listing can show it) but
+    is never adoptable: see ``TableFacts.has_unconstrained_srid``."""
 
     column: str
     geometry_type: str
@@ -66,9 +70,9 @@ class GeometryColumn:
         if (
             isinstance(self.srid, bool)
             or not isinstance(self.srid, int)
-            or not 1 <= self.srid <= _MAX_SRID
+            or not 0 <= self.srid <= _MAX_SRID
         ):
-            raise ValueError("srid must be an integer from 1 to 998999")
+            raise ValueError("srid must be an integer from 0 to 998999")
 
 
 @dataclass(frozen=True)
@@ -112,6 +116,14 @@ class TableFacts:
     @property
     def srid(self) -> int | None:
         return self.geometry[0].srid if len(self.geometry) == 1 else None
+
+    @property
+    def has_unconstrained_srid(self) -> bool:
+        """True when any geometry column has no SRID constraint (``srid`` 0).
+        Such a table is shown but never adopted: there is no SRID to record
+        or to re-check."""
+
+        return any(column.srid == 0 for column in self.geometry)
 
 
 def schema_digest(columns: Sequence[tuple[str, str, bool]]) -> str:
