@@ -41,8 +41,8 @@ Requirements for this milestone. Each maps to roadmap phases.
 
 ### Legacy Adoption
 
-- [ ] **ADOPT-01**: The existing `vicmap.vmadd_address`, and any other published table that no order owns, gains an owning order and an adoption audit record only after the operator confirms its live state (table OID, exact row count, geometry type, SRID) interactively and that OID and row count are re-checked inside the write transaction. Adoption writes no publication marker, so provenance is never asserted for a run that cannot be proven (amended 2026-11-05 per D-113/D-120: a fresh OK0VUZ publish never failed as UNPROVEN)
-- [ ] **ADOPT-02**: Adoption is an explicit, interactive, per-table operator action. Publishing refuses to replace any live table that no order owns, and hard-stops (naming both orders) when a different order owns it; a table that does not yet exist publishes and records its owning order in the same transaction (amended 2026-11-05 per D-122/D-123/D-125)
+- [x] **ADOPT-01**: The existing `vicmap.vmadd_address`, and any other published table that no order owns, gains an owning order and an adoption audit record only after the operator confirms its live state (table OID, exact row count, geometry type, SRID) interactively and that OID and row count are re-checked inside the write transaction. Adoption writes no publication marker, so provenance is never asserted for a run that cannot be proven (amended 2026-11-05 per D-113/D-120: a fresh OK0VUZ publish never failed as UNPROVEN)
+- [x] **ADOPT-02**: Adoption is an explicit, interactive, per-table operator action. Publishing refuses to replace any live table that no order owns, and hard-stops (naming both orders) when a different order owns it; a table that does not yet exist publishes and records its owning order in the same transaction (amended 2026-11-05 per D-122/D-123/D-125)
 
 ### Baseline Report
 
@@ -100,8 +100,8 @@ Which phases cover which requirements. Updated during roadmap creation.
 | BATCH-07 | Phase 9 | Pending |
 | OPS-01 | Phase 9 | Pending |
 | OPS-02 | Phase 9 | Pending |
-| ADOPT-01 | Phase 7 | Pending |
-| ADOPT-02 | Phase 7 | Pending |
+| ADOPT-01 | Phase 7 | Complete |
+| ADOPT-02 | Phase 7 | Complete |
 | RPT-01a | Phase 6 | Complete |
 | RPT-01b | Phase 9 | Pending |
 | RPT-02a | Phase 6 | Complete |

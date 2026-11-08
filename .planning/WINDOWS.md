@@ -1,10 +1,10 @@
 ---
 schema_version: 1
-open_count: 3
+open_count: 4
 waived_count: 0
 fixed_count: 13
-total_count: 16
-last_updated: 2026-09-29T06:14:07.824Z
+total_count: 17
+last_updated: 2026-11-08T23:40:24.137Z
 ---
 
 # Broken Windows Ledger
@@ -31,6 +31,7 @@ last_updated: 2026-09-29T06:14:07.824Z
 | 14 | 04 | unrun-verify | tests/test_publish.py |  | Live negative write-not-denied proof (T-04-02, security-critical) is a skip-guarded placeholder; run against live DB with a deliberately writable reader-equivalent role | fixed | LiveReaderWriteNotDeniedTest induced live-green 2026-09-25 (5d38f2b); re-run green 2026-09-28 | 2026-09-23T05:04:48.206Z | 2026-09-28T06:30:00.000Z |
 | 15 | 04 | unrun-verify | tests/test_publish.py |  | Live publish_order.py full-run test (load-config -> gate/promote -> reader-verify -> summary, exit 0 + summary.json) is a skip-guarded placeholder; run against a fully provisioned live DB | fixed | LivePublishOrderFullRunTest implemented (703f85c): drives publish_order.main end to end, exit 0 + summary.json; run green live 2026-09-28 | 2026-09-23T05:24:20.388Z | 2026-09-28T06:30:00.000Z |
 | 16 | 04 | deviation | vicmap_acquire/publish.py |  | publish_order.py has no resume path after a committed promotion: _promote_layer consumes the staging table via ALTER TABLE ... SET SCHEMA, so any re-run re-enters promote_order and hard-fails with UndefinedTable, reported as the closed pub_promotion_failed. A failure in a POST-commit step (verify_reader_access, read_layer_validations, assemble_summary, write_summary) therefore strands the run permanently and is misreported as a promotion failure. Observed live 2026-09-24: vicmap.vmadd_address promoted and committed (4222035 rows, canonical names, reader SELECT granted), vicmap_staging left empty, summary.json never written, and the retry printed pub_promotion_failed. Fix: detect an already-published generation for this (run_ts, manifest_digest) and skip promotion so the reader proof and EVID-01 summary can complete. | fixed | Fixed across phase 05.1 (27a2b1e..fa0787d, 15661bf): publish_order.py's promote_or_resume now classifies every layer against vicmap_audit.publication markers and live pg_class OIDs before any DDL runs, and resumes a committed promotion instead of re-entering it. Proven live by LivePublishOrderResumeTest: it reproduces the 2026-09-24 incident (run 1 publishes with VICMAP_READER_PASSWORD unset, commits, then fails closed as reader_role_unavailable post-commit), then a plain re-run exits 0 with the marker's server_version and the published table's oid/xmin unchanged, promotion reported as resumed, and no promotion DDL executed. Full suite 704 OK / 0 skipped, live grants t\|t\|f\|f on vicmap_audit.publication, live DSNs (2026-09-29). | 2026-09-24T07:09:27.495Z | 2026-09-29T06:14:07.824Z |
+| 17 | 07 | deviation | tests/test_manifest.py | 1302 | LiveDeliveryRegressionTest pins the 2026-09-09 OK0VUZ delivery; after D-129 the fixed artifact path holds the 2026-11-04 delivery, so it fails 4222035 != 4232211 (passes against artifacts/superseded-20260909/) | open |  | 2026-11-08T23:40:24.137Z |  |
 
 ````json
 [
@@ -225,6 +226,19 @@ last_updated: 2026-09-29T06:14:07.824Z
     "reason": "Fixed across phase 05.1 (27a2b1e..fa0787d, 15661bf): publish_order.py's promote_or_resume now classifies every layer against vicmap_audit.publication markers and live pg_class OIDs before any DDL runs, and resumes a committed promotion instead of re-entering it. Proven live by LivePublishOrderResumeTest: it reproduces the 2026-09-24 incident (run 1 publishes with VICMAP_READER_PASSWORD unset, commits, then fails closed as reader_role_unavailable post-commit), then a plain re-run exits 0 with the marker's server_version and the published table's oid/xmin unchanged, promotion reported as resumed, and no promotion DDL executed. Full suite 704 OK / 0 skipped, live grants t|t|f|f on vicmap_audit.publication, live DSNs (2026-09-29).",
     "recorded_at": "2026-09-24T07:09:27.495Z",
     "resolved_at": "2026-09-29T06:14:07.824Z"
+  },
+  {
+    "id": 17,
+    "kind": "deviation",
+    "phase": "07",
+    "file": "tests/test_manifest.py",
+    "line": 1302,
+    "description": "LiveDeliveryRegressionTest pins the 2026-09-09 OK0VUZ delivery; after D-129 the fixed artifact path holds the 2026-11-04 delivery, so it fails 4222035 != 4232211 (passes against artifacts/superseded-20260909/)",
+    "status": "open",
+    "reason": "",
+    "recorded_at": "2026-11-08T23:40:24.137Z",
+    "resolved_at": null,
+    "milestone": "v0.2"
   }
 ]
 ````

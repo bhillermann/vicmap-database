@@ -76,7 +76,7 @@ Plans:
 
 *Premise corrected 2026-11-05 (07-CONTEXT.md D-113): a fresh OK0VUZ publish never failed as UNPROVEN; the real gap was that publishing silently replaced any live table no order owns.*
 
-**Plans**: 5/6 plans executed
+**Plans**: 6/6 plans executed
 
 Plans:
 **Wave 1**
@@ -91,7 +91,7 @@ Plans:
 - [x] 07-05-PLAN.md — Interactive `adopt_tables.py` (`--list` read-only, TTY refusal, explicit `accept`, override confirmation) with a real-pty end-to-end test
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 07-06-PLAN.md — BLOCKING D-128 real adoption of `vicmap.vmadd_address` (compared against QGIS), the D-129 decision (deadline 2026-11-12T11:09:22Z) and the optional fresh OK0VUZ publish
+- [x] 07-06-PLAN.md — BLOCKING D-128 real adoption of `vicmap.vmadd_address` (compared against QGIS), the D-129 decision (deadline 2026-11-12T11:09:22Z) and the optional fresh OK0VUZ publish
 
 ### Phase 8: Operator-Supplied Zip Ingestion
 

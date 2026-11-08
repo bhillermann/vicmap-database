@@ -4,17 +4,17 @@ milestone: v0.2
 milestone_name: Load All Layers
 current_phase: 07
 current_phase_name: Audit Foundation and Legacy Adoption
-status: executing
-stopped_at: Completed 07-05-PLAN.md
-last_updated: "2026-11-05T22:34:11.256Z"
+status: verifying
+stopped_at: Completed 07-06-PLAN.md
+last_updated: "2026-11-08T23:40:52.490Z"
 last_activity: 2026-11-05
 last_activity_desc: Phase 07 execution started
-state_head: 3fd7dfa9cb9dd380a9a250fd141db720aca4cea0
+state_head: 8cbdba0b44a2b11430baa1e68c8d186dfed7a26f
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 13
-  completed_plans: 12
+  completed_plans: 13
   percent: 20
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 
 **Milestone:** v0.2 Load All Layers
 **Current phase:** 07
-**Status:** Ready to execute
+**Status:** Phase complete — ready for verification
 
 ## Session Log
 
@@ -48,15 +48,15 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 
 Phase: 07 (Audit Foundation and Legacy Adoption) — EXECUTING
 Plan: 6 of 6
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-11-05 — Phase 07 execution started
 
 Progress: [████████████████████] 7/7 plans ([██░░░░░░░░] 20%); phases 1/5 (20%)
 
 ## Session
 
-**Last session:** 2026-11-05T22:34:11.180Z
-**Stopped at:** Completed 07-05-PLAN.md
+**Last session:** 2026-11-08T23:40:52.428Z
+**Stopped at:** Completed 07-06-PLAN.md
 **Resume file:** None
 
 Next: /gsd-discuss-phase 7 (no 07-CONTEXT.md yet)
@@ -111,6 +111,7 @@ Next: /gsd-discuss-phase 7 (no 07-CONTEXT.md yet)
 | Phase 07 P03 | 13min | 3 tasks | 4 files |
 | Phase 07 P04 | 45min | 2 tasks | 4 files |
 | Phase 07 P05 | 15min | 2 tasks | 2 files |
+| Phase 07 P06 | 3 days (operator checkpoints) | 3 tasks | 1 files |
 
 ## Decisions
 
@@ -230,6 +231,8 @@ Next: /gsd-discuss-phase 7 (no 07-CONTEXT.md yet)
 - [Phase 07]: 07-05: ACCEPT/REJECT never start an adopt_tables override although they fit [A-Z0-9]{6}
 - [Phase 07]: 07-05: adopt_tables prints inventory status only from closed OrderStatus and geometry column names only as plain identifiers
 - [Phase 07]: 07-05: a changed or already-owned table does not stop the adoption review; the run exits 1 at the end
+- [Phase 07]: D-128: operator adopted vicmap.vmadd_address for OK0VUZ after a QGIS comparison (name, Point, EPSG:7899; QGIS estimate 4184877 from an older copy accepted as approximate for the exact 4222035); no publication marker
+- [Phase 07]: D-129: operator chose publish-now; the fresh OK0VUZ delivery (run 20261108T225016Z, 4232211 rows, OID 1620821) published under the adopted owner with no new claim; old artifact pair moved to artifacts/superseded-20260909/
 
 ### Pending Todos
 
@@ -241,6 +244,7 @@ None yet.
 - [Phase 6] D-109's 15-day link retention is operator-stated, not measured; Phase 9 must measure it before relying on `downloadable`.
 - [Phase 6] D-112 accepted residual risk: a forged legacy-shape Authentication-Results header can count on an inbound path where Exchange adds no header of its own (all 413 observed messages carry exactly one Exchange-stamped header).
 - [Phase 6] IN-01: the `newer_unauthenticated_message` note is sender-influenceable. In Phase 9 it must mean "needs operator review", never a permanent download refusal; any hold must clear on operator acknowledgement or a newer authenticated delivery.
+- Full suite has 1 failure since D-129: test_manifest.LiveDeliveryRegressionTest pins the 2026-09-09 OK0VUZ delivery, but artifacts/Order_OK0VUZ.zip now holds the 2026-11-04 delivery (4222035 != 4232211). Fixture drift, not a code regression (passes against artifacts/superseded-20260909/); needs a decision on how to re-pin
 
 ## Accumulated Context
 
