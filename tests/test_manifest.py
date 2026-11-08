@@ -1167,16 +1167,24 @@ class MainFaultyRenderTest(_DiscoveryConfigMixin, unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 REAL_ORDER_ID = "OK0VUZ"
-REAL_ARTIFACT = REPO_ROOT / "artifacts" / f"Order_{REAL_ORDER_ID}.zip"
-REAL_PROVENANCE_SIDECAR = REPO_ROOT / "artifacts" / f"Order_{REAL_ORDER_ID}.provenance.json"
+# A fixed, git-ignored copy of the 2026-09-09 delivery, never the live
+# acquisition path artifacts/Order_OK0VUZ.zip: a newer delivery there
+# (D-129, 2026-11-04) must not change what this regression pins.
+REAL_FIXTURE_DIR = REPO_ROOT / "artifacts" / "regression" / f"{REAL_ORDER_ID}-20260909"
+REAL_ARTIFACT = REAL_FIXTURE_DIR / f"Order_{REAL_ORDER_ID}.zip"
+REAL_PROVENANCE_SIDECAR = REAL_FIXTURE_DIR / f"Order_{REAL_ORDER_ID}.provenance.json"
+REAL_ARTIFACT_SHA256 = "6a7868094ccab5b01fed11aec34587bd7e92bacdc35935b3c2835df21665411b"
 
 
 class LiveDeliveryRegressionTest(unittest.TestCase):
-    """Opt-in regression against the real ``artifacts/Order_OK0VUZ.zip``.
+    """Opt-in regression against a pinned copy of the real 2026-09-09 delivery.
+
+    The fixture lives at ``artifacts/regression/OK0VUZ-20260909/`` and is
+    identified by ``REAL_ARTIFACT_SHA256``; a different file there fails
+    loudly rather than being measured against these pinned facts.
 
     Skipped unless both the real artifact and its provenance sidecar are
-    present on disk (produced by a fresh acquisition run or
-    ``python read_mailbox.py --provenance-only``), so the deterministic
+    present on disk, so the deterministic
     suite stays portable -- mirrors Phase 1's opt-in live-check pattern
     (01-11/01-13/01-14, ``01-LIVE-VERIFICATION.md``). When present, this
     test drives the complete ``run_discovery`` path against the real
@@ -1192,7 +1200,7 @@ class LiveDeliveryRegressionTest(unittest.TestCase):
 
     @unittest.skipUnless(
         REAL_ARTIFACT.is_file() and REAL_PROVENANCE_SIDECAR.is_file(),
-        "requires artifacts/Order_OK0VUZ.zip and its provenance sidecar on disk",
+        "requires artifacts/regression/OK0VUZ-20260909/ (the pinned 2026-09-09 delivery and its sidecar)",
     )
     def test_real_delivery_produces_the_pinned_manifest(self):
         import time
@@ -1205,6 +1213,11 @@ class LiveDeliveryRegressionTest(unittest.TestCase):
         # Independent proof the test never mutates the real artifact --
         # measured before and after (see the end of this test).
         sha256_before, byte_count_before = _sha256_and_size(REAL_ARTIFACT)
+        self.assertEqual(
+            REAL_ARTIFACT_SHA256,
+            sha256_before,
+            "the regression fixture is not the pinned 2026-09-09 delivery",
+        )
 
         provenance = read_provenance_sidecar(REAL_ARTIFACT, order_id=REAL_ORDER_ID)
 

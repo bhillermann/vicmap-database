@@ -25,3 +25,9 @@ Out-of-scope discoveries logged during execution. Not fixed here.
   This is a fixture/data drift, not a code regression. The fix is a choice about what the test
   means (re-pin to the new delivery, pin by sha256 to a stable fixture location, or restore the
   old pair), so it is left for the orchestrator or operator.
+- **Resolved 2026-11-09 (operator chose "pin to a fixed copy"):** the 2026-09-09 pair moved from
+  `artifacts/superseded-20260909/` to the git-ignored fixture folder
+  `artifacts/regression/OK0VUZ-20260909/`. The test now reads only that folder and asserts the
+  artifact's sha256 (`6a786809...`), so a newer delivery at the live path can no longer change it;
+  pointing it at the November file fails on the sha256 assertion (measured). Full suite 1201 OK,
+  0 skipped. WINDOWS #17 marked fixed.

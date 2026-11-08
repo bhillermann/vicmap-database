@@ -244,7 +244,6 @@ None yet.
 - [Phase 6] D-109's 15-day link retention is operator-stated, not measured; Phase 9 must measure it before relying on `downloadable`.
 - [Phase 6] D-112 accepted residual risk: a forged legacy-shape Authentication-Results header can count on an inbound path where Exchange adds no header of its own (all 413 observed messages carry exactly one Exchange-stamped header).
 - [Phase 6] IN-01: the `newer_unauthenticated_message` note is sender-influenceable. In Phase 9 it must mean "needs operator review", never a permanent download refusal; any hold must clear on operator acknowledgement or a newer authenticated delivery.
-- Full suite has 1 failure since D-129: test_manifest.LiveDeliveryRegressionTest pins the 2026-09-09 OK0VUZ delivery, but artifacts/Order_OK0VUZ.zip now holds the 2026-11-04 delivery (4222035 != 4232211). Fixture drift, not a code regression (passes against artifacts/superseded-20260909/); needs a decision on how to re-pin
 
 ## Accumulated Context
 

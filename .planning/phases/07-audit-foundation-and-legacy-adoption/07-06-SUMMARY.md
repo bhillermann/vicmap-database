@@ -282,3 +282,8 @@ PROHIB-25 stays `unresolved` in the plan register (no wired check). Its evidence
 - Commits: 0 measured from plan_head_before 8cbdba0 to plan_head_after 8cbdba0. That is correct for this plan, which changes no code; only the closing docs commit follows.
 - `D-129 outcome:` lines: exactly 1. The credential wording contains "read-only" and "tenant-wide". There is no "mailbox-scoped", "per-mailbox" or URL text.
 - Task 3 verify: `d129 published ok`. Full suite: 1201 run, 1 failure (the documented fixture drift), 0 skipped.
+
+## Post-plan fix (2026-11-09)
+
+- The operator chose to pin `test_manifest.LiveDeliveryRegressionTest` to a fixed copy. The 2026-09-09 artifact pair was moved again, from `artifacts/superseded-20260909/` to `artifacts/regression/OK0VUZ-20260909/` (git-ignored). The test now reads only that folder and asserts the artifact sha256 `6a7868094ccab5b01fed11aec34587bd7e92bacdc35935b3c2835df21665411b`.
+- Measured: pointed at the November delivery, the test fails on that assertion. Full suite: 1201 tests, OK, 0 skipped. WINDOWS #17 is fixed.
