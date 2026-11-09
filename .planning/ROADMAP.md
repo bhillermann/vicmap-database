@@ -24,7 +24,7 @@
 **Milestone Goal:** Establish a verified PostGIS baseline of every Vicmap order in the `automations@` inbox, loading each order's latest delivery and completing expired orders from operator-supplied zips.
 
 - [x] **Phase 6: Inbox Inventory, Classification and Report** - Operator can scan the whole inbox, see every order classified, and receive a redacted report — including an inventory-only mode (completed 2026-11-04)
-- [ ] **Phase 7: Audit Foundation and Legacy Adoption** - Durable audit schema exists, every published table has one owning order, and the legacy `vmadd_address` table is adopted by an operator-confirmed action
+- [x] **Phase 7: Audit Foundation and Legacy Adoption** - Durable audit schema exists, every published table has one owning order, and the legacy `vmadd_address` table is adopted by an operator-confirmed action (completed 2026-11-09)
 - [ ] **Phase 8: Operator-Supplied Zip Ingestion** - Operator can supply zips for expired orders via CLI arg or drop folder, gated on trusted inbox evidence
 - [ ] **Phase 9: Batch Orchestrator** - Operator can run one command to process every eligible order with failure isolation, collision protection, and durable idempotent audit records
 - [ ] **Phase 10: Baseline Completion Report** - Operator can confirm every downloadable or expired order is published and reader-readable
@@ -76,7 +76,7 @@ Plans:
 
 *Premise corrected 2026-11-05 (07-CONTEXT.md D-113): a fresh OK0VUZ publish never failed as UNPROVEN; the real gap was that publishing silently replaced any live table no order owns.*
 
-**Plans**: 6/6 plans executed
+**Plans**: 6/6 plans complete
 
 Plans:
 **Wave 1**
