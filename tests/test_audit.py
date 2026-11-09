@@ -175,6 +175,49 @@ class LiveOwnershipTracerTest(_LiveAuditMixin, unittest.TestCase):
         )
         self.assertEqual(0, cursor.fetchone()[0])
 
+    def test_a_live_view_or_partition_is_refused_as_not_a_table(self):
+        # WR-02 against the real catalog: the guard must agree with the listing
+        # about which live relations are adoptable.
+        pid = os.getpid()
+        publish_schema = f"livetest_ntpub_{pid}"
+        view = f"livetest_ntview_{pid}"
+        parent = f"livetest_ntparent_{pid}"
+        part = f"livetest_ntpart_{pid}"
+        table = f"livetest_nttable_{pid}"
+
+        _connection, cursor = self._provisioned_transaction()
+        cursor.execute(f'CREATE SCHEMA "{publish_schema}"')
+        cursor.execute(f'CREATE TABLE "{publish_schema}"."{table}" (id integer)')
+        cursor.execute(f'CREATE VIEW "{publish_schema}"."{view}" AS SELECT 1 AS id')
+        cursor.execute(
+            f'CREATE TABLE "{publish_schema}"."{parent}" (id integer) '
+            "PARTITION BY RANGE (id)"
+        )
+        cursor.execute(
+            f'CREATE TABLE "{publish_schema}"."{part}" '
+            f'PARTITION OF "{publish_schema}"."{parent}" FOR VALUES FROM (0) TO (10)'
+        )
+        cursor.execute("SET ROLE vicmap_loader")
+
+        expected = {
+            view: audit.OwnershipDecision.LIVE_NOT_A_TABLE,
+            part: audit.OwnershipDecision.LIVE_NOT_A_TABLE,
+            table: audit.OwnershipDecision.UNOWNED_LIVE,
+            # a partitioned parent is adoptable, exactly as the listing says
+            parent: audit.OwnershipDecision.UNOWNED_LIVE,
+        }
+        for target, decision in expected.items():
+            with self.subTest(target=target):
+                with self.assertRaises(audit.OwnershipRefused) as refused:
+                    audit.claim_targets(
+                        cursor,
+                        order_id=f"LTA{pid}",
+                        run_ts="20261105T000000Z",
+                        manifest_digest="a" * 64,
+                        publish_schema=publish_schema,
+                        target_tables=(target,),
+                    )
+                self.assertIs(decision, refused.exception.decision)
 
 
 _D = audit.OwnershipDecision
@@ -213,9 +256,36 @@ class OwnershipDecisionTest(unittest.TestCase):
 
     def test_decision_values_are_closed_strings(self):
         self.assertEqual(
-            {"claim_new", "owned_by_this_order", "unowned_live", "owned_by_other_order"},
+            {
+                "claim_new",
+                "owned_by_this_order",
+                "unowned_live",
+                "owned_by_other_order",
+                "live_not_a_table",
+            },
             {d.value for d in _D},
         )
+
+    def test_a_live_relation_adoption_cannot_list_has_its_own_decision(self):
+        # WR-02: only an unowned live relation is affected; an owner still wins
+        # and a name nothing holds is still free.
+        for live_oid, owner, adoptable, decision in (
+            (7, None, False, _D.LIVE_NOT_A_TABLE),
+            (7, None, True, _D.UNOWNED_LIVE),
+            (7, "AAA111", False, _D.OWNED_BY_THIS_ORDER),
+            (7, "BBB222", False, _D.OWNED_BY_OTHER_ORDER),
+            (None, None, False, _D.CLAIM_NEW),
+        ):
+            with self.subTest(live_oid=live_oid, owner=owner, adoptable=adoptable):
+                self.assertIs(
+                    decision,
+                    audit.decide_ownership(
+                        live_oid=live_oid,
+                        owner=owner,
+                        order_id="AAA111",
+                        live_is_adoptable=adoptable,
+                    ),
+                )
 
 
 class _ModelCursor:
@@ -239,11 +309,12 @@ class _ModelCursor:
     def execute(self, query, params=None):
         text = query if isinstance(query, str) else query.as_string(None)
         self.statements.append(text)
-        if text.startswith("SELECT (SELECT c.oid FROM pg_class c"):
+        if text.startswith("WITH live AS (SELECT c.oid"):
             _schema, target, _target = params
             self._row = (
                 1 if target in self._live else None,
                 self._owner_of(target),
+                True,
             )
         elif text.startswith("INSERT INTO"):
             target, order_id, _run_ts, _digest = params
@@ -401,8 +472,11 @@ class _RecordingCursor:
         text = query if isinstance(query, str) else query.as_string(None)
         self.statements.append(text)
         self.params.append(params)
-        if text.startswith("SELECT (SELECT c.oid FROM pg_class c"):
-            self._row = self.state[params[1]]
+        if text.startswith("WITH live AS (SELECT c.oid"):
+            row = self.state[params[1]]
+            # (live_oid, owner) or (live_oid, owner, adoptable); adoptable
+            # defaults to True so the older two-column scripts stay valid.
+            self._row = row if len(row) == 3 else (*row, True)
         elif text.startswith("INSERT INTO"):
             self._row = self.claim.get(params[0], (params[1],))
         elif text.startswith("SELECT order_id FROM"):
@@ -475,6 +549,26 @@ class ClaimTargetsCompositionTest(unittest.TestCase):
         self.assertIs(_D.UNOWNED_LIVE, raised.exception.decision)
         self.assertEqual(1, len(cursor.statements))
 
+    def test_a_live_non_table_is_refused_with_its_own_reason(self):
+        cursor = _RecordingCursor(state={"a_t": (5, None, False)})
+        with self.assertRaises(audit.OwnershipRefused) as raised:
+            audit.claim_targets(cursor, target_tables=("a_t",), **_GOOD)
+        self.assertIs(_D.LIVE_NOT_A_TABLE, raised.exception.decision)
+        self.assertEqual("pub_target_not_a_table", str(raised.exception))
+        self.assertIsNone(raised.exception.owner_order_id)
+        self.assertEqual(1, len(cursor.statements))
+
+    def test_the_state_read_uses_the_same_predicate_as_the_listing(self):
+        # WR-02: the guard and the listing must agree on what is adoptable.
+        text = audit._STATE_SQL
+        for fragment in (
+            "c.relkind IN ('r', 'p')",
+            "NOT c.relispartition",
+            "d.deptype = 'e'",
+        ):
+            self.assertIn(fragment, text)
+            self.assertIn(fragment, audit._UNOWNED_SQL)
+
     def test_invalid_arguments_raise_value_error_with_zero_statements(self):
         bad_cases = {
             "duplicate": dict(target_tables=("a_t", "a_t")),
@@ -505,6 +599,10 @@ class ClaimTargetsCompositionTest(unittest.TestCase):
         self.assertEqual("pub_target_unowned", str(unowned))
         self.assertEqual("pub_target_owned_by_other_order", str(other))
         self.assertEqual(unowned.code, str(unowned))
+        not_a_table = audit.OwnershipRefused(
+            decision=_D.LIVE_NOT_A_TABLE, target_table="a_t", owner_order_id=None
+        )
+        self.assertEqual("pub_target_not_a_table", str(not_a_table))
         for bad in (_D.CLAIM_NEW, _D.OWNED_BY_THIS_ORDER):
             with self.assertRaises(ValueError):
                 audit.OwnershipRefused(
@@ -1643,9 +1741,9 @@ class AuditVocabularyTest(unittest.TestCase):
             with self.subTest(failure=failure.__name__):
                 self.assertIn(failure.code, registered)
 
-    def test_both_ownership_refusal_codes_are_registered(self):
+    def test_every_ownership_refusal_code_is_registered(self):
         registered = {reason.value for reason in evidence.ReasonCode}
-        self.assertEqual(2, len(audit._REFUSAL_CODES))
+        self.assertEqual(3, len(audit._REFUSAL_CODES))
         for code in audit._REFUSAL_CODES.values():
             self.assertIn(code, registered)
 

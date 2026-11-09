@@ -75,7 +75,8 @@ any DDL for any layer, the promotion transaction calls
 ``audit.claim_targets`` for all of the order's targets. A target that is live
 but unowned refuses the whole order (``TargetUnowned``: adopt it first); a
 target owned by a different order hard-stops it (``TargetOwnedByOtherOrder``,
-naming the owner); a target this order already owns proceeds and writes
+naming the owner); a name held by a relation ``adopt_tables`` can never list (a
+view, foreign table, partition) is refused as ``TargetNotATable``; a target this order already owns proceeds and writes
 nothing; a target that does not exist yet is claimed by an ``order_layers``
 row. The claim runs on the same cursor and commits at the same commit as the
 DDL and the D-81 markers, so a rollback un-claims and the owner row's
@@ -364,6 +365,23 @@ class TargetUnowned(PublishFailure):
         super().__init__()
 
 
+class TargetNotATable(PublishFailure):
+    """WR-02: the target name is held by a relation that is not an adoptable
+    table (a view, foreign table, partition or extension-owned table).
+    Refused before any DDL, like ``TargetUnowned``, but with its own reason:
+    ``adopt_tables`` can never list such a relation, so "adopt it" would be a
+    dead end. ``owner_order_id`` is always ``None``."""
+
+    code = "pub_target_not_a_table"
+
+    def __init__(self, *, target_table: str, owner_order_id: str | None = None) -> None:
+        self.target_table = evidence._require_target_table(target_table)
+        if owner_order_id is not None:
+            raise ValueError("a non-table target has no owner")
+        self.owner_order_id = None
+        super().__init__()
+
+
 class TargetOwnedByOtherOrder(PublishFailure):
     """D-125: a target table is owned by a different order. The order is
     hard-stopped before any DDL for any layer, and the failure names both
@@ -385,6 +403,8 @@ def _ownership_failure(refusal: "audit.OwnershipRefused") -> PublishFailure:
 
     if refusal.decision is audit.OwnershipDecision.UNOWNED_LIVE:
         return TargetUnowned(target_table=refusal.target_table)
+    if refusal.decision is audit.OwnershipDecision.LIVE_NOT_A_TABLE:
+        return TargetNotATable(target_table=refusal.target_table)
     return TargetOwnedByOtherOrder(
         target_table=refusal.target_table, owner_order_id=refusal.owner_order_id
     )

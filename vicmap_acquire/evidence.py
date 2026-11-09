@@ -168,6 +168,8 @@ class ReasonCode(str, Enum):
     ADOPT_TARGET_CHANGED = "adopt_target_changed"
     # Review WR-01: a legacy table whose geometry column has no SRID (0).
     ADOPT_GEOMETRY_UNCONSTRAINED = "adopt_geometry_unconstrained"
+    # Review WR-02: the target name is held by a relation adoption can never list.
+    PUB_TARGET_NOT_A_TABLE = "pub_target_not_a_table"
 
 
 _FAILURE_POLICY = MappingProxyType(
@@ -438,6 +440,12 @@ _FAILURE_POLICY = MappingProxyType(
         ReasonCode.PUB_TARGET_UNOWNED: (
             Stage.DB_PUBLISH,
             "adopt_the_live_table_with_adopt_tables_then_republish",
+        ),
+        # WR-02: a view, foreign table, partition or extension-owned table
+        # holds the name; adopt_tables cannot list it, so it is not adoptable.
+        ReasonCode.PUB_TARGET_NOT_A_TABLE: (
+            Stage.DB_PUBLISH,
+            "resolve_the_non_table_relation_holding_the_target_name",
         ),
         # D-125: another order owns the table; never replaced silently.
         ReasonCode.PUB_TARGET_OWNED_BY_OTHER_ORDER: (

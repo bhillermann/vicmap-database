@@ -551,6 +551,19 @@ class OwnershipRefusalRenderingTest(unittest.TestCase):
         self.assertEqual("vmadd_address", failure["target_table"])
         self.assertEqual(_ORDER_ID, failure["order_id"])
 
+    def test_a_non_table_target_names_the_table_and_no_owner(self):
+        failure = self._render(publish.TargetNotATable(target_table="vmadd_address"))
+        self.assertEqual(
+            {"event", "hint", "order_id", "reason", "stage", "target_table"},
+            set(failure),
+        )
+        self.assertEqual("pub_target_not_a_table", failure["reason"])
+        self.assertEqual("db_publish", failure["stage"])
+        self.assertEqual("vmadd_address", failure["target_table"])
+        self.assertEqual(
+            "resolve_the_non_table_relation_holding_the_target_name", failure["hint"]
+        )
+
     def test_other_publish_failures_render_exactly_as_before(self):
         for error in (
             publish.PromotionFailed(),

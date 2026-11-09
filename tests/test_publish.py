@@ -132,9 +132,9 @@ class _FakeCursor:
         elif "order_layers" in text and "pg_class" in text:
             # One-snapshot state read; params are (schema, target, target).
             self._connection.state_reads.append(params[1])
-            self._rows = [
-                self._connection.ownership_state.get(params[1], (None, None))
-            ]
+            state = self._connection.ownership_state.get(params[1], (None, None))
+            # (live_oid, owner[, adoptable]); adoptable defaults to True.
+            self._rows = [state if len(state) == 3 else (*state, True)]
         elif "INSERT INTO" in text and "publication" in text:
             self._rows = list(self._connection.marker_rows)
         elif "staging_validation" in text:
@@ -574,6 +574,21 @@ class OwnershipGuardCompositionTest(unittest.TestCase):
         self._assert_no_ddl_and_no_marker(connection)
         self.assertEqual([], self._claims(connection))
 
+    def test_a_live_non_table_target_is_refused_before_any_ddl_with_its_own_reason(self):
+        connection = self._connection(
+            ownership_state={"vmadd_address": (4242, None, False)}
+        )
+        with self.assertRaises(publish.TargetNotATable) as caught:
+            self._promote(connection)
+        self.assertEqual("vmadd_address", caught.exception.target_table)
+        self.assertIsNone(caught.exception.owner_order_id)
+        self.assertEqual("pub_target_not_a_table", caught.exception.code)
+        self.assertNotIsInstance(caught.exception, publish.TargetUnowned)
+        self.assertEqual(1, connection.rollback_count)
+        self.assertEqual(1, connection.commit_count)
+        self._assert_no_ddl_and_no_marker(connection)
+        self.assertEqual([], self._claims(connection))
+
     def test_target_owned_by_another_order_is_hard_stopped_before_any_ddl(self):
         connection = self._connection(
             ownership_state={"vmadd_address": (4242, "OTHER1")}
@@ -694,6 +709,10 @@ class OwnershipGuardCompositionTest(unittest.TestCase):
             self.assertNotIsInstance(failure, publish.PromotionFailed)
 
     def test_failure_fields_are_validated(self):
+        with self.assertRaises(ValueError):
+            publish.TargetNotATable(target_table="Bad Name")
+        with self.assertRaises(ValueError):
+            publish.TargetNotATable(target_table="vmadd_address", owner_order_id="OTHER1")
         with self.assertRaises(ValueError):
             publish.TargetUnowned(target_table="Bad Name")
         with self.assertRaises(ValueError):

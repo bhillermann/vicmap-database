@@ -308,6 +308,7 @@ class EvidenceContractTest(unittest.TestCase):
             "adopt_not_interactive": "configuration",
             "adopt_target_changed": "db_audit",
             "adopt_geometry_unconstrained": "db_audit",
+            "pub_target_not_a_table": "db_publish",
         }
         self.assertEqual(expected, evidence.reason_stage_vocabulary())
         self.assertEqual(set(expected.values()), {stage.value for stage in evidence.Stage})
@@ -1827,9 +1828,9 @@ class Phase051VocabularyTest(unittest.TestCase):
             "publication_summary", evidence.Stage.PUBLICATION_SUMMARY.value
         )
 
-    def test_totals_are_22_stages_and_65_reasons(self):
+    def test_totals_are_22_stages_and_66_reasons(self):
         self.assertEqual(22, len(list(evidence.Stage)))
-        self.assertEqual(65, len(list(evidence.ReasonCode)))
+        self.assertEqual(66, len(list(evidence.ReasonCode)))
 
     def test_each_new_reason_renders_exactly_event_stage_reason_hint(self):
         for reason in (
@@ -1881,6 +1882,10 @@ class Phase07VocabularyTest(unittest.TestCase):
             "db_audit",
             "constrain_the_geometry_column_srid_then_rerun_adopt_tables",
         ),
+        "pub_target_not_a_table": (
+            "db_publish",
+            "resolve_the_non_table_relation_holding_the_target_name",
+        ),
     }
 
     def _rendered(self, event):
@@ -1911,9 +1916,9 @@ class Phase07VocabularyTest(unittest.TestCase):
                     self._rendered(evidence.SafeFailure(evidence.ReasonCode(reason))),
                 )
 
-    def test_totals_are_22_stages_and_65_reasons(self):
+    def test_totals_are_22_stages_and_66_reasons(self):
         self.assertEqual(22, len(list(evidence.Stage)))
-        self.assertEqual(65, len(list(evidence.ReasonCode)))
+        self.assertEqual(66, len(list(evidence.ReasonCode)))
 
     def test_safe_failure_names_the_table_and_its_owner(self):
         payload = self._rendered(
@@ -2073,9 +2078,9 @@ class Phase06VocabularyTest(unittest.TestCase):
             stream.getvalue(),
         )
 
-    def test_totals_are_22_stages_and_65_reasons(self):
+    def test_totals_are_22_stages_and_66_reasons(self):
         self.assertEqual(22, len(list(evidence.Stage)))
-        self.assertEqual(65, len(list(evidence.ReasonCode)))
+        self.assertEqual(66, len(list(evidence.ReasonCode)))
 
     def test_success_event_renders_exactly_the_documented_keys(self):
         stream = io.StringIO()

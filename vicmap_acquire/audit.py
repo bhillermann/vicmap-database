@@ -73,23 +73,35 @@ class OwnershipDecision(str, Enum):
     OWNED_BY_THIS_ORDER = "owned_by_this_order"
     UNOWNED_LIVE = "unowned_live"
     OWNED_BY_OTHER_ORDER = "owned_by_other_order"
+    # Review WR-02: something occupies the target name that adoption can never
+    # list (a view, foreign table, partition or extension-owned table), so
+    # "adopt it" would be a dead end.
+    LIVE_NOT_A_TABLE = "live_not_a_table"
 
 
 def decide_ownership(
-    *, live_oid: int | None, owner: str | None, order_id: str
+    *,
+    live_oid: int | None,
+    owner: str | None,
+    order_id: str,
+    live_is_adoptable: bool = True,
 ) -> OwnershipDecision:
     """Pure decision, no I/O (D-123, D-125).
 
     An owner always wins over live presence: the owning order proceeds, any
     other order is refused. With no owner, a live table is legacy and unowned
     (refused until it is adopted), and no live table means the table is free to
-    claim."""
+    claim. A live relation that adoption could never list (``live_is_adoptable``
+    false) is refused with its own decision, so the operator is never told to
+    adopt something ``adopt_tables`` will not show."""
 
     if owner is not None:
         if owner == order_id:
             return OwnershipDecision.OWNED_BY_THIS_ORDER
         return OwnershipDecision.OWNED_BY_OTHER_ORDER
     if live_oid is not None:
+        if not live_is_adoptable:
+            return OwnershipDecision.LIVE_NOT_A_TABLE
         return OwnershipDecision.UNOWNED_LIVE
     return OwnershipDecision.CLAIM_NEW
 
@@ -107,12 +119,14 @@ class AuditFailure(RuntimeError):
 _REFUSAL_CODES = {
     OwnershipDecision.UNOWNED_LIVE: "pub_target_unowned",
     OwnershipDecision.OWNED_BY_OTHER_ORDER: "pub_target_owned_by_other_order",
+    OwnershipDecision.LIVE_NOT_A_TABLE: "pub_target_not_a_table",
 }
 
 
 class OwnershipRefused(AuditFailure):
-    """A publish was refused because a target table is live but unowned, or
-    owned by another order. Carries only validated scalars."""
+    """A publish was refused because a target table is live but unowned, owned
+    by another order, or occupied by a relation adoption cannot list. Carries
+    only validated scalars."""
 
     def __init__(
         self,
@@ -132,11 +146,20 @@ class OwnershipRefused(AuditFailure):
         RuntimeError.__init__(self, self.code)
 
 
+# One snapshot: the live relation's OID, the owner, and whether the relation is
+# something ``list_unowned_tables`` could show (the same relkind, partition and
+# extension predicate as ``_UNOWNED_SQL``, so the guard and the listing agree).
 _STATE_SQL = (
-    "SELECT "
-    "(SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-    "WHERE n.nspname = %s AND c.relname = %s), "
-    "(SELECT order_id FROM {table} WHERE target_table = %s)"
+    "WITH live AS (SELECT c.oid, "
+    "(c.relkind IN ('r', 'p') AND NOT c.relispartition "
+    "AND NOT EXISTS (SELECT 1 FROM pg_depend d "
+    "WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid "
+    "AND d.deptype = 'e')) AS adoptable "
+    "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = %s AND c.relname = %s) "
+    "SELECT (SELECT oid FROM live), "
+    "(SELECT order_id FROM {table} WHERE target_table = %s), "
+    "(SELECT adoptable FROM live)"
 )
 _OWNER_SQL = "SELECT order_id FROM {table} WHERE target_table = %s"
 _CLAIM_SQL = (
@@ -223,9 +246,12 @@ def claim_targets(
             sql.SQL(_STATE_SQL).format(table=table),
             (publish_schema, target, target),
         )
-        live_oid, owner = cursor.fetchone()
+        live_oid, owner, adoptable = cursor.fetchone()
         decision = decide_ownership(
-            live_oid=live_oid, owner=owner, order_id=order_id
+            live_oid=live_oid,
+            owner=owner,
+            order_id=order_id,
+            live_is_adoptable=bool(adoptable),
         )
         if decision is OwnershipDecision.CLAIM_NEW:
             cursor.execute(
