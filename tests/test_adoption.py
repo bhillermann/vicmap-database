@@ -14,6 +14,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from vicmap_acquire import adoption, discovery, manifest
 
@@ -416,6 +417,32 @@ class ManifestEvidenceTest(unittest.TestCase):
             hashlib.sha256(body.encode()).hexdigest() + "\n"
         )
         self.assertEqual(((), 1), adoption.collect_manifest_evidence(self.root))
+
+    def _digest_matching_manifest(self, body, order="OK0VUZ", run_ts="20260924T083137Z"):
+        run = self.root / order / run_ts
+        run.mkdir(parents=True)
+        (run / "manifest.json").write_text(body + "\n")
+        (run / "manifest.json.sha256").write_text(
+            hashlib.sha256(body.encode()).hexdigest() + "\n"
+        )
+        return run
+
+    def test_a_deeply_nested_manifest_with_a_matching_sidecar_is_skipped(self):
+        # WR-04: json.loads raises RecursionError here, which is neither a
+        # ValueError nor a ManifestFailure; it must count as one skipped run,
+        # never abort the whole review.
+        self._digest_matching_manifest("[" * 200000 + "]" * 200000)
+        _write_run(self.root, "AAA111", "20260901T000000Z", ["tbl_a"])
+        found, skipped = adoption.collect_manifest_evidence(self.root)
+        self.assertEqual(1, skipped)
+        self.assertEqual(["AAA111"], [e.order_id for e in found])
+
+    def test_a_manifest_that_exhausts_memory_is_skipped(self):
+        self._digest_matching_manifest('{"schema_version": 1}')
+        with mock.patch.object(
+            adoption.manifest, "read_manifest", side_effect=MemoryError
+        ):
+            self.assertEqual(((), 1), adoption.collect_manifest_evidence(self.root))
 
     def test_run_directory_name_must_equal_the_manifest_timestamp(self):
         run = _write_run(self.root, "OK0VUZ", "20260924T083137Z", ["a_tbl"])

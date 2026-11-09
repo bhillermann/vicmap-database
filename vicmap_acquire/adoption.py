@@ -300,7 +300,15 @@ def collect_manifest_evidence(
                 continue
             try:
                 found.append(_read_verified_run(order_directory.name, run_directory))
-            except (manifest.ManifestFailure, OSError, ValueError):
+            except (
+                manifest.ManifestFailure,
+                OSError,
+                ValueError,
+                # WR-04: a digest-matching but hostile file (deeply nested or
+                # enormous JSON) is just another unverifiable manifest.
+                RecursionError,
+                MemoryError,
+            ):
                 skipped += 1
     return tuple(found), skipped
 
