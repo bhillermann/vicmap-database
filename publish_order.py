@@ -38,7 +38,8 @@ for this CLI only: the replace guard lives in ``publish``'s shared promotion
 transaction, so a single-order run can no longer replace a live table that
 no order owns (``pub_target_unowned``: adopt it first with
 ``adopt_tables.py``), nor one another order owns
-(``pub_target_owned_by_other_order``). An ownership refusal's failure line
+(``pub_target_owned_by_other_order``), nor a name held by a view, foreign
+table or partition (``pub_target_not_a_table``). An ownership refusal's failure line
 names the target table and both orders: ``order_id`` is this run's order and
 ``owner_order_id`` the owner (D-125).
 """

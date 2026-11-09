@@ -65,9 +65,9 @@ classification outcome gives ``pub_generation_superseded`` or
 ``pub_generation_ambiguous`` (D-87); ``assemble_summary``/``write_summary``
 give ``pub_summary_failed`` (D-91); ``verify_reader_access`` keeps its own
 ``db_reader_verify`` codes, unaffected. Ownership (D-123/D-125, below) adds
-two: ``pub_target_unowned`` and ``pub_target_owned_by_other_order``, both
-raised from inside the promotion transaction after a rollback, and neither
-ever ``pub_promotion_failed``.
+three: ``pub_target_unowned``, ``pub_target_owned_by_other_order`` and
+``pub_target_not_a_table``, all raised from inside the promotion transaction
+after a rollback, and none ever ``pub_promotion_failed``.
 
 D-123/D-124/D-125 (Phase 7): every target table has at most one owning order
 (``vicmap_audit.order_layers``). Right after ``SELECT version()`` and before
@@ -75,9 +75,9 @@ any DDL for any layer, the promotion transaction calls
 ``audit.claim_targets`` for all of the order's targets. A target that is live
 but unowned refuses the whole order (``TargetUnowned``: adopt it first); a
 target owned by a different order hard-stops it (``TargetOwnedByOtherOrder``,
-naming the owner); a name held by a relation ``adopt_tables`` can never list (a
-view, foreign table, partition) is refused as ``TargetNotATable``; a target this order already owns proceeds and writes
-nothing; a target that does not exist yet is claimed by an ``order_layers``
+naming the owner); a name held by a relation ``adopt_tables`` can never list
+(a view, foreign table, partition) is refused as ``TargetNotATable``; a target
+this order already owns proceeds and writes nothing; a target that does not exist yet is claimed by an ``order_layers``
 row. The claim runs on the same cursor and commits at the same commit as the
 DDL and the D-81 markers, so a rollback un-claims and the owner row's
 ``claimed_at`` equals the marker's ``published_at``. This guard sits in the

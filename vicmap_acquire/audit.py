@@ -224,8 +224,9 @@ def claim_targets(
     from one snapshot. Only ``CLAIM_NEW`` writes, with
     ``ON CONFLICT (target_table) DO NOTHING RETURNING``; when that returns no
     row a concurrent claimer won, the owner is read again and the decision is
-    made again. ``UNOWNED_LIVE`` and ``OWNED_BY_OTHER_ORDER`` raise
-    ``OwnershipRefused`` at once, with no further statement.
+    made again. ``UNOWNED_LIVE``, ``OWNED_BY_OTHER_ORDER`` and
+    ``LIVE_NOT_A_TABLE`` raise ``OwnershipRefused`` at once, with no further
+    statement.
 
     The transaction must be READ COMMITTED (the promotion connection's
     default): the re-read after a lost race has to see the winner's committed
