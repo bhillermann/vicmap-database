@@ -559,6 +559,45 @@ class AdoptTablesPromptTest(_CliHarness):
         self.assertEqual(0, stdin.tell())
         self.adopt_mock.assert_not_called()
 
+    def test_pending_terminal_input_is_flushed_before_every_prompt(self):
+        # WR-03: the flush must precede the prompt text, and so every read.
+        events = []
+        stdin = _Tty("LAT1AA\naccept\nreject\n")
+        stdin.fileno = lambda: 7
+        real_readline = stdin.readline
+
+        def readline():
+            events.append("read")
+            return real_readline()
+
+        stdin.readline = readline
+
+        class _Out(_Tty):
+            def write(self, text):
+                if text.endswith(": "):  # every prompt ends in a colon and space
+                    events.append("prompt")
+                return super().write(text)
+
+        with mock.patch.object(
+            adopt_tables.termios,
+            "tcflush",
+            side_effect=lambda fd, queue: events.append(("flush", fd, queue)),
+        ):
+            code, out, err = self.run_cli(stdin=stdin, stdout=_Out())
+        self.assertEqual(0, code, err)
+        flush = ("flush", 7, adopt_tables.termios.TCIFLUSH)
+        # table 1: prompt, override confirmation; table 2: prompt
+        self.assertEqual(
+            [flush, "prompt", "read"] * 3,
+            events,
+        )
+
+    def test_a_stream_without_a_terminal_is_left_alone_by_the_flush(self):
+        stdin = _Tty("reject\nreject\n")  # StringIO.fileno() raises
+        code, out, err = self.run_cli(stdin=stdin, stdout=_Tty())
+        self.assertEqual(0, code, err)
+        self.assertIn("0 adopted, 2 rejected", out)
+
     def test_keyboard_interrupt_is_reraised(self):
         self.listed = (_unowned(T_ONE),)
         stdin = _Tty()
@@ -895,6 +934,83 @@ class LiveAdoptTablesPtyTest(_LiveAdoptTablesMixin, unittest.TestCase):
         relisted, out = self._listing()
         self.assertEqual({second: listed[second]}, relisted)
         self.assertNotIn(first, out)
+
+
+@unittest.skipUnless(hasattr(os, "openpty"), "no os.openpty on this platform")
+class LiveAdoptTablesTypeAheadTest(_LiveAdoptTablesMixin, unittest.TestCase):
+    """WR-03 in a real terminal: answers queued before a table's prompt must
+    never answer it."""
+
+    _DEADLINE_SECONDS = 30
+
+    def test_input_typed_ahead_of_the_second_table_does_not_adopt_it(self):
+        self._arrange()
+        first, second = self.tables
+
+        master, slave = os.openpty()
+        process = subprocess.Popen(
+            [sys.executable, "adopt_tables.py", "--config", str(self.config_path)],
+            cwd=REPO_ROOT,
+            env=self.child_env,
+            stdin=slave,
+            stdout=slave,
+            stderr=subprocess.PIPE,
+            close_fds=True,
+        )
+        os.close(slave)
+        self.addCleanup(os.close, master)
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        self.addCleanup(process.stderr.close)
+
+        deadline = time.monotonic() + self._DEADLINE_SECONDS
+        output = bytearray()
+        position = 0
+
+        def pump(until=None):
+            """Read terminal output; stop once ``until`` appears, or at EOF."""
+            nonlocal position
+            while True:
+                if until is not None:
+                    found = output.find(until, position)
+                    if found >= 0:
+                        position = found + len(until)
+                        return
+                remaining = deadline - time.monotonic()
+                self.assertGreater(remaining, 0, f"timed out waiting for {until!r}")
+                ready, _, _ = select.select([master], [], [], remaining)
+                if not ready:
+                    continue
+                try:
+                    chunk = os.read(master, 4096)
+                except OSError:  # EIO: the child closed the terminal
+                    chunk = b""
+                if not chunk:
+                    self.assertIsNone(until, f"terminal closed before {until!r}")
+                    return
+                output.extend(chunk)
+
+        pump(f"Adopt {first}? ".encode())
+        os.write(master, b"LAT1AA\n")
+        pump(f"Adopt {first} for order LAT1AA? Type accept to confirm: ".encode())
+        # One burst: the confirmation, then two lines for the table the
+        # operator has not been shown yet. They sit in the terminal queue
+        # while the first adoption is being written.
+        os.write(master, b"accept\nLAT2BB\naccept\n")
+        pump(f"Adopt {second}? ".encode())
+        # Only now does the operator answer the second table, deliberately.
+        os.write(master, b"reject\n")
+        pump()
+        code = process.wait(timeout=max(1, deadline - time.monotonic()))
+        stderr = process.stderr.read()
+        text = output.decode("utf-8")
+
+        self.assertEqual(0, code, stderr)
+        self.assertIn("1 adopted, 1 rejected, 0 unanswered, 0 failed", text)
+        self.assertEqual(
+            [(first, "LAT1AA", "adoption")],
+            self._audit_rows("order_layers", "target_table, order_id, source"),
+        )
+        self.assertEqual([(first,)], self._audit_rows("adoptions", "target_table"))
 
 
 if __name__ == "__main__":

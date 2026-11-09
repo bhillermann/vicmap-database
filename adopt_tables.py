@@ -41,6 +41,11 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TextIO
 
+try:  # POSIX terminals only; elsewhere there is no queue to discard
+    import termios
+except ImportError:  # pragma: no cover - not reachable on the supported platform
+    termios = None  # type: ignore[assignment]
+
 import read_mailbox
 from vicmap_acquire import adoption, audit, config, evidence, staging
 from vicmap_acquire.evidence import (
@@ -143,9 +148,30 @@ def _say(stdout: TextIO, text: str) -> None:
     stdout.flush()
 
 
-def _ask(stdin: TextIO, stdout: TextIO, prompt: str) -> str | None:
-    """One answer, stripped; None at end of input."""
+def _flush_pending_input(stdin: TextIO) -> None:
+    """Discard whatever the terminal has already queued for this process.
 
+    D-122 needs each table's own typed ``accept``, given after its facts were
+    shown. The adoption of the previous table (a lock wait plus an exact count)
+    leaves a window in which a paste or a held Enter key queues answers that
+    ``readline`` would then take for a table the operator has not seen. A
+    stream that is not a real terminal (the tests' ``StringIO``) has nothing
+    to discard and is left alone."""
+
+    if termios is None:
+        return
+    try:
+        termios.tcflush(stdin.fileno(), termios.TCIFLUSH)
+    except (OSError, ValueError, AttributeError, termios.error):
+        pass
+
+
+def _ask(stdin: TextIO, stdout: TextIO, prompt: str) -> str | None:
+    """One answer, stripped; None at end of input. Input typed ahead of the
+    prompt is discarded first (WR-03), so an answer is always an answer to
+    the prompt on screen."""
+
+    _flush_pending_input(stdin)
     _say(stdout, prompt)
     line = stdin.readline()
     if line == "":
