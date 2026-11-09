@@ -520,6 +520,17 @@ class InventoryStatusTest(unittest.TestCase):
         self._report("20261104T020319380902Z", "{not json")
         self.assertIsNone(adoption.read_inventory_statuses(self.root))
 
+    def test_a_deeply_nested_inventory_is_none(self):
+        # json.loads raises RecursionError, which is not a ValueError; an
+        # annotation file must never abort the review.
+        self._report("20261104T020319380902Z", "[" * 200000 + "]" * 200000)
+        self.assertIsNone(adoption.read_inventory_statuses(self.root))
+
+    def test_an_inventory_that_exhausts_memory_is_none(self):
+        self._report("20261104T020319380902Z", '{"orders": []}')
+        with mock.patch.object(Path, "read_text", side_effect=MemoryError):
+            self.assertIsNone(adoption.read_inventory_statuses(self.root))
+
     def test_missing_root_and_no_matching_directory_are_none(self):
         self.assertIsNone(adoption.read_inventory_statuses(self.root / "absent"))
         (self.root / "not-a-report").mkdir()

@@ -336,7 +336,9 @@ def read_inventory_statuses(report_root: Path | str) -> Mapping[str, str] | None
             encoding="utf-8"
         )
         payload = json.loads(text)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError, MemoryError):
+        # Deeply nested or oversized JSON is a problem with an annotation
+        # file, never a reason to abort the review (D-130).
         return None
     if not isinstance(payload, dict):
         return None
