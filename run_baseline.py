@@ -9,7 +9,9 @@ Without the flag the command refuses with the closed-vocabulary failure
 ``batch_processing_not_implemented`` before reading any config or touching the
 filesystem (D-98); Phase 9 adds the processing loop behind the same command.
 The report is written only after the scan has returned, so a Graph failure
-part-way through leaves no report directory behind (D-102). Exit 0 means the
+part-way through leaves no report directory behind (D-102). ``ingest_zip.py``
+reuses ``scan_inventory`` as its fresh evidence and never reads a report from
+disk (D-139). Exit 0 means the
 scan and the report write both succeeded, however many orders need operator
 action (D-103); a failed write is a hard failure (D-104). Stdout carries only
 the one ``inventory_report_written`` event and stderr only failure events.
@@ -38,7 +40,7 @@ from vicmap_acquire.evidence import (
     render_success,
 )
 from vicmap_acquire.graph import GraphFailure, GraphMailbox
-from vicmap_acquire.inventory import InventoryPolicy, run_inventory
+from vicmap_acquire.inventory import InventoryPolicy, InventoryResult, run_inventory
 from vicmap_acquire.report import (
     InventoryReportWriteFailed,
     assemble_inventory_report,
@@ -61,17 +63,18 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def run_inventory_only(
+def scan_inventory(
     config: InventoryRunConfig,
     environ: Mapping[str, str],
     *,
     graph_factory: Callable[..., object] = GraphMailbox,
     clock: Callable[[], datetime] = _utc_now,
-) -> InventoryRunOutcome:
-    """Run the read-only inventory and report what was written.
+) -> InventoryResult:
+    """Validate, read the clock once, build the graph once, scan; write nothing.
 
-    The clock is read exactly once: that instant is the scan reference time
-    and the source of the report directory name.
+    The returned ``InventoryResult.reference_time`` is that one clock
+    reading. ``ingest_zip.py`` calls this as its fresh, authenticated
+    evidence, so acceptance never rests on a report file on disk (D-139).
     """
 
     validate_inventory_policy(config)
@@ -91,17 +94,33 @@ def run_inventory_only(
         allowed_url_prefixes=config.allowed_url_prefixes,
         trusted_authserv_ids=config.trusted_authserv_ids,
     )
-    result = run_inventory(graph, policy, reference_time=reference_time)
+    return run_inventory(graph, policy, reference_time=reference_time)
+
+
+def run_inventory_only(
+    config: InventoryRunConfig,
+    environ: Mapping[str, str],
+    *,
+    graph_factory: Callable[..., object] = GraphMailbox,
+    clock: Callable[[], datetime] = _utc_now,
+) -> InventoryRunOutcome:
+    """Run the read-only inventory and report what was written.
+
+    The clock is read exactly once (inside ``scan_inventory``): that instant
+    is the scan reference time and the source of the report directory name.
+    """
+
+    result = scan_inventory(config, environ, graph_factory=graph_factory, clock=clock)
     report = assemble_inventory_report(
         result, fingerprint_hex_chars=config.fingerprint_hex_chars
     )
     report_path = write_inventory_report(
-        config.report_root, report, reference_time=reference_time
+        config.report_root, report, reference_time=result.reference_time
     )
     totals = report["totals"]
     return InventoryRunOutcome(
         report_path=report_path,
-        scan_reference_time=reference_time,
+        scan_reference_time=result.reference_time,
         order_count=totals["orders"],
         operator_action_count=totals["operator_actions"],
         informational_count=totals["informational"],

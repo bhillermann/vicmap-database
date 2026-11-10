@@ -9,6 +9,7 @@ import re
 import tempfile
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 from urllib.parse import SplitResult, unquote, urljoin, urlsplit
@@ -34,6 +35,17 @@ _LOWER_HEX = re.compile(r"[0-9a-f]+")
 _FINGERPRINT_MIN_HEX_CHARS = 8
 _FINGERPRINT_MAX_HEX_CHARS = 64
 _PROVENANCE_KEYS = frozenset({"order_id", "message_fingerprint", "sha256", "byte_count"})
+# D-143/D-153: where an artifact came from. Email downloads keep writing the
+# legacy four keys; only operator zips write "source" and "supplied_at". The
+# reader accepts exactly these three key sets and nothing else.
+PROVENANCE_SOURCE_EMAIL_DOWNLOAD = "email_download"
+PROVENANCE_SOURCE_OPERATOR_ZIP = "operator_zip"
+_EMAIL_SOURCE_PROVENANCE_KEYS = _PROVENANCE_KEYS | {"source"}
+_OPERATOR_PROVENANCE_KEYS = _PROVENANCE_KEYS | {"source", "supplied_at"}
+# D-144: evidence._require_utc_timestamp's exact render, UTC only.
+_SUPPLIED_AT = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}\+00:00"
+)
 
 
 class DownloadFailure(RuntimeError):
@@ -163,6 +175,10 @@ class ArtifactProvenance:
     message_fingerprint: str
     sha256: str
     byte_count: int
+    # D-143/D-153: defaulted so the existing positional four-argument
+    # construction keeps working and keeps meaning an email download.
+    source: str = PROVENANCE_SOURCE_EMAIL_DOWNLOAD
+    supplied_at: str | None = None
 
 
 def _nonnegative_integer(value: object, name: str) -> int:
@@ -257,8 +273,15 @@ def write_provenance_sidecar(
     message_fingerprint: str,
     sha256: str,
     byte_count: int,
+    source: str = PROVENANCE_SOURCE_EMAIL_DOWNLOAD,
+    supplied_at: datetime | None = None,
 ) -> Path:
     """Durably publish the D-32/D-28 provenance sidecar beside ``final_path``.
+
+    D-153: an email download (the default) writes the unchanged legacy four
+    keys, byte for byte. An operator zip (D-143/D-144) adds ``source`` and a
+    UTC ``supplied_at`` and needs a timezone-aware ``supplied_at``. Any other
+    combination raises ``ValueError`` before anything is written.
 
     Mirrors ``_publish_artifact``'s exact atomic idiom: a private temporary
     name in the artifact's own directory, flushed and fsynced, then
@@ -277,6 +300,20 @@ def write_provenance_sidecar(
         "sha256": sha256,
         "byte_count": byte_count,
     }
+    if source == PROVENANCE_SOURCE_EMAIL_DOWNLOAD and supplied_at is None:
+        pass
+    elif (
+        source == PROVENANCE_SOURCE_OPERATOR_ZIP
+        and isinstance(supplied_at, datetime)
+        and supplied_at.tzinfo is not None
+        and supplied_at.utcoffset() is not None
+    ):
+        payload["source"] = PROVENANCE_SOURCE_OPERATOR_ZIP
+        payload["supplied_at"] = supplied_at.astimezone(timezone.utc).isoformat(
+            timespec="microseconds"
+        )
+    else:
+        raise ValueError("unsupported provenance source and supplied_at combination")
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n"
 
     try:
@@ -311,6 +348,12 @@ def read_provenance_sidecar(artifact_path: Path, *, order_id: str) -> ArtifactPr
     Any deviation from a fully well-formed record raises
     ``ProvenanceUnavailable`` -- a missing file, malformed JSON, an
     unexpected key set, an unsafe scalar, or an ``order_id`` mismatch.
+
+    Exactly three key sets are readable (D-143/D-153): the legacy four keys
+    and the four plus ``source == "email_download"`` read as an email
+    download; the four plus ``source == "operator_zip"`` plus a UTC
+    ``supplied_at`` read as an operator zip. A shape nobody writes stays
+    unreadable.
     ``None`` stays reserved for ordinary non-matches elsewhere in this
     codebase; a malformed provenance record is never partially returned.
     """
@@ -328,7 +371,31 @@ def read_provenance_sidecar(artifact_path: Path, *, order_id: str) -> ArtifactPr
     except ValueError:
         raise ProvenanceUnavailable() from None
 
-    if not isinstance(payload, dict) or set(payload) != _PROVENANCE_KEYS:
+    if not isinstance(payload, dict):
+        raise ProvenanceUnavailable()
+    keys = set(payload)
+    if keys == _PROVENANCE_KEYS:
+        source, supplied_at = PROVENANCE_SOURCE_EMAIL_DOWNLOAD, None
+    elif (
+        keys == _EMAIL_SOURCE_PROVENANCE_KEYS
+        and isinstance(payload["source"], str)
+        and payload["source"] == PROVENANCE_SOURCE_EMAIL_DOWNLOAD
+    ):
+        source, supplied_at = PROVENANCE_SOURCE_EMAIL_DOWNLOAD, None
+    elif (
+        keys == _OPERATOR_PROVENANCE_KEYS
+        and isinstance(payload["source"], str)
+        and payload["source"] == PROVENANCE_SOURCE_OPERATOR_ZIP
+    ):
+        supplied_at = payload["supplied_at"]
+        if not isinstance(supplied_at, str) or _SUPPLIED_AT.fullmatch(supplied_at) is None:
+            raise ProvenanceUnavailable()
+        try:
+            datetime.fromisoformat(supplied_at)
+        except ValueError:
+            raise ProvenanceUnavailable() from None
+        source = PROVENANCE_SOURCE_OPERATOR_ZIP
+    else:
         raise ProvenanceUnavailable()
 
     payload_order_id = payload["order_id"]
@@ -362,6 +429,8 @@ def read_provenance_sidecar(artifact_path: Path, *, order_id: str) -> ArtifactPr
         message_fingerprint=payload_message_fingerprint,
         sha256=payload_sha256,
         byte_count=payload_byte_count,
+        source=source,
+        supplied_at=supplied_at,
     )
 
 

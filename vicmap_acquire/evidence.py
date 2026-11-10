@@ -52,6 +52,15 @@ _GEOMETRY_TYPE_NAME = re.compile(r"[A-Z]{1,32}")
 # failure line can name the file without carrying its directory or content.
 _DIAGNOSTICS_FILENAME = re.compile(r"db_load_[a-z][a-z0-9_]*\.stderr")
 
+# D-138/D-144: a drop-folder entry's bare *name* (never a path) may be shown
+# only when every character is in this small printable ASCII set and it is at
+# most 64 characters long; anything else renders as the literal below
+# (precedent: report._render_sender and UNRENDERABLE_SENDER).
+_DROP_FILE_NAME = re.compile(r"[A-Za-z0-9_.() -]{1,64}")
+UNRENDERABLE_DROP_FILE_NAME = "unrenderable_name"
+_DROP_IGNORE_REASONS = frozenset({"name_not_exact", "not_a_regular_file"})
+_ZIP_INTAKES = frozenset({"file", "drop_folder"})
+
 
 def _require_fingerprint_length(expected_length: int) -> int:
     if (
@@ -96,6 +105,10 @@ class Stage(str, Enum):
     # event SuccessEvent.inventory_report_written uses a different string
     # as its "event" value, so the two never collide in a rendered object.
     INVENTORY_REPORT = "inventory_report"
+    # D-140/D-146: operator-zip intake (08). The success events
+    # operator_zip_ingested, zip_drop_file_ignored and
+    # zip_drop_folder_processed never use this string as their "event" value.
+    ZIP_INTAKE = "zip_intake"
 
 
 class ReasonCode(str, Enum):
@@ -170,6 +183,21 @@ class ReasonCode(str, Enum):
     ADOPT_GEOMETRY_UNCONSTRAINED = "adopt_geometry_unconstrained"
     # Review WR-02: the target name is held by a relation adoption can never list.
     PUB_TARGET_NOT_A_TABLE = "pub_target_not_a_table"
+    # Phase 8 (D-140 to D-152): operator-zip intake.
+    ZIP_ORDER_DOWNLOADABLE = "zip_order_downloadable"
+    ZIP_ORDER_NO_READY_NOTIFICATION = "zip_order_no_ready_notification"
+    ZIP_ORDER_ISSUE = "zip_order_issue"
+    ZIP_ORDER_NOT_IN_INBOX = "zip_order_not_in_inbox"
+    ZIP_ORDER_NEEDS_REVIEW = "zip_order_needs_review"
+    ZIP_ORDER_NEWER_UNAUTHENTICATED = "zip_order_newer_unauthenticated"
+    ZIP_FILENAME_INVALID = "zip_filename_invalid"
+    ZIP_ORDER_ID_MISMATCH = "zip_order_id_mismatch"
+    ZIP_SOURCE_INVALID = "zip_source_invalid"
+    ZIP_NOT_A_ZIP = "zip_not_a_zip"
+    ZIP_EXCEEDS_CEILINGS = "zip_exceeds_ceilings"
+    ZIP_COPY_MISMATCH = "zip_copy_mismatch"
+    ZIP_DROP_DIR_NOT_CONFIGURED = "zip_drop_dir_not_configured"
+    ZIP_DROP_DIR_UNREADABLE = "zip_drop_dir_unreadable"
 
 
 _FAILURE_POLICY = MappingProxyType(
@@ -469,6 +497,72 @@ _FAILURE_POLICY = MappingProxyType(
             Stage.DB_AUDIT,
             "constrain_the_geometry_column_srid_then_rerun_adopt_tables",
         ),
+        # Phase 8 (D-140): one closed reason per non-expired inventory status.
+        # None reuses ORDER_ID_MISMATCH, ARCHIVE_UNREADABLE or
+        # ARTIFACT_CHECKSUM_MISMATCH, whose hints are wrong for an operator zip.
+        ReasonCode.ZIP_ORDER_DOWNLOADABLE: (
+            Stage.ZIP_INTAKE,
+            "download_it_with_read_mailbox_while_the_link_is_estimated_live",
+        ),
+        ReasonCode.ZIP_ORDER_NO_READY_NOTIFICATION: (
+            Stage.ZIP_INTAKE,
+            "wait_for_a_trusted_ready_notification_for_this_order",
+        ),
+        ReasonCode.ZIP_ORDER_ISSUE: (
+            Stage.ZIP_INTAKE,
+            "review_the_order_issue_before_supplying_a_zip",
+        ),
+        ReasonCode.ZIP_ORDER_NOT_IN_INBOX: (
+            Stage.ZIP_INTAKE,
+            "check_the_order_id_against_the_inventory_report",
+        ),
+        # D-149: any anomaly, any note outside the allowlist, or a status
+        # this code does not know refuses (fail closed).
+        ReasonCode.ZIP_ORDER_NEEDS_REVIEW: (
+            Stage.ZIP_INTAKE,
+            "review_the_order_anomalies_in_the_inventory_report",
+        ),
+        # D-150 (STATE IN-01): a review prompt, not a permanent refusal.
+        ReasonCode.ZIP_ORDER_NEWER_UNAUTHENTICATED: (
+            Stage.ZIP_INTAKE,
+            "review_the_newer_message_in_the_inventory_report",
+        ),
+        # D-142: the file itself.
+        ReasonCode.ZIP_FILENAME_INVALID: (
+            Stage.ZIP_INTAKE,
+            "rename_the_file_to_exactly_order_id_dot_zip",
+        ),
+        ReasonCode.ZIP_ORDER_ID_MISMATCH: (
+            Stage.ZIP_INTAKE,
+            "pass_the_order_id_named_in_the_file_name",
+        ),
+        ReasonCode.ZIP_SOURCE_INVALID: (
+            Stage.ZIP_INTAKE,
+            "supply_a_readable_regular_file_outside_artifacts",
+        ),
+        ReasonCode.ZIP_NOT_A_ZIP: (
+            Stage.ZIP_INTAKE,
+            "supply_a_complete_zip_archive",
+        ),
+        # D-151: central-directory totals and the archive's own byte size.
+        ReasonCode.ZIP_EXCEEDS_CEILINGS: (
+            Stage.ZIP_INTAKE,
+            "review_the_zip_against_the_shipped_ceilings",
+        ),
+        # D-134/D-136: the copy did not hash to the source's digest.
+        ReasonCode.ZIP_COPY_MISMATCH: (
+            Stage.ZIP_INTAKE,
+            "retry_once_the_source_file_has_stopped_changing",
+        ),
+        # D-152: --drop-folder with no [operator_zips] drop_dir configured.
+        ReasonCode.ZIP_DROP_DIR_NOT_CONFIGURED: (
+            Stage.CONFIGURATION,
+            "add_an_operator_zips_drop_dir_to_vicmap_toml",
+        ),
+        ReasonCode.ZIP_DROP_DIR_UNREADABLE: (
+            Stage.ZIP_INTAKE,
+            "check_the_drop_folder_exists_and_is_readable",
+        ),
     }
 )
 
@@ -618,6 +712,18 @@ def _require_extent_or_not_applicable(
     if xmin > xmax or ymin > ymax:
         raise ValueError("extent must be ordered (xmin<=xmax, ymin<=ymax)")
     return (float(xmin), float(ymin), float(xmax), float(ymax))
+
+
+def render_drop_file_name(raw: object) -> str:
+    """Return ``raw`` only if it is a safe bare file name, else the literal.
+
+    Never a path: ``/`` is outside the character set, as are newlines,
+    control characters and non-ASCII text (D-144).
+    """
+
+    if isinstance(raw, str) and _DROP_FILE_NAME.fullmatch(raw) is not None:
+        return raw
+    return UNRENDERABLE_DROP_FILE_NAME
 
 
 def _require_utc_timestamp(value: datetime) -> str:
@@ -1024,6 +1130,80 @@ class SuccessEvent(_SafeEvent):
                 "order_id": _require_order_id(order_id),
                 "table_oid": table_oid,
                 "row_count": _require_count(row_count),
+            }
+        )
+
+    @classmethod
+    def operator_zip_ingested(
+        cls,
+        *,
+        order_id: str,
+        byte_count: int,
+        sha256: str,
+        message_fingerprint: str,
+        supplied_at: datetime,
+        intake: str,
+        archived_existing: bool,
+        drop_file_removed: bool | None = None,
+        fingerprint_hex_chars: int = 16,
+    ) -> "SuccessEvent":
+        """D-146: the one stdout event per accepted operator zip.
+
+        Carries no path, directory, file name, URL, subject or message ID
+        (D-144): only the order, the artifact's digest and size, the
+        evidencing ready mail's fingerprint, the supply instant and how the
+        zip arrived. ``drop_file_removed`` exists only for the drop folder.
+        """
+
+        if intake not in _ZIP_INTAKES:
+            raise ValueError("intake must be file or drop_folder")
+        if not isinstance(archived_existing, bool):
+            raise ValueError("archived_existing must be a bool")
+        if not isinstance(sha256, str) or _HEX_64.fullmatch(sha256) is None:
+            raise ValueError("sha256 must be 64 lowercase hex characters")
+        fields: dict[str, object] = {
+            "event": "operator_zip_ingested",
+            "order_id": _require_order_id(order_id),
+            "byte_count": _require_count(byte_count),
+            "sha256": sha256,
+            "message_fingerprint": _require_fingerprint(
+                message_fingerprint, fingerprint_hex_chars
+            ),
+            "supplied_at": _require_utc_timestamp(supplied_at),
+            "source": "operator_zip",
+            "intake": intake,
+            "archived_existing": archived_existing,
+        }
+        if intake == "drop_folder":
+            if not isinstance(drop_file_removed, bool):
+                raise ValueError("drop_file_removed must be a bool for the drop folder")
+            fields["drop_file_removed"] = drop_file_removed
+        elif drop_file_removed is not None:
+            raise ValueError("drop_file_removed applies only to the drop folder")
+        return cls(fields)
+
+    @classmethod
+    def zip_drop_file_ignored(cls, *, reason: str, name: str) -> "SuccessEvent":
+        """D-138: a drop-folder entry left untouched, with a closed reason."""
+
+        if reason not in _DROP_IGNORE_REASONS:
+            raise ValueError("reason is not a closed drop-file ignore reason")
+        if not isinstance(name, str) or render_drop_file_name(name) != name:
+            raise ValueError("name must already be rendered by render_drop_file_name")
+        return cls({"event": "zip_drop_file_ignored", "reason": reason, "name": name})
+
+    @classmethod
+    def zip_drop_folder_processed(
+        cls, *, accepted_count: int, refused_count: int, ignored_count: int
+    ) -> "SuccessEvent":
+        """D-146: the drop-folder run's closing counts (never names)."""
+
+        return cls(
+            {
+                "event": "zip_drop_folder_processed",
+                "accepted_count": _require_count(accepted_count),
+                "refused_count": _require_count(refused_count),
+                "ignored_count": _require_count(ignored_count),
             }
         )
 

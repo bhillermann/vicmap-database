@@ -309,6 +309,20 @@ class EvidenceContractTest(unittest.TestCase):
             "adopt_target_changed": "db_audit",
             "adopt_geometry_unconstrained": "db_audit",
             "pub_target_not_a_table": "db_publish",
+            "zip_order_downloadable": "zip_intake",
+            "zip_order_no_ready_notification": "zip_intake",
+            "zip_order_issue": "zip_intake",
+            "zip_order_not_in_inbox": "zip_intake",
+            "zip_order_needs_review": "zip_intake",
+            "zip_order_newer_unauthenticated": "zip_intake",
+            "zip_filename_invalid": "zip_intake",
+            "zip_order_id_mismatch": "zip_intake",
+            "zip_source_invalid": "zip_intake",
+            "zip_not_a_zip": "zip_intake",
+            "zip_exceeds_ceilings": "zip_intake",
+            "zip_copy_mismatch": "zip_intake",
+            "zip_drop_dir_not_configured": "configuration",
+            "zip_drop_dir_unreadable": "zip_intake",
         }
         self.assertEqual(expected, evidence.reason_stage_vocabulary())
         self.assertEqual(set(expected.values()), {stage.value for stage in evidence.Stage})
@@ -1828,9 +1842,9 @@ class Phase051VocabularyTest(unittest.TestCase):
             "publication_summary", evidence.Stage.PUBLICATION_SUMMARY.value
         )
 
-    def test_totals_are_22_stages_and_66_reasons(self):
-        self.assertEqual(22, len(list(evidence.Stage)))
-        self.assertEqual(66, len(list(evidence.ReasonCode)))
+    def test_totals_are_23_stages_and_80_reasons(self):
+        self.assertEqual(23, len(list(evidence.Stage)))
+        self.assertEqual(80, len(list(evidence.ReasonCode)))
 
     def test_each_new_reason_renders_exactly_event_stage_reason_hint(self):
         for reason in (
@@ -1916,9 +1930,9 @@ class Phase07VocabularyTest(unittest.TestCase):
                     self._rendered(evidence.SafeFailure(evidence.ReasonCode(reason))),
                 )
 
-    def test_totals_are_22_stages_and_66_reasons(self):
-        self.assertEqual(22, len(list(evidence.Stage)))
-        self.assertEqual(66, len(list(evidence.ReasonCode)))
+    def test_totals_are_23_stages_and_80_reasons(self):
+        self.assertEqual(23, len(list(evidence.Stage)))
+        self.assertEqual(80, len(list(evidence.ReasonCode)))
 
     def test_safe_failure_names_the_table_and_its_owner(self):
         payload = self._rendered(
@@ -2078,9 +2092,9 @@ class Phase06VocabularyTest(unittest.TestCase):
             stream.getvalue(),
         )
 
-    def test_totals_are_22_stages_and_66_reasons(self):
-        self.assertEqual(22, len(list(evidence.Stage)))
-        self.assertEqual(66, len(list(evidence.ReasonCode)))
+    def test_totals_are_23_stages_and_80_reasons(self):
+        self.assertEqual(23, len(list(evidence.Stage)))
+        self.assertEqual(80, len(list(evidence.ReasonCode)))
 
     def test_success_event_renders_exactly_the_documented_keys(self):
         stream = io.StringIO()
@@ -2461,6 +2475,297 @@ class PublicationSummaryEventTest(unittest.TestCase):
             **self._kwargs(message_fingerprint="d" * 8, fingerprint_hex_chars=8)
         )
         self.assertEqual("d" * 8, dict(event)["message_fingerprint"])
+
+
+
+class Phase08VocabularyTest(unittest.TestCase):
+    """08-01: the operator-zip intake vocabulary (D-140, D-146, D-150, D-152).
+    Mirrors Phase07VocabularyTest's shape."""
+
+    NEW_REASONS = {
+        "zip_order_downloadable": (
+            "zip_intake",
+            "download_it_with_read_mailbox_while_the_link_is_estimated_live",
+        ),
+        "zip_order_no_ready_notification": (
+            "zip_intake",
+            "wait_for_a_trusted_ready_notification_for_this_order",
+        ),
+        "zip_order_issue": (
+            "zip_intake",
+            "review_the_order_issue_before_supplying_a_zip",
+        ),
+        "zip_order_not_in_inbox": (
+            "zip_intake",
+            "check_the_order_id_against_the_inventory_report",
+        ),
+        "zip_order_needs_review": (
+            "zip_intake",
+            "review_the_order_anomalies_in_the_inventory_report",
+        ),
+        "zip_order_newer_unauthenticated": (
+            "zip_intake",
+            "review_the_newer_message_in_the_inventory_report",
+        ),
+        "zip_filename_invalid": (
+            "zip_intake",
+            "rename_the_file_to_exactly_order_id_dot_zip",
+        ),
+        "zip_order_id_mismatch": (
+            "zip_intake",
+            "pass_the_order_id_named_in_the_file_name",
+        ),
+        "zip_source_invalid": (
+            "zip_intake",
+            "supply_a_readable_regular_file_outside_artifacts",
+        ),
+        "zip_not_a_zip": ("zip_intake", "supply_a_complete_zip_archive"),
+        "zip_exceeds_ceilings": (
+            "zip_intake",
+            "review_the_zip_against_the_shipped_ceilings",
+        ),
+        "zip_copy_mismatch": (
+            "zip_intake",
+            "retry_once_the_source_file_has_stopped_changing",
+        ),
+        "zip_drop_dir_not_configured": (
+            "configuration",
+            "add_an_operator_zips_drop_dir_to_vicmap_toml",
+        ),
+        "zip_drop_dir_unreadable": (
+            "zip_intake",
+            "check_the_drop_folder_exists_and_is_readable",
+        ),
+    }
+
+    def _rendered(self, event):
+        stream = io.StringIO()
+        evidence.render_failure(event, stream=stream)
+        return json.loads(stream.getvalue())
+
+    def test_there_are_exactly_fourteen_new_reasons(self):
+        self.assertEqual(14, len(self.NEW_REASONS))
+
+    def test_phase_8_reason_codes_extend_the_closed_vocabulary(self):
+        vocabulary = evidence.reason_stage_vocabulary()
+        for reason, (stage, _hint) in self.NEW_REASONS.items():
+            with self.subTest(reason=reason):
+                self.assertEqual(stage, vocabulary.get(reason))
+        self.assertLessEqual(set(self.NEW_REASONS), set(vocabulary))
+
+    def test_zip_intake_stage_value(self):
+        self.assertEqual("zip_intake", evidence.Stage.ZIP_INTAKE.value)
+
+    def test_every_stage_is_reachable_and_the_vocabulary_is_total(self):
+        used_stages = {stage.value for stage, _ in evidence._FAILURE_POLICY.values()}
+        self.assertEqual({stage.value for stage in evidence.Stage}, used_stages)
+        self.assertEqual(
+            {reason for reason in evidence.ReasonCode}, set(evidence._FAILURE_POLICY)
+        )
+
+    def test_each_new_reason_renders_exactly_event_stage_reason_hint(self):
+        for reason, (stage, hint) in self.NEW_REASONS.items():
+            with self.subTest(reason=reason):
+                self.assertRegex(hint, r"^[a-z0-9_]+$")
+                self.assertEqual(
+                    {"event": "failure", "hint": hint, "reason": reason, "stage": stage},
+                    self._rendered(evidence.SafeFailure(evidence.ReasonCode(reason))),
+                )
+
+    def test_totals_are_23_stages_and_80_reasons(self):
+        self.assertEqual(23, len(list(evidence.Stage)))
+        self.assertEqual(80, len(list(evidence.ReasonCode)))
+
+    def test_success_event_values_are_never_stage_values(self):
+        stages = {stage.value for stage in evidence.Stage}
+        for value in (
+            "operator_zip_ingested",
+            "zip_drop_file_ignored",
+            "zip_drop_folder_processed",
+        ):
+            with self.subTest(value=value):
+                self.assertNotIn(value, stages)
+
+
+class OperatorZipEventTest(unittest.TestCase):
+    """08-01: the three operator-zip success events (D-138, D-144, D-146)."""
+
+    SHA = "a" * 64
+    FINGERPRINT = "0123456789abcdef"
+    SUPPLIED_AT = datetime(2026, 11, 10, 0, 0, tzinfo=timezone.utc)
+
+    def _kwargs(self, **overrides):
+        kwargs = {
+            "order_id": "TRC001",
+            "byte_count": 1234,
+            "sha256": self.SHA,
+            "message_fingerprint": self.FINGERPRINT,
+            "supplied_at": self.SUPPLIED_AT,
+            "intake": "file",
+            "archived_existing": False,
+        }
+        kwargs.update(overrides)
+        return kwargs
+
+    def _rendered(self, event):
+        stream = io.StringIO()
+        evidence.render_success(event, stream=stream)
+        return json.loads(stream.getvalue())
+
+    def test_file_intake_renders_exactly_the_nine_documented_keys(self):
+        self.assertEqual(
+            {
+                "event": "operator_zip_ingested",
+                "order_id": "TRC001",
+                "byte_count": 1234,
+                "sha256": self.SHA,
+                "message_fingerprint": self.FINGERPRINT,
+                "supplied_at": "2026-11-10T00:00:00.000000+00:00",
+                "source": "operator_zip",
+                "intake": "file",
+                "archived_existing": False,
+            },
+            self._rendered(evidence.SuccessEvent.operator_zip_ingested(**self._kwargs())),
+        )
+
+    def test_drop_folder_intake_adds_drop_file_removed(self):
+        payload = self._rendered(
+            evidence.SuccessEvent.operator_zip_ingested(
+                **self._kwargs(
+                    intake="drop_folder", archived_existing=True, drop_file_removed=False
+                )
+            )
+        )
+        self.assertEqual(
+            {
+                "event": "operator_zip_ingested",
+                "order_id": "TRC001",
+                "byte_count": 1234,
+                "sha256": self.SHA,
+                "message_fingerprint": self.FINGERPRINT,
+                "supplied_at": "2026-11-10T00:00:00.000000+00:00",
+                "source": "operator_zip",
+                "intake": "drop_folder",
+                "archived_existing": True,
+                "drop_file_removed": False,
+            },
+            payload,
+        )
+
+    def test_supplied_at_is_rendered_in_utc(self):
+        plus_ten = timezone(timedelta(hours=10))
+        payload = self._rendered(
+            evidence.SuccessEvent.operator_zip_ingested(
+                **self._kwargs(supplied_at=datetime(2026, 11, 10, 10, 0, tzinfo=plus_ten))
+            )
+        )
+        self.assertEqual("2026-11-10T00:00:00.000000+00:00", payload["supplied_at"])
+
+    def test_invalid_operator_zip_arguments_raise(self):
+        cases = {
+            "unknown intake": self._kwargs(intake="email"),
+            "empty intake": self._kwargs(intake=""),
+            "drop_file_removed with file": self._kwargs(drop_file_removed=True),
+            "drop_folder without drop_file_removed": self._kwargs(intake="drop_folder"),
+            "int archived_existing": self._kwargs(archived_existing=0),
+            "str archived_existing": self._kwargs(archived_existing="false"),
+            "int drop_file_removed": self._kwargs(intake="drop_folder", drop_file_removed=1),
+            "uppercase sha256": self._kwargs(sha256="A" * 64),
+            "short sha256": self._kwargs(sha256="a" * 63),
+            "long sha256": self._kwargs(sha256="a" * 65),
+            "sha256 newline": self._kwargs(sha256="a" * 64 + "\n"),
+            "short fingerprint": self._kwargs(message_fingerprint="0123456789abcde"),
+            "long fingerprint": self._kwargs(message_fingerprint="0123456789abcdef0"),
+            "naive supplied_at": self._kwargs(supplied_at=datetime(2026, 11, 10)),
+            "negative byte_count": self._kwargs(byte_count=-1),
+            "unsafe order_id": self._kwargs(order_id="TRC/01"),
+        }
+        for label, kwargs in cases.items():
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError):
+                    evidence.SuccessEvent.operator_zip_ingested(**kwargs)
+
+    def test_fingerprint_length_follows_fingerprint_hex_chars(self):
+        event = evidence.SuccessEvent.operator_zip_ingested(
+            **self._kwargs(message_fingerprint="d" * 8), fingerprint_hex_chars=8
+        )
+        self.assertEqual("d" * 8, dict(event)["message_fingerprint"])
+
+    def test_render_drop_file_name(self):
+        self.assertEqual(
+            "Order_93UG5K (1).zip", evidence.render_drop_file_name("Order_93UG5K (1).zip")
+        )
+        self.assertEqual("order_93ug5k.zip", evidence.render_drop_file_name("order_93ug5k.zip"))
+        self.assertEqual("x" * 64, evidence.render_drop_file_name("x" * 64))
+        for raw in (
+            "dir/Order_AAAAAA.zip",
+            "Order_AAAAAA.zip\n",
+            "Order_ÄAAAAA.zip",
+            "",
+            "x" * 65,
+            None,
+            b"Order_AAAAAA.zip",
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual("unrenderable_name", evidence.render_drop_file_name(raw))
+        self.assertEqual("unrenderable_name", evidence.UNRENDERABLE_DROP_FILE_NAME)
+
+    def test_zip_drop_file_ignored(self):
+        for reason in ("name_not_exact", "not_a_regular_file"):
+            with self.subTest(reason=reason):
+                self.assertEqual(
+                    {
+                        "event": "zip_drop_file_ignored",
+                        "reason": reason,
+                        "name": "Order_93UG5K (1).zip",
+                    },
+                    self._rendered(
+                        evidence.SuccessEvent.zip_drop_file_ignored(
+                            reason=reason, name="Order_93UG5K (1).zip"
+                        )
+                    ),
+                )
+        self.assertEqual(
+            "unrenderable_name",
+            dict(
+                evidence.SuccessEvent.zip_drop_file_ignored(
+                    reason="name_not_exact", name="unrenderable_name"
+                )
+            )["name"],
+        )
+        for reason, name in (
+            ("symlink", "Order_AAAAAA.zip"),
+            ("", "Order_AAAAAA.zip"),
+            ("name_not_exact", "dir/Order_AAAAAA.zip"),
+            ("name_not_exact", "x" * 65),
+            ("name_not_exact", ""),
+            ("name_not_exact", None),
+        ):
+            with self.subTest(reason=reason, name=name):
+                with self.assertRaises(ValueError):
+                    evidence.SuccessEvent.zip_drop_file_ignored(reason=reason, name=name)
+
+    def test_zip_drop_folder_processed(self):
+        self.assertEqual(
+            {
+                "event": "zip_drop_folder_processed",
+                "accepted_count": 1,
+                "refused_count": 0,
+                "ignored_count": 2,
+            },
+            self._rendered(
+                evidence.SuccessEvent.zip_drop_folder_processed(
+                    accepted_count=1, refused_count=0, ignored_count=2
+                )
+            ),
+        )
+        for bad in (-1, True, 1.0, "1", None):
+            for field in ("accepted_count", "refused_count", "ignored_count"):
+                kwargs = {"accepted_count": 0, "refused_count": 0, "ignored_count": 0}
+                kwargs[field] = bad
+                with self.subTest(field=field, bad=bad):
+                    with self.assertRaises(ValueError):
+                        evidence.SuccessEvent.zip_drop_folder_processed(**kwargs)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,132 @@
+"""Sixth CLI: ingest an operator-supplied zip for an expired order (Phase 8).
+
+``ingest_zip.py --order <ID> --file <path>`` follows the ``verb_noun.py``
+convention (D-134). The file named with ``--file`` is copied into
+``artifacts/Order_<ID>.zip``, verified by SHA-256 against the source, and
+given an ``operator_zip`` provenance sidecar. The source file is only read:
+it is never deleted, moved or linked.
+
+Evidence is one fresh, read-only inbox scan made in the same run
+(``run_baseline.scan_inventory``, D-139). The O365 credential is read-only
+but tenant-wide; it reaches the process only through the environment. A
+report file on disk is never evidence. This command never touches a
+database (D-145).
+
+Stdout carries only success events and stderr only failure events, one line
+per outcome, none naming a path or file name (D-144, D-146). Exit 0 means
+the zip was ingested; exit 1 means it was refused or the run failed; exit 2
+is argparse's usage error.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Callable, Mapping
+
+import read_mailbox
+import run_baseline
+from vicmap_acquire.config import AcquisitionFailure, load_config, load_inventory_config
+from vicmap_acquire.evidence import (
+    ReasonCode,
+    SafeFailure,
+    render_failure,
+    render_success,
+)
+from vicmap_acquire.graph import GraphFailure, GraphMailbox
+from vicmap_acquire.operator_zip import (
+    ZipIngested,
+    ZipIntakePolicy,
+    ingest_zip_file,
+)
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _render_failure_safely(event: SafeFailure) -> None:
+    # A rendering fault (broken pipe, closed stderr) must never escape main.
+    try:
+        render_failure(event)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception:
+        pass
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    graph_factory: Callable[..., object] = GraphMailbox,
+    clock: Callable[[], datetime] = _utc_now,
+    environ: Mapping[str, str] | None = None,
+) -> int:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Ingest an operator-supplied zip for an expired Vicmap DataShare order "
+            "(read-only inbox evidence; no database)"
+        )
+    )
+    parser.add_argument("--config", type=Path, default=Path("vicmap.toml"))
+    parser.add_argument(
+        "--order", help="The order ID the file is for (must match its file name)."
+    )
+    parser.add_argument(
+        "--file", type=Path, help="The zip, named exactly Order_<ID>.zip; never deleted."
+    )
+    args = parser.parse_args(argv)
+    if args.order is None or args.file is None:
+        parser.error("--order and --file are both required")
+
+    try:
+        inventory_config = load_inventory_config(args.config)
+        discovery_config = read_mailbox.load_discovery_config(args.config)
+        acquisition_config = load_config(args.config)
+        policy = ZipIntakePolicy(
+            artifacts_dir=discovery_config.artifacts_dir,
+            max_archive_bytes=acquisition_config.max_bytes,
+            max_total_bytes=discovery_config.max_total_bytes,
+            max_member_bytes=discovery_config.max_member_bytes,
+            max_member_count=discovery_config.max_member_count,
+            max_compression_ratio=discovery_config.max_compression_ratio,
+            fingerprint_hex_chars=discovery_config.fingerprint_hex_chars,
+        )
+        scan_environ = os.environ if environ is None else environ
+        result = ingest_zip_file(
+            args.file,
+            requested_order_id=args.order,
+            inventory_source=lambda: run_baseline.scan_inventory(
+                inventory_config,
+                scan_environ,
+                graph_factory=graph_factory,
+                clock=clock,
+            ),
+            policy=policy,
+            clock=clock,
+        )
+        if isinstance(result, ZipIngested):
+            # Rendered only after the artifact and sidecar are committed; a
+            # rendering fault falls through to internal_failure below.
+            render_success(result.event())
+            return 0
+        _render_failure_safely(result.failure())
+        return 1
+    except AcquisitionFailure as error:
+        _render_failure_safely(error.failure)
+        return 1
+    except GraphFailure as error:
+        # D-102: graph_auth_failed, mailbox_access_failed or graph_scan_failed.
+        _render_failure_safely(AcquisitionFailure(error.code).failure)
+        return 1
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception:
+        _render_failure_safely(SafeFailure(ReasonCode.INTERNAL_FAILURE))
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
