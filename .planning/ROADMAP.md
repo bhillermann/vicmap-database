@@ -104,7 +104,21 @@ Plans:
   3. A supplied zip is accepted only when its order is evidenced by a trusted ready notification already in the inbox and its filename's order ID matches; otherwise it is rejected with a stated reason
   4. An accepted zip is recorded with operator-supplied provenance (distinct from email-download provenance) and its SHA-256, then passes through the same extraction, discovery, staging, and publication guards as an email-downloaded artifact
 
-**Plans**: TBD
+**Plans**: 5 plans
+
+Plans:
+**Wave 1**
+- [ ] 08-01-PLAN.md — Tracer: `ingest_zip.py --order --file` scans (extracted `scan_inventory`), decides (D-149), copies and verifies into artifacts/, writes the `operator_zip` sidecar, then `discover_order.py` discovers it; full Phase 8 vocabulary; sidecar and scan contracts
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 08-02-PLAN.md — ZIP-03 decision proven against an independent differential oracle (exhaustive + fuzz, 13 real-classification families, measured mutants); `--file` CLI exit, redaction and import contract
+- [ ] 08-03-PLAN.md — `--file` file safety: D-137 archive to `artifacts/superseded-<UTC>/`, source/ceiling/stability checks before any scan, every crash window injected
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 08-04-PLAN.md — Drop folder: optional absolute `[operator_zips] drop_dir` (all loaders tolerate it, overlap refused), `process_drop_folder` verified move with one scan per run, `ingest_zip.py --drop-folder`
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 08-05-PLAN.md — BLOCKING D-147 live proof: a real 2026-08-19 expired order's zip via `--file` and the drop folder under a scratch config, then discovery only
 
 ### Phase 9: Batch Orchestrator
 
