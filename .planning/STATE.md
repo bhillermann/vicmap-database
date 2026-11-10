@@ -4,17 +4,18 @@ milestone: v0.2
 milestone_name: Load All Layers
 current_phase: 8 — Operator-Supplied Zip Ingestion
 current_phase_name: Operator-Supplied Zip Ingestion
-status: planning
-stopped_at: Phase 7 complete, ready to plan Phase 8
-last_updated: "2026-11-09T01:46:04.081Z"
-last_activity: 2026-11-09
-last_activity_desc: Phase 7 complete, transitioned to Phase 8
-state_head: 1a48b0f07d314a59aab4c1f151458337ca8af559
+current_plan: 2
+status: executing
+stopped_at: Completed 08-01-PLAN.md
+last_updated: "2026-11-10T06:26:54.803Z"
+last_activity: 2026-11-10
+last_activity_desc: 08-01 executed (ingest_zip --file tracer)
+state_head: 0f3f4188b991b90e8bbd584ef116fc2833e094e7
 progress:
   total_phases: 5
   completed_phases: 1
-  total_plans: 13
-  completed_plans: 13
+  total_plans: 18
+  completed_plans: 14
   percent: 20
 ---
 
@@ -31,7 +32,7 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 
 **Milestone:** v0.2 Load All Layers
 **Current phase:** 8 — Operator-Supplied Zip Ingestion
-**Status:** Ready to plan
+**Status:** Ready to execute
 
 ## Session Log
 
@@ -46,20 +47,21 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 
 ## Current Position
 
-Phase: 07 (Audit Foundation and Legacy Adoption) — EXECUTING
-Plan: Not started
-Status: Phase complete — ready for verification
-Last activity: 2026-11-09 — Phase 7 complete, transitioned to Phase 8
+Phase: 08 (Operator-Supplied Zip Ingestion) — EXECUTING
+Current Plan: 2
+Total Plans in Phase: 5
+Status: Ready to execute
+Last activity: 2026-11-10 — 08-01 executed (ingest_zip --file tracer)
 
-Progress: [████████████████████] 7/7 plans ([██░░░░░░░░] 20%); phases 1/5 (20%)
+Progress: [████░░░░░░░░░░░░░░░░] 1/5 Phase 8 plans; phases 1/5 (20%)
 
 ## Session
 
-**Last session:** 2026-11-08T23:40:52.428Z
-**Stopped at:** Phase 7 complete, ready to plan Phase 8
+**Last session:** 2026-11-10T06:26:41.351Z
+**Stopped at:** Completed 08-01-PLAN.md
 **Resume file:** None
 
-Next: /gsd-discuss-phase 7 (no 07-CONTEXT.md yet)
+Next: execute 08-02-PLAN.md (Wave 2)
 
 ## Performance Metrics
 
@@ -112,6 +114,7 @@ Next: /gsd-discuss-phase 7 (no 07-CONTEXT.md yet)
 | Phase 07 P04 | 45min | 2 tasks | 4 files |
 | Phase 07 P05 | 15min | 2 tasks | 2 files |
 | Phase 07 P06 | 3 days (operator checkpoints) | 3 tasks | 1 files |
+| Phase 08 P01 | 10min | 2 tasks | 9 files |
 
 ## Decisions
 
@@ -233,6 +236,8 @@ Next: /gsd-discuss-phase 7 (no 07-CONTEXT.md yet)
 - [Phase 07]: 07-05: a changed or already-owned table does not stop the adoption review; the run exits 1 at the end
 - [Phase 07]: D-128: operator adopted vicmap.vmadd_address for OK0VUZ after a QGIS comparison (name, Point, EPSG:7899; QGIS estimate 4184877 from an older copy accepted as approximate for the exact 4222035); no publication marker
 - [Phase 07]: D-129: operator chose publish-now; the fresh OK0VUZ delivery (run 20261108T225016Z, 4232211 rows, OID 1620821) published under the adopted owner with no new claim; old artifact pair moved to artifacts/superseded-20260909/
+- [Phase 08]: 08-01: operator_zip_ingested renders 9 keys (file) / 10 (drop_folder); the plan's ten/eleven miscounted its own key list
+- [Phase 08]: 08-01: an OSError during the operator-zip copy or re-hash maps to artifact_write_failed
 
 ### Pending Todos
 
