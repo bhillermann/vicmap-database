@@ -10,10 +10,18 @@ the accepted bytes are copied into a same-directory temporary name, verified
 by re-hashing, and published with ``os.link``, which refuses an existing
 name. Every outcome is a closed-vocabulary ``SuccessEvent`` or
 ``SafeFailure`` that names no path, directory or file name (D-144).
+
+``process_drop_folder`` is the drop-folder entry point (ZIP-02), shared by
+``ingest_zip.py --drop-folder`` and Phase 9's batch. Its one deletion is the
+operator's dropped file, and only as the last step of a verified move: after
+the artifact is linked and its sidecar written, and only while the name
+still holds the very file that was copied (D-136). An ignored drop-folder
+entry is reported by a rendered bare name, never by path (D-138).
 """
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import os
 import re
@@ -32,7 +40,13 @@ from vicmap_acquire.download import (
     _fsync_directory,
     write_provenance_sidecar,
 )
-from vicmap_acquire.evidence import ReasonCode, SafeFailure, SuccessEvent, fingerprint
+from vicmap_acquire.evidence import (
+    ReasonCode,
+    SafeFailure,
+    SuccessEvent,
+    fingerprint,
+    render_drop_file_name,
+)
 from vicmap_acquire.inventory import (
     InventoryNote,
     InventoryResult,
@@ -398,31 +412,42 @@ def _archive_existing(artifacts_dir: Path, order_id: str, supplied_at: datetime)
     return True
 
 
-def ingest_zip_file(
-    source: Path,
-    *,
-    requested_order_id: str | None,
-    inventory_source: Callable[[], InventoryResult],
-    policy: ZipIntakePolicy,
-    clock: Callable[[], datetime],
-) -> ZipIngested | ZipRefused:
-    """Ingest one operator zip named on the command line (D-134).
+class _OpenSource:
+    """A preflighted source: its open descriptor, stream and recorded stats.
 
-    Order: the name check (no I/O), a local preflight (a regular file, not
-    inside ``artifacts/``, opens as a zip, within the ceilings), exactly one
-    ``inventory_source()`` call, the pure decision, then the copy, the
-    stability check, the re-hash verify, the zip and ceiling re-check of
-    the copy, the D-137 archive, the ``os.link`` commit and the sidecar.
-    Every refusal before the archive leaves ``artifacts/`` untouched.
-    ``source`` is only ever read, never linked, moved or deleted. Exceptions from ``inventory_source`` (including
-    ``GraphFailure``) propagate to the caller as run failures.
+    ``copy_stat`` is the fstat taken just before the copy started; it is set
+    by ``_ingest_accepted`` and is what the drop folder's verified move
+    compares against before it deletes anything (D-136).
     """
 
-    name_refusal = zip_name_refusal(source.name, requested_order_id)
-    if name_refusal is not None:
-        return ZipRefused(name_refusal.reason, name_refusal.order_id)
-    order_id = parse_zip_filename(source.name)
+    def __init__(self, path: Path, order_id: str, descriptor: int, open_stat) -> None:
+        self.path = path
+        self.order_id = order_id
+        self.descriptor = descriptor
+        self.open_stat = open_stat
+        self.stream = open(descriptor, "rb", closefd=False)
+        self.copy_stat = None
 
+    def close(self) -> None:
+        try:
+            self.stream.close()
+        finally:
+            try:
+                os.close(self.descriptor)
+            except OSError:
+                pass
+
+
+def _preflight(source: Path, policy: ZipIntakePolicy) -> _OpenSource | ZipRefused:
+    """The local checks made before any scan; no I/O beyond ``source``.
+
+    ``source`` must be a regular file by ``lstat``, must not resolve into
+    ``artifacts/``, must open with ``O_NOFOLLOW | O_NONBLOCK`` as the same
+    regular file, must open as a zip and must be within the ceilings. On
+    success the caller owns the returned handle and must ``close()`` it.
+    """
+
+    order_id = parse_zip_filename(source.name)
     try:
         link_stat = os.lstat(source)
     except OSError:
@@ -437,128 +462,136 @@ def ingest_zip_file(
         return ZipRefused(ReasonCode.ZIP_SOURCE_INVALID, order_id)
 
     try:
-        try:
-            open_stat = os.fstat(descriptor)
-        except OSError:
-            return ZipRefused(ReasonCode.ZIP_SOURCE_INVALID, order_id)
-        if (
-            not stat.S_ISREG(open_stat.st_mode)
-            or open_stat.st_dev != link_stat.st_dev
-            or open_stat.st_ino != link_stat.st_ino
-        ):
-            return ZipRefused(ReasonCode.ZIP_SOURCE_INVALID, order_id)
-
-        source_stream = open(descriptor, "rb", closefd=False)
-        try:
-            try:
-                with zipfile.ZipFile(source_stream) as archive:
-                    infolist = archive.infolist()
-            except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError, ValueError, EOFError):
-                return ZipRefused(ReasonCode.ZIP_NOT_A_ZIP, order_id)
-            if zip_ceiling_violation(
-                infolist, archive_bytes=open_stat.st_size, policy=policy
-            ):
-                return ZipRefused(ReasonCode.ZIP_EXCEEDS_CEILINGS, order_id)
-
-            # D-139: the one fresh scan, made only after every local check.
-            inventory = inventory_source()
-
-            final_path = policy.artifacts_dir / f"Order_{order_id}.zip"
-            sidecar_path = policy.artifacts_dir / f"Order_{order_id}.provenance.json"
-            decision = decide(
-                inventory.orders,
-                filename=source.name,
-                requested_order_id=requested_order_id,
-                existing_zip=os.path.lexists(final_path),
-                existing_sidecar=os.path.lexists(sidecar_path),
-            )
-            if isinstance(decision, ZipRefuse):
-                return ZipRefused(decision.reason, decision.order_id)
-
-            supplied_at = clock()
-            try:
-                policy.artifacts_dir.mkdir(exist_ok=True)
-                temp_descriptor, raw_temp_path = tempfile.mkstemp(
-                    prefix=".vicmap-download-", suffix=".part", dir=policy.artifacts_dir
-                )
-            except OSError:
-                return ZipRefused(ReasonCode.ARTIFACT_WRITE_FAILED, order_id)
-            temp_path = Path(raw_temp_path)
-            try:
-                try:
-                    with os.fdopen(temp_descriptor, "wb") as output:
-                        try:
-                            before_copy = os.fstat(descriptor)
-                            source_stream.seek(0)
-                        except OSError:
-                            raise _SourceReadFailed() from None
-                        source_sha256, byte_count = _copy_and_hash(
-                            source_stream, output
-                        )
-                except _SourceReadFailed:
-                    return ZipRefused(ReasonCode.ZIP_SOURCE_INVALID, order_id)
-                except (_TempWriteFailed, OSError):
-                    return ZipRefused(ReasonCode.ARTIFACT_WRITE_FAILED, order_id)
-
-                # Pitfall 6: the bytes hashed are the bytes the file held.
-                if not _source_stable(
-                    source, descriptor, before_copy, byte_count
-                ):
-                    return ZipRefused(ReasonCode.ZIP_COPY_MISMATCH, order_id)
-
-                # D-134: the copy is verified against the source's digest.
-                try:
-                    copied_sha256 = _sha256_of_path(temp_path)
-                except OSError:
-                    return ZipRefused(ReasonCode.ARTIFACT_WRITE_FAILED, order_id)
-                if copied_sha256 != source_sha256:
-                    return ZipRefused(ReasonCode.ZIP_COPY_MISMATCH, order_id)
-
-                # D-151 again, on the stored bytes rather than the source.
-                copy_refusal = _recheck_copy(temp_path, byte_count, policy)
-                if copy_refusal is not None:
-                    return ZipRefused(copy_refusal, order_id)
-
-                # D-137: an existing pair is moved aside, never overwritten.
-                try:
-                    archived_existing = _archive_existing(
-                        policy.artifacts_dir, order_id, supplied_at
-                    )
-                except ArtifactWriteFailed:
-                    return ZipRefused(ReasonCode.ARTIFACT_WRITE_FAILED, order_id)
-                try:
-                    os.link(temp_path, final_path)
-                except OSError:
-                    return ZipRefused(ReasonCode.ARTIFACT_WRITE_FAILED, order_id)
-                _fsync_directory(policy.artifacts_dir)
-
-                message_fingerprint = fingerprint(
-                    decision.ready_message.graph_message_id,
-                    policy.fingerprint_hex_chars,
-                )
-                try:
-                    write_provenance_sidecar(
-                        final_path,
-                        order_id=order_id,
-                        message_fingerprint=message_fingerprint,
-                        sha256=source_sha256,
-                        byte_count=byte_count,
-                        source=PROVENANCE_SOURCE_OPERATOR_ZIP,
-                        supplied_at=supplied_at,
-                    )
-                except ArtifactWriteFailed:
-                    return ZipRefused(ReasonCode.ARTIFACT_WRITE_FAILED, order_id)
-            finally:
-                # The only name this module ever removes is its own temp.
-                try:
-                    os.unlink(temp_path)
-                except OSError:
-                    pass
-        finally:
-            source_stream.close()
-    finally:
+        open_stat = os.fstat(descriptor)
+    except OSError:
+        open_stat = None
+    if (
+        open_stat is None
+        or not stat.S_ISREG(open_stat.st_mode)
+        or open_stat.st_dev != link_stat.st_dev
+        or open_stat.st_ino != link_stat.st_ino
+    ):
         try:
             os.close(descriptor)
+        except OSError:
+            pass
+        return ZipRefused(ReasonCode.ZIP_SOURCE_INVALID, order_id)
+
+    opened = _OpenSource(source, order_id, descriptor, open_stat)
+    refusal = None
+    try:
+        with zipfile.ZipFile(opened.stream) as archive:
+            infolist = archive.infolist()
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError, ValueError, EOFError):
+        refusal = ZipRefused(ReasonCode.ZIP_NOT_A_ZIP, order_id)
+    else:
+        if zip_ceiling_violation(infolist, archive_bytes=open_stat.st_size, policy=policy):
+            refusal = ZipRefused(ReasonCode.ZIP_EXCEEDS_CEILINGS, order_id)
+    if refusal is not None:
+        opened.close()
+        return refusal
+    return opened
+
+
+def _ingest_accepted(
+    opened: _OpenSource,
+    accept: ZipAccept,
+    *,
+    policy: ZipIntakePolicy,
+    clock: Callable[[], datetime],
+    intake: str,
+) -> ZipIngested | ZipRefused:
+    """Copy, verify, archive and commit an accepted, preflighted source.
+
+    Order: the clock, the copy with its in-flight hash, the stability check,
+    the re-hash verify, the zip and ceiling re-check of the copy, the D-137
+    archive, the ``os.link`` commit and the sidecar. Every refusal before the
+    archive leaves ``artifacts/`` untouched. The source is only ever read,
+    never linked, moved or deleted here; the drop folder's delete happens in
+    ``process_drop_folder`` after this returns (D-136). A drop-folder result
+    carries ``drop_file_removed=False`` until that delete succeeds.
+    """
+
+    order_id = accept.order_id
+    source = opened.path
+    descriptor = opened.descriptor
+    source_stream = opened.stream
+    final_path = policy.artifacts_dir / f"Order_{order_id}.zip"
+
+    supplied_at = clock()
+    try:
+        policy.artifacts_dir.mkdir(exist_ok=True)
+        temp_descriptor, raw_temp_path = tempfile.mkstemp(
+            prefix=".vicmap-download-", suffix=".part", dir=policy.artifacts_dir
+        )
+    except OSError:
+        return ZipRefused(ReasonCode.ARTIFACT_WRITE_FAILED, order_id)
+    temp_path = Path(raw_temp_path)
+    try:
+        try:
+            with os.fdopen(temp_descriptor, "wb") as output:
+                try:
+                    before_copy = os.fstat(descriptor)
+                    source_stream.seek(0)
+                except OSError:
+                    raise _SourceReadFailed() from None
+                opened.copy_stat = before_copy
+                source_sha256, byte_count = _copy_and_hash(source_stream, output)
+        except _SourceReadFailed:
+            return ZipRefused(ReasonCode.ZIP_SOURCE_INVALID, order_id)
+        except (_TempWriteFailed, OSError):
+            return ZipRefused(ReasonCode.ARTIFACT_WRITE_FAILED, order_id)
+
+        # Pitfall 6: the bytes hashed are the bytes the file held.
+        if not _source_stable(source, descriptor, before_copy, byte_count):
+            return ZipRefused(ReasonCode.ZIP_COPY_MISMATCH, order_id)
+
+        # D-134: the copy is verified against the source's digest.
+        try:
+            copied_sha256 = _sha256_of_path(temp_path)
+        except OSError:
+            return ZipRefused(ReasonCode.ARTIFACT_WRITE_FAILED, order_id)
+        if copied_sha256 != source_sha256:
+            return ZipRefused(ReasonCode.ZIP_COPY_MISMATCH, order_id)
+
+        # D-151 again, on the stored bytes rather than the source.
+        copy_refusal = _recheck_copy(temp_path, byte_count, policy)
+        if copy_refusal is not None:
+            return ZipRefused(copy_refusal, order_id)
+
+        # D-137: an existing pair is moved aside, never overwritten.
+        try:
+            archived_existing = _archive_existing(
+                policy.artifacts_dir, order_id, supplied_at
+            )
+        except ArtifactWriteFailed:
+            return ZipRefused(ReasonCode.ARTIFACT_WRITE_FAILED, order_id)
+        try:
+            os.link(temp_path, final_path)
+        except OSError:
+            return ZipRefused(ReasonCode.ARTIFACT_WRITE_FAILED, order_id)
+        _fsync_directory(policy.artifacts_dir)
+
+        message_fingerprint = fingerprint(
+            accept.ready_message.graph_message_id,
+            policy.fingerprint_hex_chars,
+        )
+        try:
+            write_provenance_sidecar(
+                final_path,
+                order_id=order_id,
+                message_fingerprint=message_fingerprint,
+                sha256=source_sha256,
+                byte_count=byte_count,
+                source=PROVENANCE_SOURCE_OPERATOR_ZIP,
+                supplied_at=supplied_at,
+            )
+        except ArtifactWriteFailed:
+            return ZipRefused(ReasonCode.ARTIFACT_WRITE_FAILED, order_id)
+    finally:
+        # The only artifacts/ name this module ever removes is its own temp.
+        try:
+            os.unlink(temp_path)
         except OSError:
             pass
 
@@ -568,8 +601,298 @@ def ingest_zip_file(
         byte_count=byte_count,
         message_fingerprint=message_fingerprint,
         supplied_at=supplied_at,
-        intake="file",
+        intake=intake,
         archived_existing=archived_existing,
-        drop_file_removed=None,
+        drop_file_removed=False if intake == "drop_folder" else None,
         fingerprint_hex_chars=policy.fingerprint_hex_chars,
+    )
+
+
+def _existing_flags(policy: ZipIntakePolicy, order_id: str | None) -> tuple[bool, bool]:
+    if order_id is None:
+        return False, False
+    return (
+        os.path.lexists(policy.artifacts_dir / f"Order_{order_id}.zip"),
+        os.path.lexists(
+            policy.artifacts_dir / f"Order_{order_id}{PROVENANCE_SIDECAR_SUFFIX}"
+        ),
+    )
+
+
+def ingest_zip_file(
+    source: Path,
+    *,
+    requested_order_id: str | None,
+    inventory_source: Callable[[], InventoryResult],
+    policy: ZipIntakePolicy,
+    clock: Callable[[], datetime],
+) -> ZipIngested | ZipRefused:
+    """Ingest one operator zip named on the command line (D-134).
+
+    Order: the name check (no I/O), the local ``_preflight`` (a regular
+    file, not inside ``artifacts/``, opens as a zip, within the ceilings),
+    exactly one ``inventory_source()`` call, the pure decision, then
+    ``_ingest_accepted`` (copy, stability, re-hash, re-check, archive, link,
+    sidecar). ``source`` is only ever read, never linked, moved or deleted.
+    Exceptions from ``inventory_source`` (including ``GraphFailure``)
+    propagate to the caller as run failures.
+    """
+
+    name_refusal = zip_name_refusal(source.name, requested_order_id)
+    if name_refusal is not None:
+        return ZipRefused(name_refusal.reason, name_refusal.order_id)
+
+    opened = _preflight(source, policy)
+    if isinstance(opened, ZipRefused):
+        return opened
+    try:
+        # D-139: the one fresh scan, made only after every local check.
+        inventory = inventory_source()
+        existing_zip, existing_sidecar = _existing_flags(policy, opened.order_id)
+        decision = decide(
+            inventory.orders,
+            filename=source.name,
+            requested_order_id=requested_order_id,
+            existing_zip=existing_zip,
+            existing_sidecar=existing_sidecar,
+        )
+        if isinstance(decision, ZipRefuse):
+            return ZipRefused(decision.reason, decision.order_id)
+        return _ingest_accepted(
+            opened, decision, policy=policy, clock=clock, intake="file"
+        )
+    finally:
+        opened.close()
+
+
+class OperatorZipRunFailure(RuntimeError):
+    """A drop-folder run failure: nothing was touched (D-146).
+
+    Carries only a closed ``ReasonCode``; ``str()`` is its value.
+    """
+
+    def __init__(self, reason: ReasonCode) -> None:
+        if not isinstance(reason, ReasonCode):
+            raise TypeError("reason must be a ReasonCode")
+        self.reason = reason
+        super().__init__(reason.value)
+
+    def __str__(self) -> str:
+        return self.reason.value
+
+    def failure(self) -> SafeFailure:
+        return SafeFailure(self.reason)
+
+
+@dataclass(frozen=True)
+class ZipIgnored:
+    """D-138: a drop-folder entry left untouched, with a closed reason.
+
+    ``name`` is always the output of ``render_drop_file_name``.
+    """
+
+    reason: str
+    name: str
+
+    def event(self) -> SuccessEvent:
+        return SuccessEvent.zip_drop_file_ignored(reason=self.reason, name=self.name)
+
+
+@dataclass(frozen=True)
+class DropFolderOutcome:
+    """Every entry's result, in entry-name order, plus the closing counts."""
+
+    results: tuple
+
+    @property
+    def accepted_count(self) -> int:
+        return sum(isinstance(result, ZipIngested) for result in self.results)
+
+    @property
+    def refused_count(self) -> int:
+        return sum(isinstance(result, ZipRefused) for result in self.results)
+
+    @property
+    def ignored_count(self) -> int:
+        return sum(isinstance(result, ZipIgnored) for result in self.results)
+
+    def summary_event(self) -> SuccessEvent:
+        return SuccessEvent.zip_drop_folder_processed(
+            accepted_count=self.accepted_count,
+            refused_count=self.refused_count,
+            ignored_count=self.ignored_count,
+        )
+
+
+def _check_drop_dir(drop_dir: Path, policy: ZipIntakePolicy) -> None:
+    """Defence in depth behind ``validate_operator_zip_policy`` (D-152).
+
+    Raises ``OperatorZipRunFailure`` before anything is read or touched.
+    """
+
+    if not isinstance(drop_dir, Path) or not drop_dir.is_absolute():
+        raise OperatorZipRunFailure(ReasonCode.CONFIG_INVALID)
+    try:
+        resolved = drop_dir.resolve()
+        artifacts = policy.artifacts_dir.resolve()
+    except (OSError, RuntimeError, ValueError):
+        raise OperatorZipRunFailure(ReasonCode.CONFIG_INVALID) from None
+    if (
+        resolved == artifacts
+        or artifacts in resolved.parents
+        or resolved in artifacts.parents
+    ):
+        raise OperatorZipRunFailure(ReasonCode.CONFIG_INVALID)
+    try:
+        dir_stat = os.lstat(drop_dir)
+    except OSError:
+        raise OperatorZipRunFailure(ReasonCode.ZIP_DROP_DIR_UNREADABLE) from None
+    if stat.S_ISLNK(dir_stat.st_mode):
+        raise OperatorZipRunFailure(ReasonCode.CONFIG_INVALID)
+    if not stat.S_ISDIR(dir_stat.st_mode):
+        raise OperatorZipRunFailure(ReasonCode.ZIP_DROP_DIR_UNREADABLE)
+
+
+def _classify(entry) -> ZipIgnored | None:
+    """D-135/D-138: None for a candidate, else why the entry is ignored.
+
+    ``follow_symlinks=False``: a symlink is never a regular file here, even
+    when it points at one (RESEARCH M4; ``Path.is_file`` would follow it).
+    """
+
+    try:
+        regular = entry.is_file(follow_symlinks=False)
+    except OSError:
+        regular = False
+    if not regular:
+        return ZipIgnored("not_a_regular_file", render_drop_file_name(entry.name))
+    if parse_zip_filename(entry.name) is None:
+        return ZipIgnored("name_not_exact", render_drop_file_name(entry.name))
+    return None
+
+
+def _same_file(path: Path, recorded) -> bool:
+    """D-136: ``path`` is still exactly the file whose bytes were copied."""
+
+    try:
+        current = os.lstat(path)
+    except OSError:
+        return False
+    return (
+        stat.S_ISREG(current.st_mode)
+        and current.st_dev == recorded.st_dev
+        and current.st_ino == recorded.st_ino
+        and current.st_size == recorded.st_size
+        and current.st_mtime_ns == recorded.st_mtime_ns
+    )
+
+
+def _remove_drop_file(path: Path, drop_dir: Path, recorded) -> bool:
+    """The verified move's last step: delete the dropped file (D-136).
+
+    Runs only after the artifact is linked and its sidecar written. Deletes
+    only when the name still holds the very file that was copied, unchanged;
+    a replaced or modified file, or any error, keeps it. A replacement in
+    the instant between this check and the unlink cannot be excluded on
+    POSIX; it would need the operator to re-save the file at that instant.
+    """
+
+    if recorded is None or not _same_file(path, recorded):
+        return False
+    try:
+        os.unlink(path)
+    except OSError:
+        return False
+    _fsync_directory(drop_dir)
+    return True
+
+
+def process_drop_folder(
+    drop_dir: Path,
+    *,
+    inventory_source: Callable[[], InventoryResult],
+    policy: ZipIntakePolicy,
+    clock: Callable[[], datetime],
+) -> DropFolderOutcome:
+    """Ingest every expired ``Order_<ID>.zip`` in the drop folder (ZIP-02).
+
+    Phase 9's batch calls this with the scan it already holds as
+    ``inventory_source``, so the CLI and the batch share one code path.
+
+    1. ``drop_dir`` is refused, untouched, when it is not absolute, is a
+       symlink, or overlaps ``artifacts/`` (``config_invalid``), or when it
+       is missing, unreadable or not a directory (``zip_drop_dir_unreadable``).
+    2. Entries come only from ``os.scandir``, in name order, under their
+       real names (DrvFs lookups are case-insensitive, RESEARCH M4). Anything
+       not a regular file, or not named exactly ``Order_<ID>.zip``, is
+       ignored and left alone (D-138).
+    3. Every candidate is preflighted; ``inventory_source()`` is called
+       once, and only if at least one passed.
+    4. Each passing candidate is preflighted again, decided and ingested.
+       After the artifact and sidecar are committed, the dropped file is
+       deleted only if it is still the same unchanged file (D-136). Nothing
+       else ever deletes or renames a drop-folder entry.
+
+    Exceptions from ``inventory_source`` propagate as run failures.
+    """
+
+    _check_drop_dir(drop_dir, policy)
+    try:
+        with os.scandir(drop_dir) as listing:
+            entries = sorted(listing, key=lambda entry: entry.name)
+    except OSError:
+        raise OperatorZipRunFailure(ReasonCode.ZIP_DROP_DIR_UNREADABLE) from None
+
+    results: dict[str, object] = {}
+    candidates: list[str] = []
+    for entry in entries:
+        ignored = _classify(entry)
+        if ignored is not None:
+            results[entry.name] = ignored
+        else:
+            candidates.append(entry.name)
+
+    # Phase A: local checks only, so a folder with no viable file costs no scan.
+    passing: list[str] = []
+    for name in candidates:
+        opened = _preflight(drop_dir / name, policy)
+        if isinstance(opened, ZipRefused):
+            results[name] = opened
+            continue
+        opened.close()
+        passing.append(name)
+
+    if passing:
+        # D-139: one fresh scan per run, shared by every file.
+        inventory = inventory_source()
+        for name in passing:
+            path = drop_dir / name
+            opened = _preflight(path, policy)
+            if isinstance(opened, ZipRefused):
+                results[name] = opened
+                continue
+            try:
+                existing_zip, existing_sidecar = _existing_flags(policy, opened.order_id)
+                decision = decide(
+                    inventory.orders,
+                    filename=name,
+                    requested_order_id=None,
+                    existing_zip=existing_zip,
+                    existing_sidecar=existing_sidecar,
+                )
+                if isinstance(decision, ZipRefuse):
+                    results[name] = ZipRefused(decision.reason, decision.order_id)
+                    continue
+                result = _ingest_accepted(
+                    opened, decision, policy=policy, clock=clock, intake="drop_folder"
+                )
+            finally:
+                opened.close()
+            if isinstance(result, ZipIngested):
+                removed = _remove_drop_file(path, drop_dir, opened.copy_stat)
+                result = dataclasses.replace(result, drop_file_removed=removed)
+            results[name] = result
+
+    return DropFolderOutcome(
+        tuple(results[entry.name] for entry in entries)
     )

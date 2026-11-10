@@ -12,10 +12,19 @@ but tenant-wide; it reaches the process only through the environment. A
 report file on disk is never evidence. This command never touches a
 database (D-145).
 
+``ingest_zip.py --drop-folder`` processes the folder named by the optional
+``[operator_zips] drop_dir`` (D-135, D-152). Every regular file named exactly
+``Order_<ID>.zip`` is checked locally, one inbox scan is made if any passed,
+and each accepted file is moved by verified copy: it is deleted from the
+folder only after its artifact and sidecar are committed (D-136). Anything
+else is listed as ignored and left in place (D-138).
+
 Stdout carries only success events and stderr only failure events, one line
-per outcome, none naming a path or file name (D-144, D-146). Exit 0 means
-the zip was ingested; exit 1 means it was refused or the run failed; exit 2
-is argparse's usage error.
+per outcome, none naming a path (D-144, D-146). With ``--file``, exit 0 means
+the zip was ingested and exit 1 that it was refused or the run failed. With
+``--drop-folder``, exit 0 means the run itself succeeded, whatever was
+refused or ignored; exit 1 means a run failure, including any file refused
+as ``artifact_write_failed``. Exit 2 is argparse's usage error.
 """
 
 from __future__ import annotations
@@ -28,7 +37,12 @@ from typing import Callable, Mapping
 
 import read_mailbox
 import run_baseline
-from vicmap_acquire.config import AcquisitionFailure, load_config, load_inventory_config
+from vicmap_acquire.config import (
+    AcquisitionFailure,
+    load_config,
+    load_inventory_config,
+    load_operator_zip_config,
+)
 from vicmap_acquire.evidence import (
     ReasonCode,
     SafeFailure,
@@ -37,9 +51,13 @@ from vicmap_acquire.evidence import (
 )
 from vicmap_acquire.graph import GraphFailure, GraphMailbox
 from vicmap_acquire.operator_zip import (
+    DropFolderOutcome,
+    OperatorZipRunFailure,
     ZipIngested,
     ZipIntakePolicy,
+    ZipRefused,
     ingest_zip_file,
+    process_drop_folder,
 )
 
 
@@ -55,6 +73,27 @@ def _render_failure_safely(event: SafeFailure) -> None:
         raise
     except Exception:
         pass
+
+
+def _render_drop_folder(outcome: DropFolderOutcome) -> int:
+    """Render every result in entry-name order, then the summary (D-146).
+
+    A refusal is a normal outcome of a successful run, except
+    ``artifact_write_failed``: failing to write into ``artifacts/`` is a
+    filesystem run failure, so it makes the run exit 1 after every other
+    file has still been processed.
+    """
+
+    run_failed = False
+    for result in outcome.results:
+        if isinstance(result, ZipRefused):
+            _render_failure_safely(result.failure())
+            if result.reason is ReasonCode.ARTIFACT_WRITE_FAILED:
+                run_failed = True
+        else:
+            render_success(result.event())
+    render_success(outcome.summary_event())
+    return 1 if run_failed else 0
 
 
 def main(
@@ -74,12 +113,23 @@ def main(
     parser.add_argument(
         "--order", help="The order ID the file is for (must match its file name)."
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
         "--file", type=Path, help="The zip, named exactly Order_<ID>.zip; never deleted."
     )
+    mode.add_argument(
+        "--drop-folder",
+        action="store_true",
+        help=(
+            "Process the configured [operator_zips] drop_dir; each ingested file "
+            "is removed from it after its artifact is committed."
+        ),
+    )
     args = parser.parse_args(argv)
-    if args.order is None or args.file is None:
-        parser.error("--order and --file are both required")
+    if args.file is not None and args.order is None:
+        parser.error("--file requires --order")
+    if args.drop_folder and args.order is not None:
+        parser.error("--order cannot be used with --drop-folder")
 
     try:
         inventory_config = load_inventory_config(args.config)
@@ -95,15 +145,36 @@ def main(
             fingerprint_hex_chars=discovery_config.fingerprint_hex_chars,
         )
         scan_environ = os.environ if environ is None else environ
-        result = ingest_zip_file(
-            args.file,
-            requested_order_id=args.order,
-            inventory_source=lambda: run_baseline.scan_inventory(
+
+        def inventory_source():
+            # Bound lazily: called at most once per run, and only after every
+            # local check has passed (D-139).
+            return run_baseline.scan_inventory(
                 inventory_config,
                 scan_environ,
                 graph_factory=graph_factory,
                 clock=clock,
-            ),
+            )
+
+        if args.drop_folder:
+            zip_config = load_operator_zip_config(
+                args.config,
+                artifacts_dir=discovery_config.artifacts_dir,
+                run_root=discovery_config.run_root,
+                report_root=inventory_config.report_root,
+            )
+            outcome = process_drop_folder(
+                zip_config.drop_dir,
+                inventory_source=inventory_source,
+                policy=policy,
+                clock=clock,
+            )
+            return _render_drop_folder(outcome)
+
+        result = ingest_zip_file(
+            args.file,
+            requested_order_id=args.order,
+            inventory_source=inventory_source,
             policy=policy,
             clock=clock,
         )
@@ -116,6 +187,9 @@ def main(
         return 1
     except AcquisitionFailure as error:
         _render_failure_safely(error.failure)
+        return 1
+    except OperatorZipRunFailure as error:
+        _render_failure_safely(error.failure())
         return 1
     except GraphFailure as error:
         # D-102: graph_auth_failed, mailbox_access_failed or graph_scan_failed.

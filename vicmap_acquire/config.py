@@ -3,9 +3,10 @@
 Holds the ``[mailbox]``/``[download]`` contract (``load_config``,
 ``validate_acquisition_policy``) and the ``[inventory]`` contract
 (``load_inventory_config``, ``validate_inventory_policy``) that
-``read_mailbox`` re-exports. Review WR-07: ``run_baseline.py
---inventory-only`` imports its configuration from here rather than from
-``read_mailbox``, which imports ``download`` and ``requests`` at module
+``read_mailbox`` re-exports, plus the optional ``[operator_zips]`` contract
+(``load_operator_zip_config``, ``validate_operator_zip_policy``, D-152).
+Review WR-07: ``run_baseline.py --inventory-only`` imports its
+configuration from here rather than from ``read_mailbox``, which imports ``download`` and ``requests`` at module
 level, so the inventory process never loads the downloader (INV-06). This
 module must not import ``read_mailbox``, ``download``, ``requests`` or any
 database driver; ``tests/test_run_baseline.py`` checks that transitively.
@@ -52,6 +53,9 @@ _HOSTNAME = re.compile(
     r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 )
 _INVENTORY_KEYS = {"expiry_margin_seconds", "link_retention_days", "report_dir"}
+# D-152: sections load_config tolerates but never reads; each has its own loader.
+_OPTIONAL_SECTIONS = frozenset({"inventory", "operator_zips"})
+_OPERATOR_ZIP_KEYS = frozenset({"drop_dir"})
 # D-107: link_retention_days is bounded 1..90. The upper bound is a typo guard,
 # not a claim about the vendor's real retention (measured in Phase 9).
 _LINK_RETENTION_DAYS_BOUNDS = (1, 90)
@@ -380,13 +384,14 @@ def load_config(path: Path) -> AcquisitionConfig:
     ``extraction``, ``discovery``, ``database`` -- must be present so one
     ``vicmap.toml`` is the project's whole non-secret policy; a file missing
     the Phase 2 or Phase 3 sections fails closed rather than half-loading.
-    An optional sixth ``inventory`` section is tolerated here but never read
-    by this function -- it is read only by ``load_inventory_config`` (D-99).
+    Two optional sections are tolerated here but never read by this
+    function: ``inventory``, read only by ``load_inventory_config`` (D-99),
+    and ``operator_zips``, read only by ``load_operator_zip_config`` (D-152).
     """
 
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
-        if set(raw) - {"inventory"} != {
+        if set(raw) - _OPTIONAL_SECTIONS != {
             "mailbox",
             "download",
             "extraction",
@@ -525,4 +530,115 @@ def load_inventory_config(path: Path) -> InventoryRunConfig:
     except AcquisitionFailure:
         raise
     except (OSError, UnicodeError, tomllib.TOMLDecodeError, KeyError, TypeError):
+        raise AcquisitionFailure("config_invalid") from None
+
+
+@dataclass(frozen=True)
+class OperatorZipConfig:
+    """D-135: the operator's drop folder, an absolute path anywhere."""
+
+    drop_dir: Path
+
+
+def _overlaps(first: Path, second: Path) -> bool:
+    """True when two resolved paths are equal or one contains the other."""
+
+    return first == second or first in second.parents or second in first.parents
+
+
+def validate_operator_zip_policy(
+    config: OperatorZipConfig,
+    *,
+    artifacts_dir: Path,
+    run_root: Path,
+    report_root: Path,
+) -> None:
+    """D-135/D-152: the one semantic contract for ``[operator_zips]``.
+
+    ``drop_dir`` must be an absolute ``Path`` that is not a symlink, is a
+    directory if it exists, and, once resolved, is neither equal to, inside
+    nor containing the artifact directory, the run root or the report
+    directory. Files ingested from the drop folder are deleted after their
+    verified move (D-136), so an overlap would delete the pipeline's own
+    output (RESEARCH Pitfall 2). There is deliberately no containment rule
+    against the config file's directory: D-135 allows any absolute location.
+    The three directories come from the caller, because this module must not
+    import ``read_mailbox``, where the run root is resolved.
+    """
+
+    drop_dir = config.drop_dir
+    try:
+        if (
+            not isinstance(drop_dir, Path)
+            or not drop_dir.is_absolute()
+            or drop_dir.is_symlink()
+            or (drop_dir.exists() and not drop_dir.is_dir())
+        ):
+            raise AcquisitionFailure("config_invalid")
+        resolved = drop_dir.resolve()
+        protected = [
+            Path(directory).resolve()
+            for directory in (artifacts_dir, run_root, report_root)
+        ]
+    except AcquisitionFailure:
+        raise
+    except (OSError, RuntimeError, ValueError, TypeError):
+        raise AcquisitionFailure("config_invalid") from None
+    if any(_overlaps(resolved, directory) for directory in protected):
+        raise AcquisitionFailure("config_invalid")
+
+
+def load_operator_zip_config(
+    path: Path,
+    *,
+    artifacts_dir: Path,
+    run_root: Path,
+    report_root: Path,
+) -> OperatorZipConfig:
+    """Load the optional ``[operator_zips]`` section for ``--drop-folder``.
+
+    Calls ``load_config`` first so the shared contract still applies. A file
+    without the section refuses with ``zip_drop_dir_not_configured``: the
+    tracked ``vicmap.toml`` ships no drop folder (D-152). Otherwise only TOML
+    shape work happens here -- the exact key set, a strict string, and the
+    raw-string shape -- before every semantic check is delegated to
+    ``validate_operator_zip_policy``. The raw string is inspected rather than
+    ``Path.parts``, which drops ``.`` and collapses empty segments: it must
+    start with ``/`` and have no empty, ``.`` or ``..`` segment, which also
+    rejects ``//``, a trailing slash and ``/`` itself (RESEARCH Pitfall 3).
+    """
+
+    load_config(path)
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        if "operator_zips" not in raw:
+            raise AcquisitionFailure(ReasonCode.ZIP_DROP_DIR_NOT_CONFIGURED)
+        section = raw["operator_zips"]
+        if not isinstance(section, dict) or set(section) != _OPERATOR_ZIP_KEYS:
+            raise AcquisitionFailure("config_invalid")
+
+        drop_dir_value = _strict_string(section["drop_dir"])
+        if not drop_dir_value.startswith("/") or any(
+            part in {"", ".", ".."} for part in drop_dir_value.split("/")[1:]
+        ):
+            raise AcquisitionFailure("config_invalid")
+
+        config = OperatorZipConfig(drop_dir=Path(drop_dir_value))
+        validate_operator_zip_policy(
+            config,
+            artifacts_dir=artifacts_dir,
+            run_root=run_root,
+            report_root=report_root,
+        )
+        return config
+    except AcquisitionFailure:
+        raise
+    except (
+        OSError,
+        UnicodeError,
+        tomllib.TOMLDecodeError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
         raise AcquisitionFailure("config_invalid") from None

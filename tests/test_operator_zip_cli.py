@@ -17,6 +17,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -30,6 +31,8 @@ from unittest import mock
 
 import discover_order
 import ingest_zip
+from vicmap_acquire import operator_zip
+from vicmap_acquire.download import ArtifactWriteFailed
 from vicmap_acquire.graph import (
     GraphAuthenticationFailed,
     GraphScanFailed,
@@ -522,6 +525,270 @@ class IngestFileCliContractTest(_IngestCase):
             hashlib.sha256(CANARY_GRAPH_ID.encode("utf-8")).hexdigest()[:16],
             json.loads(sidecar)["message_fingerprint"],
         )
+
+
+def _drop_entries(drop_dir: Path) -> dict[str, tuple[str, str]]:
+    """{name: (kind, sha256 or link target)} for every entry, never following."""
+
+    entries: dict[str, tuple[str, str]] = {}
+    for path in sorted(drop_dir.iterdir()):
+        if path.is_symlink():
+            entries[path.name] = ("symlink", str(path.readlink()))
+        elif path.is_dir():
+            entries[path.name] = ("directory", "")
+        else:
+            entries[path.name] = ("file", _sha256(path))
+    return entries
+
+
+class DropFolderCliTest(unittest.TestCase):
+    """D-135/D-136/D-138/D-146: ``--drop-folder`` end to end with a fake graph."""
+
+    def setUp(self):
+        config_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(config_tmp.cleanup)
+        drop_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(drop_tmp.cleanup)
+        outside_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(outside_tmp.cleanup)
+        self.root = Path(config_tmp.name)
+        self.drop_dir = Path(drop_tmp.name).resolve() / "drop"
+        self.drop_dir.mkdir()
+        self.outside = Path(outside_tmp.name)
+        self.config_path = self.root / "vicmap.toml"
+        self._write_config(self.drop_dir)
+        self.artifacts = self.root / "artifacts"
+
+    def _write_config(self, drop_dir: Path | None) -> None:
+        text = _config_text(ORDER_ID)
+        if drop_dir is not None:
+            text = text.rstrip("\n") + f'\n\n[operator_zips]\ndrop_dir = "{drop_dir}"\n'
+        self.config_path.write_text(text, encoding="utf-8")
+
+    def _drop(self, name: str) -> Path:
+        path = self.drop_dir / name
+        shutil.copyfile(FIXTURE_ARCHIVE, path)
+        return path
+
+    @staticmethod
+    def _inbox(*ready):
+        return _FakeGraph(
+            [
+                _message(f"graph-id-{order_id}", order_id, received, _unsigned_url(order_id))
+                for order_id, received in ready
+            ]
+        )
+
+    def _run(self, factory, argv=None):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        if argv is None:
+            argv = ["--config", str(self.config_path), "--drop-folder"]
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = ingest_zip.main(
+                argv,
+                graph_factory=factory,
+                clock=lambda: EXPIRED_TIME,
+                environ={},
+            )
+        out, err = stdout.getvalue(), stderr.getvalue()
+        # D-138/D-144: no event ever carries the drop directory.
+        for text in (out, err):
+            self.assertNotIn(str(self.drop_dir), text)
+            self.assertNotIn(str(self.root), text)
+        return code, out, err
+
+    @staticmethod
+    def _events(text: str) -> list[dict]:
+        return [json.loads(line) for line in text.splitlines()]
+
+    def _summary(self, accepted, refused, ignored):
+        return {
+            "event": "zip_drop_folder_processed",
+            "accepted_count": accepted,
+            "refused_count": refused,
+            "ignored_count": ignored,
+        }
+
+    def test_four_entry_run_ingests_one_and_leaves_the_rest(self):
+        self._drop("Order_TRC001.zip")
+        self._drop("Order_TRC002.zip")
+        self._drop("Order_TRC001 (1).zip")
+        target = self.outside / "target.zip"
+        shutil.copyfile(FIXTURE_ARCHIVE, target)
+        target_digest = _sha256(target)
+        os.symlink(target, self.drop_dir / "Order_TRC003.zip")
+        before = _drop_entries(self.drop_dir)
+        graph = self._inbox(
+            ("TRC001", READY_RECEIVED),
+            ("TRC002", datetime(2026, 11, 9, 0, 5, tzinfo=timezone.utc)),
+        )
+
+        code, stdout, stderr = self._run(graph.factory)
+
+        self.assertEqual(0, code, stderr)
+        events = self._events(stdout)
+        self.assertEqual(
+            [
+                "zip_drop_file_ignored",
+                "operator_zip_ingested",
+                "zip_drop_file_ignored",
+                "zip_drop_folder_processed",
+            ],
+            [event["event"] for event in events],
+        )
+        self.assertEqual(
+            {
+                "event": "zip_drop_file_ignored",
+                "reason": "name_not_exact",
+                "name": "Order_TRC001 (1).zip",
+            },
+            events[0],
+        )
+        ingested = events[1]
+        self.assertEqual("TRC001", ingested["order_id"])
+        self.assertEqual("drop_folder", ingested["intake"])
+        self.assertIs(True, ingested["drop_file_removed"])
+        self.assertEqual(_sha256(FIXTURE_ARCHIVE), ingested["sha256"])
+        self.assertEqual(
+            {
+                "event": "zip_drop_file_ignored",
+                "reason": "not_a_regular_file",
+                "name": "Order_TRC003.zip",
+            },
+            events[2],
+        )
+        self.assertEqual(self._summary(1, 1, 2), events[3])
+        failures = self._events(stderr)
+        self.assertEqual(1, len(failures), stderr)
+        self.assertEqual("zip_order_downloadable", failures[0]["reason"])
+        self.assertEqual("TRC002", failures[0]["order_id"])
+
+        after = _drop_entries(self.drop_dir)
+        expected = dict(before)
+        del expected["Order_TRC001.zip"]
+        self.assertEqual(expected, after)
+        self.assertEqual(target_digest, _sha256(target))
+        self.assertEqual(
+            ["Order_TRC001.provenance.json", "Order_TRC001.zip"],
+            sorted(p.name for p in self.artifacts.iterdir() if p.name.startswith("Order_")),
+        )
+        self.assertEqual(
+            FIXTURE_ARCHIVE.read_bytes(), (self.artifacts / "Order_TRC001.zip").read_bytes()
+        )
+        sidecar = json.loads(
+            (self.artifacts / "Order_TRC001.provenance.json").read_text("utf-8")
+        )
+        self.assertEqual("operator_zip", sidecar["source"])
+        self.assertEqual("TRC001", sidecar["order_id"])
+        self.assertEqual([], list(self.artifacts.glob(".vicmap-download-*.part")))
+        self.assertEqual(1, graph.factory_calls)
+
+    def test_an_empty_folder_makes_no_scan_and_exits_zero(self):
+        code, stdout, stderr = self._run(_raising_factory)
+
+        self.assertEqual(0, code, stderr)
+        self.assertEqual("", stderr)
+        self.assertEqual([self._summary(0, 0, 0)], self._events(stdout))
+
+    def test_a_folder_of_ignored_entries_makes_no_scan_and_exits_zero(self):
+        (self.drop_dir / "notes.txt").write_text("not a zip\n", encoding="utf-8")
+        (self.drop_dir / "sub").mkdir()
+        before = _drop_entries(self.drop_dir)
+
+        code, stdout, stderr = self._run(_raising_factory)
+
+        self.assertEqual(0, code, stderr)
+        self.assertEqual("", stderr)
+        self.assertEqual(
+            [
+                {"event": "zip_drop_file_ignored", "reason": "name_not_exact", "name": "notes.txt"},
+                {"event": "zip_drop_file_ignored", "reason": "not_a_regular_file", "name": "sub"},
+                self._summary(0, 0, 2),
+            ],
+            self._events(stdout),
+        )
+        self.assertEqual(before, _drop_entries(self.drop_dir))
+
+    def test_a_config_without_operator_zips_refuses_before_any_scan(self):
+        self._write_config(None)
+        self._drop("Order_TRC001.zip")
+
+        code, stdout, stderr = self._run(_raising_factory)
+
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        failures = self._events(stderr)
+        self.assertEqual(1, len(failures), stderr)
+        self.assertEqual("zip_drop_dir_not_configured", failures[0]["reason"])
+        self.assertEqual("configuration", failures[0]["stage"])
+        self.assertTrue((self.drop_dir / "Order_TRC001.zip").is_file())
+
+    def test_artifact_write_failure_processes_every_file_then_exits_one(self):
+        kept = self._drop("Order_TRC001.zip")
+        kept_digest = _sha256(kept)
+        self._drop("Order_TRC004.zip")
+        graph = self._inbox(("TRC001", READY_RECEIVED), ("TRC004", READY_RECEIVED))
+        real_writer = operator_zip.write_provenance_sidecar
+
+        def failing_for_trc001(final_path, **kwargs):
+            if kwargs["order_id"] == "TRC001":
+                raise ArtifactWriteFailed()
+            return real_writer(final_path, **kwargs)
+
+        with mock.patch(
+            "vicmap_acquire.operator_zip.write_provenance_sidecar",
+            side_effect=failing_for_trc001,
+        ):
+            code, stdout, stderr = self._run(graph.factory)
+
+        self.assertEqual(1, code)
+        events = self._events(stdout)
+        self.assertEqual(
+            ["operator_zip_ingested", "zip_drop_folder_processed"],
+            [event["event"] for event in events],
+        )
+        self.assertEqual("TRC004", events[0]["order_id"])
+        self.assertIs(True, events[0]["drop_file_removed"])
+        self.assertEqual(self._summary(1, 1, 0), events[1])
+        failures = self._events(stderr)
+        self.assertEqual(1, len(failures), stderr)
+        self.assertEqual("artifact_write_failed", failures[0]["reason"])
+        self.assertEqual("TRC001", failures[0]["order_id"])
+        self.assertEqual(["Order_TRC001.zip"], sorted(_drop_entries(self.drop_dir)))
+        self.assertEqual(kept_digest, _sha256(kept))
+        self.assertEqual(1, graph.factory_calls)
+
+    def test_a_missing_drop_dir_is_unreadable(self):
+        self._write_config(self.drop_dir / "absent")
+
+        code, stdout, stderr = self._run(_raising_factory)
+
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        failures = self._events(stderr)
+        self.assertEqual(1, len(failures), stderr)
+        self.assertEqual("zip_drop_dir_unreadable", failures[0]["reason"])
+
+    def test_mode_options_are_mutually_exclusive_and_required(self):
+        config = ["--config", str(self.config_path)]
+        for argv in (
+            config + ["--drop-folder", "--order", ORDER_ID],
+            config + ["--file", str(self.outside / "Order_TRC001.zip"), "--drop-folder"],
+            config,
+            config + ["--order", ORDER_ID],
+        ):
+            with self.subTest(argv=argv[2:]):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    with self.assertRaises(SystemExit) as caught:
+                        ingest_zip.main(
+                            argv,
+                            graph_factory=_raising_factory,
+                            clock=lambda: EXPIRED_TIME,
+                            environ={},
+                        )
+                self.assertEqual(2, caught.exception.code)
+                self.assertEqual("", stdout.getvalue())
 
 
 # D-145: the planning measurement found none of these in the import set of

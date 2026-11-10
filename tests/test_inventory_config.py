@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import dataclasses
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
 import read_mailbox
 from read_mailbox import AcquisitionFailure, InventoryRunConfig
+from vicmap_acquire import config as shared_config
+from vicmap_acquire.config import OperatorZipConfig
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -275,6 +278,99 @@ class LinkRetentionConfigTest(_ConfigCase):
                 with self.assertRaises(AcquisitionFailure) as caught:
                     read_mailbox.validate_inventory_policy(self._valid(**overrides))
                 self.assertEqual("config_invalid", caught.exception.code)
+
+
+def _with_operator_zips(text: str, body: str) -> str:
+    """``text`` plus a trailing ``[operator_zips]`` table holding ``body``."""
+
+    return text.rstrip("\n") + "\n\n[operator_zips]\n" + body + "\n"
+
+
+def _drop_dir_line(value) -> str:
+    if isinstance(value, str):
+        return f'drop_dir = "{value}"'
+    return f"drop_dir = {value}"
+
+
+class OperatorZipsConfigTest(_ConfigCase):
+    """D-135/D-152: the optional [operator_zips] drop_dir and its loader."""
+
+    def setUp(self):
+        super().setUp()
+        # A sibling of the config root: absolute, outside artifacts/, runs/
+        # and reports/, and never a real operator folder.
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        self.drop_dir = Path(outside.name).resolve() / "drop"
+        self.drop_dir.mkdir()
+
+    def _load_zip_config(self, text: str) -> OperatorZipConfig:
+        path = self.write(text)
+        discovery = read_mailbox.load_discovery_config(path)
+        inventory = read_mailbox.load_inventory_config(path)
+        return shared_config.load_operator_zip_config(
+            path,
+            artifacts_dir=discovery.artifacts_dir,
+            run_root=discovery.run_root,
+            report_root=inventory.report_root,
+        )
+
+    def _assert_zip_config_refused(self, text: str, code: str = "config_invalid"):
+        with self.assertRaises(AcquisitionFailure) as caught:
+            self._load_zip_config(text)
+        self.assertEqual(code, caught.exception.code)
+        return caught.exception
+
+    # -- loader half (Task 1) ------------------------------------------------
+
+    def test_every_existing_loader_tolerates_the_section_unchanged(self):
+        loaders = (*_V01_LOADERS, read_mailbox.load_inventory_config)
+        path = self.write(SHIPPED)
+        without = [loader(path) for loader in loaders]
+
+        path = self.write(_with_operator_zips(SHIPPED, _drop_dir_line(str(self.drop_dir))))
+        with_section = [loader(path) for loader in loaders]
+
+        self.assertEqual(without, with_section)
+
+    def test_the_configured_drop_dir_loads(self):
+        text = _with_operator_zips(SHIPPED, _drop_dir_line(str(self.drop_dir)))
+
+        self.assertEqual(
+            OperatorZipConfig(drop_dir=Path(str(self.drop_dir))), self._load_zip_config(text)
+        )
+
+    def test_the_shipped_file_has_no_section_and_refuses_as_not_configured(self):
+        self.assertNotIn("operator_zips", tomllib.loads(SHIPPED))
+        shipped = REPO_ROOT / "vicmap.toml"
+        discovery = read_mailbox.load_discovery_config(shipped)
+        inventory = read_mailbox.load_inventory_config(shipped)
+
+        with self.assertRaises(AcquisitionFailure) as caught:
+            shared_config.load_operator_zip_config(
+                shipped,
+                artifacts_dir=discovery.artifacts_dir,
+                run_root=discovery.run_root,
+                report_root=inventory.report_root,
+            )
+
+        self.assertEqual("zip_drop_dir_not_configured", caught.exception.code)
+        self.assertEqual("configuration", caught.exception.failure["stage"])
+
+    def test_a_copy_without_the_section_refuses_as_not_configured(self):
+        self._assert_zip_config_refused(SHIPPED, "zip_drop_dir_not_configured")
+
+    def test_an_invalid_shared_section_is_still_config_invalid_first(self):
+        text = _with_operator_zips(SHIPPED, _drop_dir_line(str(self.drop_dir)))
+        text = _replace_once(text, _LOOKBACK_LINE, "lookback_days = 0")
+        with self.assertRaises(AcquisitionFailure) as caught:
+            shared_config.load_operator_zip_config(
+                self.write(text),
+                artifacts_dir=self.root / "artifacts",
+                run_root=self.root / "runs",
+                report_root=self.root / "reports",
+            )
+        self.assertEqual("config_invalid", caught.exception.code)
 
 
 if __name__ == "__main__":
