@@ -4,18 +4,18 @@ milestone: v0.2
 milestone_name: Load All Layers
 current_phase: 8 — Operator-Supplied Zip Ingestion
 current_phase_name: Operator-Supplied Zip Ingestion
-current_plan: 3
+current_plan: 4
 status: executing
-stopped_at: Completed 08-02-PLAN.md
-last_updated: "2026-11-10T06:43:53.403Z"
+stopped_at: Completed 08-03-PLAN.md
+last_updated: "2026-11-10T06:56:35.922Z"
 last_activity: 2026-11-10
-last_activity_desc: 08-02 executed (differential oracle and --file CLI contract)
-state_head: 3535e878b281a403badcfc904e610a9444e927ca
+last_activity_desc: 08-03 executed (--file archive, containment and copy-stability safety)
+state_head: 0a2f14b9321e96c0a413c2521f22fb275dce94cf
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 18
-  completed_plans: 15
+  completed_plans: 16
   percent: 20
 ---
 
@@ -48,17 +48,17 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 ## Current Position
 
 Phase: 08 (Operator-Supplied Zip Ingestion) — EXECUTING
-Current Plan: 3
+Current Plan: 4
 Total Plans in Phase: 5
 Status: Ready to execute
-Last activity: 2026-11-10 — 08-02 executed (differential oracle and --file CLI contract)
+Last activity: 2026-11-10 — 08-03 executed (--file archive, containment and copy-stability safety)
 
-Progress: [████████░░░░░░░░░░░░] 2/5 Phase 8 plans; phases 1/5 (20%)
+Progress: [████████████░░░░░░░░] 3/5 Phase 8 plans; phases 1/5 (20%)
 
 ## Session
 
-**Last session:** 2026-11-10T06:43:53.317Z
-**Stopped at:** Completed 08-02-PLAN.md
+**Last session:** 2026-11-10T06:56:35.833Z
+**Stopped at:** Completed 08-03-PLAN.md
 **Resume file:** None
 
 Next: execute 08-03-PLAN.md (Wave 2)
@@ -116,6 +116,7 @@ Next: execute 08-03-PLAN.md (Wave 2)
 | Phase 07 P06 | 3 days (operator checkpoints) | 3 tasks | 1 files |
 | Phase 08 P01 | 10min | 2 tasks | 9 files |
 | Phase 08 P02 | 15min | 3 tasks | 2 files |
+| Phase 08 P03 | 11min | 2 tasks | 3 files |
 
 ## Decisions
 
@@ -240,6 +241,8 @@ Next: execute 08-03-PLAN.md (Wave 2)
 - [Phase 08]: 08-01: operator_zip_ingested renders 9 keys (file) / 10 (drop_folder); the plan's ten/eleven miscounted its own key list
 - [Phase 08]: 08-01: an OSError during the operator-zip copy or re-hash maps to artifact_write_failed
 - [Phase 08]: 08-02: decide and ingest_zip.py unchanged; independent oracle agrees on 3426 enumerated + 5000 fuzz cases (leak 0, strand 0); 13/13 decision mutants and 7/7 CLI mutants caught
+- [Phase 08]: 08-03: copy stability baseline is a fresh fstat just before the copy; bytes re-saved during the scan are re-checked as a zip within ceilings before storing
+- [Phase 08]: 08-03: D-137 archive renames into an exclusively created superseded-<microsecond UTC> dir after every copy check; nothing in artifacts/ is ever unlinked
 
 ### Pending Todos
 
