@@ -42,12 +42,22 @@ can run weakened mutants through the very same cases (D-148).
 from __future__ import annotations
 
 import ast
+import contextlib
+import hashlib
+import io
 import itertools
+import json
 import random
+import shutil
+import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 from pathlib import Path
 
+import ingest_zip
+import run_baseline
+from vicmap_acquire.graph import MessageMetadata
 from vicmap_acquire.inventory import (
     InventoryNote,
     MessageNote,
@@ -170,7 +180,8 @@ def _verdict(result):
         result.order_id,
         result.archive_zip,
         result.archive_sidecar,
-        result.ready_message.graph_message_id,
+        # getattr: a weakened decide may carry no ready message at all.
+        getattr(result.ready_message, "graph_message_id", None),
     )
 
 
@@ -369,6 +380,10 @@ def _edge_cases():
         ((_row(),), b"Order_93UG5K.zip", None, False, False),
         ((_row(),), None, None, False, False),
         ((_row(),), Path(VALID_NAME), None, False, False),
+        # D-137: the existing-artifact flags pass through on every accept.
+        ((_row(),), VALID_NAME, VALID_ID, True, False),
+        ((_row(),), VALID_NAME, VALID_ID, False, True),
+        ((_row(),), VALID_NAME, None, True, True),
     ]
 
 
@@ -545,6 +560,351 @@ class DecideOracleFuzzTest(_DisagreementAssertions, unittest.TestCase):
         leaks, strands, families = _run_cases(cases, decide)
 
         self._assert_agreement(leaks, strands, families)
+
+
+
+# ---------------------------------------------------------------------------
+# Real classification: inboxes go through the unchanged inventory code, then
+# through ingest_zip.main. Helpers are local copies of tests/test_run_baseline.py.
+# ---------------------------------------------------------------------------
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+SHIPPED_CONFIG = PROJECT_ROOT / "vicmap.toml"
+FIXTURE_ARCHIVE = Path(__file__).resolve().parent / "fixtures" / "Order_TRACER1.zip"
+
+SENDER = "noreply@datashare.maps.vic.gov.au"
+MAILBOX = "automations@vegetationlink.com.au"
+AUTH_RESULTS_PASS = (
+    "mx.microsoft.com 1; "
+    "spf=pass smtp.mailfrom=maps.vic.gov.au;"
+    "dkim=pass (signature was verified) header.d=maps.vic.gov.au;"
+    "dmarc=pass action=none header.from=datashare.maps.vic.gov.au;"
+    "compauth=pass reason=100"
+)
+AUTH_RESULTS_DKIM_FAIL = AUTH_RESULTS_PASS.replace("dkim=pass", "dkim=fail")
+READY_SUBJECT = "Your DataShare Order {order_id} is ready to download"
+CONFIRMATION_SUBJECT = "Your DataShare Order {order_id} is confirmed"
+ISSUE_SUBJECT = "There was an issue with your DataShare Order {order_id}"
+
+FAMILY_ORDER = "TRC001"
+FAMILY_FILENAME = f"Order_{FAMILY_ORDER}.zip"
+FAMILY_CLOCK = datetime(2026, 11, 10, 0, 0, tzinfo=timezone.utc)
+_DELIVERY = "https://s3.ap-southeast-2.amazonaws.com/cl-isd-prd-datashare-s3-delivery/"
+
+
+def _at(month: int, day: int) -> datetime:
+    return datetime(2026, month, day, 0, 5, tzinfo=timezone.utc)
+
+
+def _link(order_id: str = FAMILY_ORDER, folder: str = "test") -> str:
+    return f"{_DELIVERY}{folder}/Order_{order_id}.zip"
+
+
+def _mime(subject: str, body: str, *, auth: str = AUTH_RESULTS_PASS) -> bytes:
+    message = EmailMessage()
+    message["From"] = SENDER
+    message["To"] = MAILBOX
+    message["Subject"] = subject
+    message["Authentication-Results"] = auth
+    message.set_content(body)
+    return message.as_bytes()
+
+
+def _entry(graph_id, subject, received, body, *, auth=AUTH_RESULTS_PASS):
+    metadata = MessageMetadata(
+        graph_message_id=graph_id,
+        received_datetime_utc=received,
+        sender=SENDER,
+        subject=subject,
+    )
+    return metadata, _mime(subject, body, auth=auth)
+
+
+def _ready(graph_id, received, *urls, order_id=FAMILY_ORDER, auth=AUTH_RESULTS_PASS):
+    body = "Your order is ready.\n\n" + "".join(f"Download: {url}\n" for url in urls)
+    return _entry(graph_id, READY_SUBJECT.format(order_id=order_id), received, body, auth=auth)
+
+
+def _issue(graph_id, received, order_id=FAMILY_ORDER):
+    return _entry(
+        graph_id,
+        ISSUE_SUBJECT.format(order_id=order_id),
+        received,
+        "There was an issue with your order.\n",
+    )
+
+
+def _confirmation(graph_id, received, order_id=FAMILY_ORDER):
+    return _entry(
+        graph_id,
+        CONFIRMATION_SUBJECT.format(order_id=order_id),
+        received,
+        "Your order is confirmed.\n",
+    )
+
+
+class _FakeGraph:
+    """Records every MIME fetch."""
+
+    def __init__(self, messages):
+        self._metadata = [metadata for metadata, _ in messages]
+        self._mime = {metadata.graph_message_id: mime for metadata, mime in messages}
+        self.fetched: list[str] = []
+        self.factory_calls = 0
+
+    def factory(self, **_kwargs):
+        self.factory_calls += 1
+        return self
+
+    def iter_message_metadata(self, cutoff_utc):
+        yield from self._metadata
+
+    def get_message_mime(self, graph_message_id):
+        self.fetched.append(graph_message_id)
+        return self._mime[graph_message_id]
+
+
+def _f1_ready():
+    return _ready("g-ready-0819", _at(8, 19), _link())
+
+
+# (name, inbox builder, allow_order_id_mismatch, expected family,
+#  (where, note value) the real row must carry, or None)
+REAL_FAMILIES = (
+    ("F1_clean_expired", lambda: [_f1_ready()], False, "accept", None),
+    (
+        "F2_newer_ambiguous",
+        lambda: [_f1_ready(), _ready("g-amb-0825", _at(8, 25), _link(), _link(folder="again"))],
+        False,
+        "zip_order_needs_review",
+        ("anomalies", "candidate_ambiguous", "g-amb-0825"),
+    ),
+    (
+        "F3_older_ambiguous",
+        lambda: [_ready("g-amb-0818", _at(8, 18), _link(), _link(folder="again")), _f1_ready()],
+        False,
+        "zip_order_needs_review",
+        ("anomalies", "candidate_ambiguous", "g-amb-0818"),
+    ),
+    (
+        "F4_newer_not_allowlisted",
+        lambda: [
+            _f1_ready(),
+            _ready(
+                "g-off-0825",
+                _at(8, 25),
+                "https://s3.ap-southeast-2.amazonaws.com/another-bucket/test/Order_TRC001.zip",
+            ),
+        ],
+        False,
+        "zip_order_needs_review",
+        ("anomalies", "link_not_allowlisted", "g-off-0825"),
+    ),
+    (
+        "F5_newer_strict_mismatch",
+        lambda: [_f1_ready(), _ready("g-mis-0825", _at(8, 25), _link("ZZZ999"))],
+        False,
+        "zip_order_needs_review",
+        ("anomalies", "order_id_mismatch", "g-mis-0825"),
+    ),
+    (
+        "F6_tolerated_mismatch",
+        lambda: [_ready("g-tol-0819", _at(8, 19), _link("ZZZ999"))],
+        True,
+        "zip_order_needs_review",
+        ("notes", "order_id_mismatch", "g-tol-0819"),
+    ),
+    (
+        "F7_unparseable_expiry",
+        lambda: [_ready("g-unp-1109", _at(11, 9), _link() + "?unexpected=1")],
+        False,
+        "zip_order_needs_review",
+        ("anomalies", "link_expiry_unparseable", "g-unp-1109"),
+    ),
+    (
+        "F8_earlier_order_issue",
+        lambda: [_issue("g-issue-0818", _at(8, 18)), _f1_ready()],
+        False,
+        "accept",
+        ("notes", "earlier_order_issue", "g-issue-0818"),
+    ),
+    (
+        "F9_newer_unauthenticated",
+        lambda: [
+            _f1_ready(),
+            _ready("g-dkim-0825", _at(8, 25), _link(), auth=AUTH_RESULTS_DKIM_FAIL),
+        ],
+        False,
+        "zip_order_newer_unauthenticated",
+        ("notes", "newer_unauthenticated_message", "g-dkim-0825"),
+    ),
+    (
+        "F10_downloadable",
+        lambda: [_ready("g-ready-1109", _at(11, 9), _link())],
+        False,
+        "zip_order_downloadable",
+        None,
+    ),
+    (
+        "F11_order_issue_newest",
+        lambda: [_f1_ready(), _issue("g-issue-0820", _at(8, 20))],
+        False,
+        "zip_order_issue",
+        None,
+    ),
+    (
+        "F12_confirmation_only",
+        lambda: [_confirmation("g-conf-0818", _at(8, 18))],
+        False,
+        "zip_order_no_ready_notification",
+        None,
+    ),
+    (
+        "F13_absent",
+        lambda: [_ready("g-other-0819", _at(8, 19), _link("ZZZ999"), order_id="ZZZ999")],
+        False,
+        "zip_order_not_in_inbox",
+        None,
+    ),
+)
+
+_EXPECTED_STATUS = {
+    "accept": "expired",
+    "zip_order_needs_review": "expired",
+    "zip_order_newer_unauthenticated": "expired",
+    "zip_order_downloadable": "downloadable",
+    "zip_order_issue": "order_issue",
+    "zip_order_no_ready_notification": "no_ready_notification",
+}
+
+
+def _family_config_text(allow_mismatch: bool) -> str:
+    shipped = SHIPPED_CONFIG.read_text(encoding="utf-8")
+    for old, new in (
+        ('allowed_order_ids = ["OK0VUZ"]', f'allowed_order_ids = ["{FAMILY_ORDER}"]'),
+        (
+            "allow_order_id_mismatch = false",
+            f"allow_order_id_mismatch = {'true' if allow_mismatch else 'false'}",
+        ),
+    ):
+        if shipped.count(old) != 1:
+            raise AssertionError(f"the shipped line {old!r} is not unique")
+        shipped = shipped.replace(old, new)
+    return shipped
+
+
+class RealClassificationFamiliesTest(unittest.TestCase):
+    """D-140/D-141/D-149/D-150: real rows, the oracle and the CLI agree."""
+
+    def _workspace(self, allow_mismatch: bool):
+        config_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(config_tmp.cleanup)
+        source_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(source_tmp.cleanup)
+        root = Path(config_tmp.name)
+        config_path = root / "vicmap.toml"
+        config_path.write_text(_family_config_text(allow_mismatch), encoding="utf-8")
+        source = Path(source_tmp.name) / FAMILY_FILENAME
+        shutil.copyfile(FIXTURE_ARCHIVE, source)
+        return root, config_path, source
+
+    def _cli(self, config_path, source, inbox):
+        graph = _FakeGraph(inbox)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = ingest_zip.main(
+                [
+                    "--config",
+                    str(config_path),
+                    "--order",
+                    FAMILY_ORDER,
+                    "--file",
+                    str(source),
+                ],
+                graph_factory=graph.factory,
+                clock=lambda: FAMILY_CLOCK,
+                environ={},
+            )
+        return code, stdout.getvalue(), stderr.getvalue(), graph
+
+    def test_each_family_decides_as_the_oracle_and_the_literal_expectation(self):
+        for name, build, allow_mismatch, expected, carried in REAL_FAMILIES:
+            with self.subTest(family=name):
+                root, config_path, source = self._workspace(allow_mismatch)
+                source_bytes = source.read_bytes()
+
+                config = run_baseline.load_inventory_config(config_path)
+                scan_graph = _FakeGraph(build())
+                result = run_baseline.scan_inventory(
+                    config, {}, graph_factory=scan_graph.factory, clock=lambda: FAMILY_CLOCK
+                )
+                rows = result.orders
+                oracle = _oracle(rows, FAMILY_FILENAME, FAMILY_ORDER, False, False)
+                self.assertEqual(expected, _family(oracle), rows)
+
+                trc = [row for row in rows if row.order_id == FAMILY_ORDER]
+                if expected == "zip_order_not_in_inbox":
+                    self.assertEqual([], trc)
+                else:
+                    (row,) = trc
+                    self.assertIs(OrderStatus, type(row.status))
+                    self.assertEqual(_EXPECTED_STATUS[expected], row.status.value)
+                if carried is not None:
+                    where, value, graph_id = carried
+                    entries = getattr(row, where)
+                    self.assertIn(
+                        (value, graph_id),
+                        [(e.note.value, e.message.graph_message_id) for e in entries],
+                        f"{name}: the fixture no longer produces its note: {row!r}",
+                    )
+                if name == "F6_tolerated_mismatch":
+                    self.assertEqual("g-tol-0819", row.selected_message.graph_message_id)
+
+                code, stdout, stderr, cli_graph = self._cli(config_path, source, build())
+                self.assertEqual(1, cli_graph.factory_calls)
+                artifacts = root / "artifacts"
+                written = (
+                    sorted(p.name for p in artifacts.iterdir() if p.name.startswith("Order_"))
+                    if artifacts.exists()
+                    else []
+                )
+                if expected == "accept":
+                    self.assertEqual(0, code, stderr)
+                    self.assertEqual("", stderr)
+                    lines = stdout.splitlines()
+                    self.assertEqual(1, len(lines), lines)
+                    event = json.loads(lines[0])
+                    self.assertEqual("operator_zip_ingested", event["event"])
+                    self.assertEqual(FAMILY_ORDER, event["order_id"])
+                    self.assertEqual(("accept", FAMILY_ORDER, False, False), oracle[:4])
+                    self.assertEqual(
+                        hashlib.sha256(oracle[4].encode("utf-8")).hexdigest()[:16],
+                        event["message_fingerprint"],
+                    )
+                    self.assertEqual(
+                        [f"Order_{FAMILY_ORDER}.provenance.json", FAMILY_FILENAME], written
+                    )
+                    cli_family = "accept"
+                else:
+                    self.assertEqual(1, code)
+                    self.assertEqual("", stdout)
+                    lines = stderr.splitlines()
+                    self.assertEqual(1, len(lines), lines)
+                    failure = json.loads(lines[0])
+                    self.assertEqual("failure", failure["event"])
+                    self.assertEqual(FAMILY_ORDER, failure["order_id"])
+                    self.assertEqual(("refuse", expected, FAMILY_ORDER), oracle)
+                    self.assertEqual([], written)
+                    cli_family = failure["reason"]
+                self.assertEqual(expected, cli_family)
+                self.assertEqual(source_bytes, source.read_bytes())
+
+    def test_the_families_cover_every_decision_family_but_the_name_checks(self):
+        produced = {expected for _, _, _, expected, _ in REAL_FAMILIES}
+        self.assertEqual(
+            set(FAMILIES) - {"zip_filename_invalid", "zip_order_id_mismatch"}, produced
+        )
+        self.assertEqual(13, len(REAL_FAMILIES))
 
 
 class ImportIndependenceTest(unittest.TestCase):
