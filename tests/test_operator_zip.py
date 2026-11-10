@@ -16,14 +16,16 @@ operator's ``--file`` source is unchanged.
 from __future__ import annotations
 
 import collections
+import errno
 import fnmatch
 import hashlib
 import os
-import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 import uuid
+import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -480,6 +482,443 @@ class CommitPointCrashWindowTest(_IngestHarness):
                 0, _check_ignore(probe).returncode, "a leftover temp must be git-ignored"
             )
         self._assert_whole(before)
+
+
+def _write_zip(path: Path, members, *, compression=zipfile.ZIP_DEFLATED) -> Path:
+    """Write a zip holding ``members`` [(name, bytes)] and return its path."""
+
+    with zipfile.ZipFile(path, "w", compression=compression) as archive:
+        for name, data in members:
+            archive.writestr(name, data)
+    return path
+
+
+def _zip_info(name: str, *, file_size: int, compress_size: int) -> zipfile.ZipInfo:
+    info = zipfile.ZipInfo(name)
+    info.file_size = file_size
+    info.compress_size = compress_size
+    return info
+
+
+KIB = 1024
+MIB = 1024 * 1024
+
+
+class _RefusalBeforeScanMixin:
+    """Assertions shared by every refusal that must cost no inbox scan."""
+
+    def _assert_refused_before_scan(self, result, reason, before):
+        self._assert_refused(result, reason)
+        self.assertEqual(0, self.scans, "a local refusal must not scan the inbox")
+        self.assertEqual(before, _snapshot(self.artifacts))
+        self.assertEqual([], self._temps())
+        self.assertEqual([], self._superseded_dirs())
+
+
+class SourceChecksTest(_RefusalBeforeScanMixin, _IngestHarness):
+    """D-142: only a regular file outside artifacts/ is ever opened."""
+
+    def setUp(self):
+        super().setUp()
+        self._write_existing()
+        self.before = _snapshot(self.artifacts)
+        self.source.unlink()
+        self.elsewhere = self.root / "elsewhere"
+        self.elsewhere.mkdir()
+        self.target = self.elsewhere / ZIP_NAME
+        self.target.write_bytes(FIXTURE_ARCHIVE.read_bytes())
+
+    def _ingest_spying_open(self, source):
+        """Ingest ``source``, returning the result and os.open calls on it."""
+
+        real_open = os.open
+        opened = []
+
+        def spy(path, flags, *args, **kwargs):
+            if os.fspath(path) == os.fspath(source):
+                opened.append(flags)
+            return real_open(path, flags, *args, **kwargs)
+
+        with mock.patch("vicmap_acquire.operator_zip.os.open", side_effect=spy):
+            result = self._ingest(source=source)
+        return result, opened
+
+    def test_symlink_is_refused_and_its_target_untouched(self):
+        self.source.symlink_to(self.target)
+        target_digest = _sha256_bytes(self.target.read_bytes())
+
+        result, opened = self._ingest_spying_open(self.source)
+
+        self._assert_refused_before_scan(result, ReasonCode.ZIP_SOURCE_INVALID, self.before)
+        self.assertEqual([], opened, "a symlink must be refused before it is opened")
+        self.assertEqual(target_digest, _sha256_bytes(self.target.read_bytes()))
+        self.assertTrue(self.source.is_symlink())
+
+    def test_directory_is_refused(self):
+        self.source.mkdir()
+
+        result, opened = self._ingest_spying_open(self.source)
+
+        self._assert_refused_before_scan(result, ReasonCode.ZIP_SOURCE_INVALID, self.before)
+        self.assertEqual([], opened)
+
+    def test_fifo_is_refused_without_blocking(self):
+        os.mkfifo(self.source)
+        outcome = {}
+
+        def run():
+            outcome["result"], outcome["opened"] = self._ingest_spying_open(self.source)
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(timeout=10)
+        if worker.is_alive():
+            # Release a reader blocked in open() so the suite cannot hang.
+            releaser = os.open(self.source, os.O_WRONLY | os.O_NONBLOCK)
+            os.close(releaser)
+            worker.join(timeout=10)
+            self.fail("ingesting a FIFO blocked")
+
+        self._assert_refused_before_scan(
+            outcome["result"], ReasonCode.ZIP_SOURCE_INVALID, self.before
+        )
+        self.assertEqual([], outcome["opened"], "a FIFO must never be opened")
+
+    def test_missing_path_is_refused(self):
+        result, opened = self._ingest_spying_open(self.source)
+
+        self._assert_refused_before_scan(result, ReasonCode.ZIP_SOURCE_INVALID, self.before)
+        self.assertEqual([], opened)
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a mode 0o000 file")
+    def test_unreadable_file_is_refused(self):
+        self.source.write_bytes(FIXTURE_ARCHIVE.read_bytes())
+        self.source.chmod(0o000)
+        self.addCleanup(self.source.chmod, 0o600)
+
+        result = self._ingest()
+
+        self._assert_refused_before_scan(result, ReasonCode.ZIP_SOURCE_INVALID, self.before)
+
+    def test_source_is_opened_without_following_or_blocking(self):
+        self.source.write_bytes(FIXTURE_ARCHIVE.read_bytes())
+
+        result, opened = self._ingest_spying_open(self.source)
+
+        self.assertIsInstance(result, ZipIngested)
+        self.assertEqual(1, len(opened))
+        self.assertEqual(os.O_NOFOLLOW, opened[0] & os.O_NOFOLLOW)
+        self.assertEqual(os.O_NONBLOCK, opened[0] & os.O_NONBLOCK)
+        self.assertEqual(0, opened[0] & (os.O_WRONLY | os.O_RDWR))
+
+    def _make_existing_a_real_zip(self):
+        (self.artifacts / ZIP_NAME).write_bytes(FIXTURE_ARCHIVE.read_bytes())
+        return _snapshot(self.artifacts)
+
+    def test_existing_artifact_as_source_is_refused(self):
+        before = self._make_existing_a_real_zip()
+
+        result = self._ingest(source=self.artifacts / ZIP_NAME)
+
+        self._assert_refused_before_scan(result, ReasonCode.ZIP_SOURCE_INVALID, before)
+
+    def test_source_under_a_superseded_directory_is_refused(self):
+        inner = self.artifacts / "superseded-x"
+        inner.mkdir()
+        (inner / ZIP_NAME).write_bytes(FIXTURE_ARCHIVE.read_bytes())
+        before = _snapshot(self.artifacts)
+
+        result = self._ingest(source=inner / ZIP_NAME)
+
+        self._assert_refused(result, ReasonCode.ZIP_SOURCE_INVALID)
+        self.assertEqual(0, self.scans)
+        self.assertEqual(before, _snapshot(self.artifacts))
+        self.assertEqual([], self._temps())
+        self.assertEqual(["superseded-x"], self._superseded_dirs())
+
+    def test_symlinked_parent_resolving_into_artifacts_is_refused(self):
+        before = self._make_existing_a_real_zip()
+        alias = self.root / "alias"
+        alias.symlink_to(self.artifacts, target_is_directory=True)
+
+        result = self._ingest(source=alias / ZIP_NAME)
+
+        self._assert_refused_before_scan(result, ReasonCode.ZIP_SOURCE_INVALID, before)
+
+
+class CeilingsPreflightTest(_RefusalBeforeScanMixin, _IngestHarness):
+    """D-151: not-a-zip and over-ceiling sources are refused before a scan."""
+
+    def setUp(self):
+        super().setUp()
+        self.before = _snapshot(self.artifacts)
+
+    def _refused(self, reason, **policy_overrides):
+        policy = _policy(self.root, **policy_overrides)
+        self._assert_refused_before_scan(
+            self._ingest(policy=policy), reason, self.before
+        )
+
+    def _accepted(self, **policy_overrides):
+        policy = _policy(self.root, **policy_overrides)
+        result = self._ingest(policy=policy)
+        self.assertIsInstance(result, ZipIngested)
+        self.assertEqual(1, self.scans)
+        return result
+
+    def _source_from(self, members, *, compression=zipfile.ZIP_DEFLATED):
+        self.source.unlink()
+        _write_zip(self.source, members, compression=compression)
+        self.source_digest = _sha256_bytes(self.source.read_bytes())
+
+    def test_text_bytes_are_not_a_zip(self):
+        self.source.write_bytes(b"this is a plain text file, not an archive\n")
+        self._refused(ReasonCode.ZIP_NOT_A_ZIP)
+
+    def test_truncated_zip_is_not_a_zip(self):
+        data = FIXTURE_ARCHIVE.read_bytes()
+        self.source.write_bytes(data[: len(data) // 2])
+        self._refused(ReasonCode.ZIP_NOT_A_ZIP)
+
+    def test_empty_file_is_not_a_zip(self):
+        self.source.write_bytes(b"")
+        self._refused(ReasonCode.ZIP_NOT_A_ZIP)
+
+    def test_archive_bytes_ceiling_is_inclusive(self):
+        size = self.source.stat().st_size
+        self._refused(ReasonCode.ZIP_EXCEEDS_CEILINGS, max_archive_bytes=size - 1)
+        result = self._accepted(max_archive_bytes=size)
+        self.assertEqual(size, result.byte_count)
+
+    def test_member_count_ceiling_is_inclusive(self):
+        self._source_from([(f"m{index}.txt", b"member\n") for index in range(3)])
+        self._refused(ReasonCode.ZIP_EXCEEDS_CEILINGS, max_member_count=2)
+        self._accepted(max_member_count=3)
+
+    def test_oversized_member_is_refused_and_exact_member_accepted(self):
+        self._source_from([("zero.bin", bytes(MIB))], compression=zipfile.ZIP_STORED)
+        self._refused(ReasonCode.ZIP_EXCEEDS_CEILINGS, max_member_bytes=512 * KIB)
+        self._accepted(max_member_bytes=MIB, max_total_bytes=MIB)
+
+    def test_oversized_declared_total_is_refused_and_exact_total_accepted(self):
+        self._source_from(
+            [("a.bin", bytes(300 * KIB)), ("b.bin", bytes(300 * KIB))],
+            compression=zipfile.ZIP_STORED,
+        )
+        self._refused(
+            ReasonCode.ZIP_EXCEEDS_CEILINGS,
+            max_total_bytes=512 * KIB,
+            max_member_bytes=512 * KIB,
+        )
+        self._accepted(max_total_bytes=600 * KIB, max_member_bytes=300 * KIB)
+
+    def test_over_ratio_member_is_refused(self):
+        self._source_from([("zero.bin", bytes(MIB))])
+        self._refused(ReasonCode.ZIP_EXCEEDS_CEILINGS, max_compression_ratio=200)
+        self._accepted(max_compression_ratio=100000)
+
+    def test_pure_ceiling_edges(self):
+        policy = _policy(
+            self.root,
+            max_archive_bytes=1000,
+            max_total_bytes=600,
+            max_member_bytes=300,
+            max_member_count=2,
+            max_compression_ratio=10,
+        )
+        violation = operator_zip.zip_ceiling_violation
+        self.assertTrue(
+            violation(
+                [_zip_info("a", file_size=1, compress_size=0)],
+                archive_bytes=1,
+                policy=policy,
+            )
+        )
+        self.assertFalse(
+            violation(
+                [_zip_info("a", file_size=0, compress_size=0)],
+                archive_bytes=1,
+                policy=policy,
+            )
+        )
+        at_ceiling = [
+            _zip_info("a", file_size=300, compress_size=30),
+            _zip_info("b", file_size=300, compress_size=30),
+        ]
+        self.assertFalse(violation(at_ceiling, archive_bytes=1000, policy=policy))
+        self.assertTrue(violation(at_ceiling, archive_bytes=1001, policy=policy))
+        self.assertTrue(
+            violation(at_ceiling + [_zip_info("c", file_size=0, compress_size=0)],
+                      archive_bytes=1000, policy=policy)
+        )
+        self.assertTrue(
+            violation(
+                [_zip_info("a", file_size=301, compress_size=301)],
+                archive_bytes=1000,
+                policy=policy,
+            )
+        )
+        self.assertTrue(
+            violation(
+                [_zip_info("a", file_size=300, compress_size=29)],
+                archive_bytes=1000,
+                policy=policy,
+            )
+        )
+
+
+class _FailingReader:
+    """Returns one short read, then raises OSError (a mid-copy read fault)."""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self._reads = 0
+
+    def read(self, size=-1):
+        self._reads += 1
+        if self._reads == 1:
+            return self._inner.read(min(size, 100))
+        raise OSError(errno.EIO, "injected source read failure")
+
+
+class _FullDisk:
+    """A temp file object whose write raises ENOSPC."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def write(self, data):
+        raise OSError(errno.ENOSPC, "injected no space left on device")
+
+    def flush(self):
+        self._inner.flush()
+
+    def fileno(self):
+        return self._inner.fileno()
+
+
+class CopyStabilityTest(_IngestHarness):
+    """Pitfall 6 and M4: only a stable, verified, re-checked copy commits."""
+
+    def setUp(self):
+        super().setUp()
+        self._write_existing()
+        self.before = _snapshot(self.artifacts)
+        self.real_copy = operator_zip._copy_and_hash
+
+    def _assert_nothing_committed(self, result, reason):
+        self._assert_refused(result, reason)
+        self.assertEqual(1, self.scans)
+        self.assertEqual(self.before, _snapshot(self.artifacts))
+        self.assertEqual(OLD_ZIP_BYTES, (self.artifacts / ZIP_NAME).read_bytes())
+        self.assertEqual(OLD_SIDECAR_BYTES, (self.artifacts / SIDECAR_NAME).read_bytes())
+        self.assertEqual([], self._temps())
+        self.assertEqual([], self._superseded_dirs())
+        _assert_nothing_lost(self.before, _snapshot(self.artifacts))
+        self.assertTrue(self.source.is_file(), "the --file source must be kept")
+
+    def _with_copy(self, wrapper):
+        return mock.patch(
+            "vicmap_acquire.operator_zip._copy_and_hash", side_effect=wrapper
+        )
+
+    def test_source_growing_during_copy_is_a_copy_mismatch(self):
+        def copy_then_append(source_file, temp_file):
+            copied = self.real_copy(source_file, temp_file)
+            with open(self.source, "ab") as stream:
+                stream.write(b"appended while copying")
+            return copied
+
+        with self._with_copy(copy_then_append):
+            result = self._ingest()
+
+        self._assert_nothing_committed(result, ReasonCode.ZIP_COPY_MISMATCH)
+
+    def test_source_replaced_during_copy_is_a_copy_mismatch(self):
+        replacement = self.source_dir / "replacement.zip"
+        replacement.write_bytes(FIXTURE_ARCHIVE.read_bytes())
+
+        def copy_then_replace(source_file, temp_file):
+            copied = self.real_copy(source_file, temp_file)
+            os.replace(replacement, self.source)
+            return copied
+
+        with self._with_copy(copy_then_replace):
+            result = self._ingest()
+
+        self._assert_nothing_committed(result, ReasonCode.ZIP_COPY_MISMATCH)
+
+    def test_rehash_disagreeing_with_in_flight_digest_is_a_copy_mismatch(self):
+        with mock.patch(
+            "vicmap_acquire.operator_zip._sha256_of_path", return_value="0" * 64
+        ):
+            result = self._ingest()
+
+        self._assert_nothing_committed(result, ReasonCode.ZIP_COPY_MISMATCH)
+        self._assert_source_kept()
+
+    def test_copy_failing_the_ceiling_recheck_is_refused(self):
+        real_violation = operator_zip.zip_ceiling_violation
+        verdicts = iter([False, True])
+        seen = []
+
+        def source_passes_copy_fails(infolist, *, archive_bytes, policy):
+            real_violation(infolist, archive_bytes=archive_bytes, policy=policy)
+            seen.append(archive_bytes)
+            return next(verdicts)
+
+        with mock.patch(
+            "vicmap_acquire.operator_zip.zip_ceiling_violation",
+            side_effect=source_passes_copy_fails,
+        ):
+            result = self._ingest()
+
+        self._assert_nothing_committed(result, ReasonCode.ZIP_EXCEEDS_CEILINGS)
+        self.assertEqual(2, len(seen), "the copy must be re-checked")
+        self.assertEqual(self.source.stat().st_size, seen[1])
+        self._assert_source_kept()
+
+    def test_every_link_is_from_a_temp_inside_artifacts_never_the_source(self):
+        real_link = os.link
+        links = []
+
+        def spy(source, destination, *args, **kwargs):
+            links.append((Path(source), Path(destination)))
+            return real_link(source, destination, *args, **kwargs)
+
+        with mock.patch("vicmap_acquire.operator_zip.os.link", side_effect=spy):
+            result = self._ingest()
+
+        self.assertIsInstance(result, ZipIngested)
+        self._assert_complete_new_pair(result)
+        self.assertGreaterEqual(len(links), 1)
+        artifacts = self.artifacts.resolve()
+        for linked_from, linked_to in links:
+            self.assertEqual(artifacts, linked_from.resolve().parent)
+            self.assertTrue(fnmatch.fnmatch(linked_from.name, TEMP_PATTERN))
+            self.assertNotEqual(self.source.resolve(), linked_from.resolve())
+            self.assertEqual(artifacts, linked_to.parent.resolve())
+        self._assert_source_kept()
+
+    def test_source_read_failure_mid_copy_is_source_invalid(self):
+        def failing_read(source_file, temp_file):
+            return self.real_copy(_FailingReader(source_file), temp_file)
+
+        with self._with_copy(failing_read):
+            result = self._ingest()
+
+        self._assert_nothing_committed(result, ReasonCode.ZIP_SOURCE_INVALID)
+        self._assert_source_kept()
+
+    def test_temp_write_failure_is_artifact_write_failed(self):
+        def full_disk(source_file, temp_file):
+            return self.real_copy(source_file, _FullDisk(temp_file))
+
+        with self._with_copy(full_disk):
+            result = self._ingest()
+
+        self._assert_nothing_committed(result, ReasonCode.ARTIFACT_WRITE_FAILED)
+        self._assert_source_kept()
 
 
 if __name__ == "__main__":

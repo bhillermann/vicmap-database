@@ -259,12 +259,106 @@ class ZipRefused:
         return SafeFailure(self.reason, order_id=self.order_id)
 
 
-def _hash_file(path: Path) -> str:
+class _SourceReadFailed(Exception):
+    """The operator's file could not be read mid-copy (RESEARCH A3)."""
+
+
+class _TempWriteFailed(Exception):
+    """The temp copy inside artifacts/ could not be written or synced."""
+
+
+def _copy_and_hash(source_file, temp_file) -> tuple[str, int]:
+    """Copy ``source_file`` into ``temp_file``; return (SHA-256 hex, bytes).
+
+    A read error is the operator's file (``_SourceReadFailed``); a write,
+    flush or fsync error is ours (``_TempWriteFailed``). The two map to
+    different reasons, so they must not be conflated.
+    """
+
+    digest = hashlib.sha256()
+    byte_count = 0
+    while True:
+        try:
+            chunk = source_file.read(_COPY_CHUNK_BYTES)
+        except OSError:
+            raise _SourceReadFailed() from None
+        if not chunk:
+            break
+        digest.update(chunk)
+        byte_count += len(chunk)
+        try:
+            temp_file.write(chunk)
+        except OSError:
+            raise _TempWriteFailed() from None
+    try:
+        temp_file.flush()
+        os.fsync(temp_file.fileno())
+    except OSError:
+        raise _TempWriteFailed() from None
+    return digest.hexdigest(), byte_count
+
+
+def _sha256_of_path(path: Path) -> str:
+    """Re-read ``path`` from disk and return its SHA-256 hex (D-134)."""
+
     digest = hashlib.sha256()
     with open(path, "rb") as stream:
         for chunk in iter(lambda: stream.read(_COPY_CHUNK_BYTES), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _inside_artifacts(source: Path, artifacts_dir: Path) -> bool:
+    """True when ``source`` resolves to or under ``artifacts_dir`` (Pitfall 2).
+
+    Resolution follows a symlinked parent. A path that cannot be resolved
+    counts as inside, so the check fails closed.
+    """
+
+    try:
+        resolved = source.resolve()
+        root = artifacts_dir.resolve()
+    except (OSError, RuntimeError):
+        return True
+    return resolved == root or root in resolved.parents
+
+
+def _source_stable(source: Path, descriptor: int, before, byte_count: int) -> bool:
+    """RESEARCH Pitfall 6: the source did not change while it was copied.
+
+    The open descriptor must still describe the same unchanged file, the
+    name must still be that regular file, and every byte must be copied.
+    """
+
+    try:
+        after = os.fstat(descriptor)
+        named = os.lstat(source)
+    except OSError:
+        return False
+    return (
+        after.st_dev == before.st_dev
+        and after.st_ino == before.st_ino
+        and after.st_size == before.st_size
+        and after.st_mtime_ns == before.st_mtime_ns
+        and stat.S_ISREG(named.st_mode)
+        and named.st_dev == before.st_dev
+        and named.st_ino == before.st_ino
+        and byte_count == before.st_size
+    )
+
+
+def _recheck_copy(temp_path: Path, byte_count: int, policy: ZipIntakePolicy):
+    """Re-run the zip and ceiling checks on the bytes that will be stored."""
+
+    try:
+        with open(temp_path, "rb") as stored:
+            with zipfile.ZipFile(stored) as archive:
+                infolist = archive.infolist()
+    except (zipfile.BadZipFile, zipfile.LargeZipFile, OSError, ValueError, EOFError):
+        return ReasonCode.ZIP_NOT_A_ZIP
+    if zip_ceiling_violation(infolist, archive_bytes=byte_count, policy=policy):
+        return ReasonCode.ZIP_EXCEEDS_CEILINGS
+    return None
 
 
 def _archive_existing(artifacts_dir: Path, order_id: str, supplied_at: datetime) -> bool:
@@ -314,11 +408,13 @@ def ingest_zip_file(
 ) -> ZipIngested | ZipRefused:
     """Ingest one operator zip named on the command line (D-134).
 
-    Order: the name check (no I/O), a local preflight (regular file, opens
-    as a zip, within the ceilings), exactly one ``inventory_source()`` call,
-    the pure decision, then the copy, the re-hash verify, the ``os.link``
-    commit and the sidecar. ``source`` is only ever read, never linked,
-    moved or deleted. Exceptions from ``inventory_source`` (including
+    Order: the name check (no I/O), a local preflight (a regular file, not
+    inside ``artifacts/``, opens as a zip, within the ceilings), exactly one
+    ``inventory_source()`` call, the pure decision, then the copy, the
+    stability check, the re-hash verify, the zip and ceiling re-check of
+    the copy, the D-137 archive, the ``os.link`` commit and the sidecar.
+    Every refusal before the archive leaves ``artifacts/`` untouched.
+    ``source`` is only ever read, never linked, moved or deleted. Exceptions from ``inventory_source`` (including
     ``GraphFailure``) propagate to the caller as run failures.
     """
 
@@ -332,6 +428,8 @@ def ingest_zip_file(
     except OSError:
         return ZipRefused(ReasonCode.ZIP_SOURCE_INVALID, order_id)
     if not stat.S_ISREG(link_stat.st_mode):
+        return ZipRefused(ReasonCode.ZIP_SOURCE_INVALID, order_id)
+    if _inside_artifacts(source, policy.artifacts_dir):
         return ZipRefused(ReasonCode.ZIP_SOURCE_INVALID, order_id)
     try:
         descriptor = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -387,26 +485,39 @@ def ingest_zip_file(
                 return ZipRefused(ReasonCode.ARTIFACT_WRITE_FAILED, order_id)
             temp_path = Path(raw_temp_path)
             try:
-                digest = hashlib.sha256()
-                byte_count = 0
                 try:
-                    source_stream.seek(0)
                     with os.fdopen(temp_descriptor, "wb") as output:
-                        for chunk in iter(
-                            lambda: source_stream.read(_COPY_CHUNK_BYTES), b""
-                        ):
-                            digest.update(chunk)
-                            byte_count += len(chunk)
-                            output.write(chunk)
-                        output.flush()
-                        os.fsync(output.fileno())
-                    copied_sha256 = _hash_file(temp_path)
+                        try:
+                            before_copy = os.fstat(descriptor)
+                            source_stream.seek(0)
+                        except OSError:
+                            raise _SourceReadFailed() from None
+                        source_sha256, byte_count = _copy_and_hash(
+                            source_stream, output
+                        )
+                except _SourceReadFailed:
+                    return ZipRefused(ReasonCode.ZIP_SOURCE_INVALID, order_id)
+                except (_TempWriteFailed, OSError):
+                    return ZipRefused(ReasonCode.ARTIFACT_WRITE_FAILED, order_id)
+
+                # Pitfall 6: the bytes hashed are the bytes the file held.
+                if not _source_stable(
+                    source, descriptor, before_copy, byte_count
+                ):
+                    return ZipRefused(ReasonCode.ZIP_COPY_MISMATCH, order_id)
+
+                # D-134: the copy is verified against the source's digest.
+                try:
+                    copied_sha256 = _sha256_of_path(temp_path)
                 except OSError:
                     return ZipRefused(ReasonCode.ARTIFACT_WRITE_FAILED, order_id)
-                source_sha256 = digest.hexdigest()
-                # D-134: the copy is verified against the source's digest.
                 if copied_sha256 != source_sha256:
                     return ZipRefused(ReasonCode.ZIP_COPY_MISMATCH, order_id)
+
+                # D-151 again, on the stored bytes rather than the source.
+                copy_refusal = _recheck_copy(temp_path, byte_count, policy)
+                if copy_refusal is not None:
+                    return ZipRefused(copy_refusal, order_id)
 
                 # D-137: an existing pair is moved aside, never overwritten.
                 try:
