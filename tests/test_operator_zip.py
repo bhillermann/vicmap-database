@@ -1,4 +1,4 @@
-"""Filesystem safety of ``ingest_zip_file`` (Phase 8, Plan 08-03).
+"""Filesystem safety of ``ingest_zip_file`` and ``process_drop_folder`` (Phase 8).
 
 Every test is offline. The inbox evidence is a hand-built
 ``InventoryResult`` returned by ``inventory_source`` (with a call counter
@@ -10,12 +10,15 @@ mailbox, writes into the repository's ``artifacts/``, ``runs/`` or
 The invariant every case asserts is D-134/D-137's: whatever existed under
 ``artifacts/`` before a run still exists afterwards with the same bytes,
 either at its own path or inside one ``superseded-*`` directory, and the
-operator's ``--file`` source is unchanged.
+operator's ``--file`` source is unchanged. For the drop folder (Plan 08-04,
+D-136) a dropped file is deleted only after its artifact and sidecar are
+committed, and only while it is still the very file that was copied.
 """
 
 from __future__ import annotations
 
 import collections
+import dataclasses
 import errno
 import fnmatch
 import hashlib
@@ -919,6 +922,449 @@ class CopyStabilityTest(_IngestHarness):
 
         self._assert_nothing_committed(result, ReasonCode.ARTIFACT_WRITE_FAILED)
         self._assert_source_kept()
+
+
+# --- Plan 08-04: the drop folder ---------------------------------------------
+
+
+def _merged_result(*order_ids: str) -> InventoryResult:
+    """One clean EXPIRED row per order ID, in a single scan result."""
+
+    results = [_clean_expired_result(order_id) for order_id in order_ids]
+    orders = tuple(row for result in results for row in result.orders)
+    return dataclasses.replace(results[0], orders=orders, messages_scanned=len(orders))
+
+
+class _DropHarness(unittest.TestCase):
+    """A temp root holding ``artifacts/`` and a sibling drop folder."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.policy = _policy(self.root)
+        self.artifacts = self.policy.artifacts_dir
+        self.artifacts.mkdir()
+        self.drop_dir = self.root / "drop"
+        self.drop_dir.mkdir()
+        self.fixture_digest = _sha256_bytes(FIXTURE_ARCHIVE.read_bytes())
+        self.scans = 0
+        self.inventory = _clean_expired_result(ORDER_ID)
+
+    def _inventory_source(self):
+        self.scans += 1
+        return self.inventory
+
+    def _drop(self, name: str, data: bytes | None = None) -> Path:
+        path = self.drop_dir / name
+        path.write_bytes(FIXTURE_ARCHIVE.read_bytes() if data is None else data)
+        return path
+
+    def _process(self, drop_dir=None, *, inventory_source=None, clock=None):
+        return operator_zip.process_drop_folder(
+            self.drop_dir if drop_dir is None else drop_dir,
+            inventory_source=(
+                self._inventory_source if inventory_source is None else inventory_source
+            ),
+            policy=self.policy,
+            clock=_fixed_clock() if clock is None else clock,
+        )
+
+    def _assert_run_failure(self, drop_dir, reason: ReasonCode):
+        with self.assertRaises(operator_zip.OperatorZipRunFailure) as caught:
+            self._process(drop_dir)
+        self.assertIs(reason, caught.exception.reason)
+        self.assertEqual(reason.value, str(caught.exception))
+        self.assertEqual(reason.value, caught.exception.failure()["reason"])
+        self.assertEqual(0, self.scans)
+
+    def _assert_pair_committed(self, order_id: str = ORDER_ID):
+        final = self.artifacts / f"Order_{order_id}.zip"
+        self.assertEqual(self.fixture_digest, _sha256_bytes(final.read_bytes()))
+        provenance = read_provenance_sidecar(final, order_id=order_id)
+        self.assertEqual(self.fixture_digest, provenance.sha256)
+
+
+class DropFolderLibraryTest(_DropHarness):
+    """D-135/D-138 and Phase 9 reuse of ``process_drop_folder``."""
+
+    def test_phase_9_passes_its_own_scan_and_needs_no_graph(self):
+        self._drop(ZIP_NAME)
+
+        outcome = operator_zip.process_drop_folder(
+            self.drop_dir,
+            inventory_source=lambda: _clean_expired_result(ORDER_ID),
+            policy=self.policy,
+            clock=_fixed_clock(),
+        )
+
+        (result,) = outcome.results
+        self.assertIsInstance(result, ZipIngested)
+        self.assertEqual("drop_folder", result.intake)
+        self.assertIs(True, result.drop_file_removed)
+        self.assertIs(True, result.event()["drop_file_removed"])
+        self.assertEqual("drop_folder", result.event()["intake"])
+        self.assertFalse(os.path.lexists(self.drop_dir / ZIP_NAME))
+        self._assert_pair_committed()
+        self.assertEqual(
+            (1, 0, 0),
+            (outcome.accepted_count, outcome.refused_count, outcome.ignored_count),
+        )
+
+    def test_two_eligible_files_share_one_scan(self):
+        self.inventory = _merged_result(ORDER_ID, "TRC004")
+        self._drop(ZIP_NAME)
+        self._drop("Order_TRC004.zip")
+
+        outcome = self._process(clock=_advancing_clock(CLOCK_START))
+
+        self.assertEqual(1, self.scans)
+        self.assertEqual(["TRC001", "TRC004"], [r.order_id for r in outcome.results])
+        self.assertTrue(all(isinstance(r, ZipIngested) for r in outcome.results))
+        self.assertEqual([], sorted(p.name for p in self.drop_dir.iterdir()))
+        self._assert_pair_committed(ORDER_ID)
+        self._assert_pair_committed("TRC004")
+
+    def test_a_drop_dir_overlapping_artifacts_refuses_and_touches_nothing(self):
+        # Defence in depth: config validation is bypassed here entirely.
+        (self.artifacts / ZIP_NAME).write_bytes(FIXTURE_ARCHIVE.read_bytes())
+        (self.artifacts / SIDECAR_NAME).write_bytes(OLD_SIDECAR_BYTES)
+        inside = self.artifacts / "inside"
+        inside.mkdir()
+        (inside / ZIP_NAME).write_bytes(FIXTURE_ARCHIVE.read_bytes())
+        before = _snapshot(self.artifacts)
+
+        for drop_dir in (self.artifacts, inside, self.root, self.root / "artifacts" / "new"):
+            with self.subTest(drop_dir=drop_dir.name):
+                self._assert_run_failure(drop_dir, ReasonCode.CONFIG_INVALID)
+                self.assertEqual(before, _snapshot(self.artifacts))
+
+    def test_a_symlinked_drop_dir_is_config_invalid_and_untouched(self):
+        real = self.root / "real-drop"
+        real.mkdir()
+        (real / ZIP_NAME).write_bytes(FIXTURE_ARCHIVE.read_bytes())
+        link = self.root / "linked-drop"
+        link.symlink_to(real, target_is_directory=True)
+
+        self._assert_run_failure(link, ReasonCode.CONFIG_INVALID)
+
+        self.assertEqual(self.fixture_digest, _sha256_bytes((real / ZIP_NAME).read_bytes()))
+        self.assertEqual({}, _snapshot(self.artifacts))
+
+    def test_a_missing_or_non_directory_drop_dir_is_unreadable(self):
+        regular = self.root / "regular"
+        regular.write_bytes(b"a file, not a folder\n")
+
+        self._assert_run_failure(self.root / "absent", ReasonCode.ZIP_DROP_DIR_UNREADABLE)
+        self._assert_run_failure(regular, ReasonCode.ZIP_DROP_DIR_UNREADABLE)
+        self._assert_run_failure(Path("relative-drop"), ReasonCode.CONFIG_INVALID)
+
+    def test_an_unlistable_drop_dir_is_unreadable(self):
+        with mock.patch(
+            "vicmap_acquire.operator_zip.os.scandir",
+            side_effect=PermissionError("injected"),
+        ):
+            self._assert_run_failure(self.drop_dir, ReasonCode.ZIP_DROP_DIR_UNREADABLE)
+
+    def test_a_case_variant_is_ignored_and_left_untouched(self):
+        self._drop(ZIP_NAME)
+        variant = self._drop("order_trc001.zip")
+
+        outcome = self._process()
+
+        # Uppercase sorts first: "O" < "o".
+        ingested, ignored = outcome.results
+        self.assertEqual(operator_zip.ZipIgnored("name_not_exact", "order_trc001.zip"), ignored)
+        self.assertEqual(
+            {
+                "event": "zip_drop_file_ignored",
+                "reason": "name_not_exact",
+                "name": "order_trc001.zip",
+            },
+            dict(ignored.event()),
+        )
+        self.assertIsInstance(ingested, ZipIngested)
+        self.assertEqual(self.fixture_digest, _sha256_bytes(variant.read_bytes()))
+        self.assertEqual(["order_trc001.zip"], sorted(p.name for p in self.drop_dir.iterdir()))
+
+    def test_unsafe_names_render_as_unrenderable_name(self):
+        for name in (
+            f"Order_{ORDER_ID}\u202e.zip",
+            "a\nb.zip",
+            "Order_TR\u00c7001.zip",
+            "x" * 65,
+        ):
+            with self.subTest(name=repr(name)):
+                path = self._drop(name)
+                outcome = self._process()
+                (result,) = outcome.results
+                self.assertEqual(
+                    operator_zip.ZipIgnored("name_not_exact", "unrenderable_name"), result
+                )
+                self.assertEqual("unrenderable_name", result.event()["name"])
+                self.assertTrue(path.is_file())
+                path.unlink()
+        self.assertEqual(0, self.scans)
+
+    def test_a_directory_with_an_exact_name_is_not_a_regular_file(self):
+        (self.drop_dir / "Order_TRC009.zip").mkdir()
+
+        outcome = self._process()
+
+        self.assertEqual(
+            (operator_zip.ZipIgnored("not_a_regular_file", "Order_TRC009.zip"),),
+            outcome.results,
+        )
+        self.assertTrue((self.drop_dir / "Order_TRC009.zip").is_dir())
+        self.assertEqual(0, self.scans)
+
+    def test_a_symlink_with_an_exact_name_is_never_followed(self):
+        target = self.root / "outside.zip"
+        target.write_bytes(FIXTURE_ARCHIVE.read_bytes())
+        (self.drop_dir / ZIP_NAME).symlink_to(target)
+
+        outcome = self._process()
+
+        self.assertEqual(
+            (operator_zip.ZipIgnored("not_a_regular_file", ZIP_NAME),), outcome.results
+        )
+        self.assertTrue((self.drop_dir / ZIP_NAME).is_symlink())
+        self.assertEqual(self.fixture_digest, _sha256_bytes(target.read_bytes()))
+        self.assertEqual({}, _snapshot(self.artifacts))
+        self.assertEqual(0, self.scans)
+
+    def test_results_follow_entry_name_order_and_the_summary_counts_them(self):
+        self.inventory = _merged_result(ORDER_ID)
+        self._drop("Order_TRC002.zip")
+        self._drop(ZIP_NAME)
+        self._drop("Order_TRC005.zip", b"not a zip at all\n")
+        self._drop("zzz.txt", b"notes\n")
+
+        outcome = self._process()
+
+        kinds = [type(result).__name__ for result in outcome.results]
+        self.assertEqual(["ZipIngested", "ZipRefused", "ZipRefused", "ZipIgnored"], kinds)
+        self.assertIs(ReasonCode.ZIP_ORDER_NOT_IN_INBOX, outcome.results[1].reason)
+        self.assertIs(ReasonCode.ZIP_NOT_A_ZIP, outcome.results[2].reason)
+        self.assertEqual(
+            {
+                "event": "zip_drop_folder_processed",
+                "accepted_count": 1,
+                "refused_count": 2,
+                "ignored_count": 1,
+            },
+            dict(outcome.summary_event()),
+        )
+        self.assertEqual(
+            ["Order_TRC002.zip", "Order_TRC005.zip", "zzz.txt"],
+            sorted(p.name for p in self.drop_dir.iterdir()),
+        )
+
+    def test_only_locally_refused_candidates_make_no_scan(self):
+        self._drop(ZIP_NAME, b"not a zip\n")
+
+        outcome = self._process()
+
+        (result,) = outcome.results
+        self._assert_refusal_kept(result, ReasonCode.ZIP_NOT_A_ZIP)
+        self.assertEqual(0, self.scans)
+
+    def test_a_file_changed_during_the_scan_is_preflighted_again(self):
+        path = self._drop(ZIP_NAME)
+
+        def scan_then_overwrite():
+            self.scans += 1
+            path.write_bytes(b"replaced during the scan\n")
+            return self.inventory
+
+        outcome = self._process(inventory_source=scan_then_overwrite)
+
+        (result,) = outcome.results
+        self.assertIsInstance(result, ZipRefused)
+        self.assertIs(ReasonCode.ZIP_NOT_A_ZIP, result.reason)
+        self.assertEqual(b"replaced during the scan\n", path.read_bytes())
+        self.assertEqual({}, _snapshot(self.artifacts))
+
+    def _assert_refusal_kept(self, result, reason):
+        self.assertIsInstance(result, ZipRefused)
+        self.assertIs(reason, result.reason)
+        self.assertTrue((self.drop_dir / ZIP_NAME).is_file())
+
+
+class VerifiedMoveFailureTest(_DropHarness):
+    """D-136: delete only after the commit, and only the file that was copied."""
+
+    def setUp(self):
+        super().setUp()
+        (self.artifacts / ZIP_NAME).write_bytes(OLD_ZIP_BYTES)
+        (self.artifacts / SIDECAR_NAME).write_bytes(OLD_SIDECAR_BYTES)
+        self.before = _snapshot(self.artifacts)
+        self.drop_path = self._drop(ZIP_NAME)
+
+    def tearDown(self):
+        _assert_nothing_lost(self.before, _snapshot(self.artifacts))
+
+    def _single(self):
+        outcome = self._process()
+        (result,) = outcome.results
+        return result
+
+    def _assert_kept(self, result, reason: ReasonCode):
+        self.assertIsInstance(result, ZipRefused)
+        self.assertIs(reason, result.reason)
+        self.assertTrue(self.drop_path.is_file(), "the dropped file must be kept")
+        self.assertEqual(self.fixture_digest, _sha256_bytes(self.drop_path.read_bytes()))
+        _assert_nothing_lost(self.before, _snapshot(self.artifacts))
+
+    def test_a_source_read_failure_keeps_the_file(self):
+        def failing(*_args):
+            raise operator_zip._SourceReadFailed()
+
+        with mock.patch("vicmap_acquire.operator_zip._copy_and_hash", side_effect=failing):
+            self._assert_kept(self._single(), ReasonCode.ZIP_SOURCE_INVALID)
+
+    def test_a_rehash_mismatch_keeps_the_file(self):
+        with mock.patch(
+            "vicmap_acquire.operator_zip._sha256_of_path", return_value="0" * 64
+        ):
+            self._assert_kept(self._single(), ReasonCode.ZIP_COPY_MISMATCH)
+
+    def test_an_archive_failure_keeps_the_file(self):
+        with mock.patch(
+            "vicmap_acquire.operator_zip._archive_existing",
+            side_effect=ArtifactWriteFailed(),
+        ):
+            self._assert_kept(self._single(), ReasonCode.ARTIFACT_WRITE_FAILED)
+
+    def test_a_link_collision_keeps_the_file(self):
+        with mock.patch(
+            "vicmap_acquire.operator_zip.os.link",
+            side_effect=FileExistsError("injected link collision"),
+        ):
+            self._assert_kept(self._single(), ReasonCode.ARTIFACT_WRITE_FAILED)
+
+    def test_a_sidecar_failure_keeps_the_file(self):
+        with mock.patch(
+            "vicmap_acquire.operator_zip.write_provenance_sidecar",
+            side_effect=ArtifactWriteFailed(),
+        ):
+            self._assert_kept(self._single(), ReasonCode.ARTIFACT_WRITE_FAILED)
+
+    def test_an_unlink_failure_reports_the_file_kept_after_the_commit(self):
+        real_unlink = os.unlink
+        drop_path = self.drop_path
+
+        def refuse_drop_path(path, *args, **kwargs):
+            if Path(path) == drop_path:
+                raise PermissionError("injected: held open by Windows")
+            return real_unlink(path, *args, **kwargs)
+
+        with mock.patch("vicmap_acquire.operator_zip.os.unlink", side_effect=refuse_drop_path):
+            result = self._single()
+
+        self.assertIsInstance(result, ZipIngested)
+        self.assertIs(False, result.drop_file_removed)
+        self.assertIs(False, result.event()["drop_file_removed"])
+        self.assertTrue(self.drop_path.is_file())
+        self.assertEqual(self.fixture_digest, _sha256_bytes(self.drop_path.read_bytes()))
+        self._assert_pair_committed()
+        self.assertEqual([], [p.name for p in self.artifacts.glob(TEMP_PATTERN)])
+
+    def _replacing_writer(self, mutate):
+        real_writer = operator_zip.write_provenance_sidecar
+
+        def writer(final_path, **kwargs):
+            written = real_writer(final_path, **kwargs)
+            mutate()
+            return written
+
+        return mock.patch(
+            "vicmap_acquire.operator_zip.write_provenance_sidecar", side_effect=writer
+        )
+
+    def test_a_file_replaced_after_the_copy_is_not_deleted(self):
+        replacement = b"the operator re-saved a different file here\n"
+
+        def replace_drop_file():
+            staged = self.drop_dir / ".staged-replacement"
+            staged.write_bytes(replacement)
+            os.replace(staged, self.drop_path)
+
+        with self._replacing_writer(replace_drop_file):
+            result = self._single()
+
+        self.assertIsInstance(result, ZipIngested)
+        self.assertIs(False, result.drop_file_removed)
+        self.assertEqual(replacement, self.drop_path.read_bytes())
+        self._assert_pair_committed()
+
+    def test_a_file_modified_in_place_after_the_copy_is_not_deleted(self):
+        def append_to_drop_file():
+            with open(self.drop_path, "ab") as stream:
+                stream.write(b"appended after the copy")
+
+        with self._replacing_writer(append_to_drop_file):
+            result = self._single()
+
+        self.assertIsInstance(result, ZipIngested)
+        self.assertIs(False, result.drop_file_removed)
+        self.assertTrue(self.drop_path.read_bytes().endswith(b"appended after the copy"))
+        self._assert_pair_committed()
+
+    def test_a_file_whose_mtime_changed_after_the_copy_is_not_deleted(self):
+        def touch_drop_file():
+            current = os.stat(self.drop_path)
+            os.utime(self.drop_path, ns=(current.st_atime_ns, current.st_mtime_ns + 1_000_000))
+
+        with self._replacing_writer(touch_drop_file):
+            result = self._single()
+
+        self.assertIsInstance(result, ZipIngested)
+        self.assertIs(False, result.drop_file_removed)
+        self.assertEqual(self.fixture_digest, _sha256_bytes(self.drop_path.read_bytes()))
+
+    def test_the_drop_file_unlink_is_the_last_action(self):
+        calls: list[tuple[str, str]] = []
+        real_link, real_unlink = os.link, os.unlink
+        real_writer = operator_zip.write_provenance_sidecar
+        drop_path = self.drop_path
+
+        def spy_link(source, destination, *args, **kwargs):
+            calls.append(("link", Path(destination).name))
+            return real_link(source, destination, *args, **kwargs)
+
+        def spy_writer(final_path, **kwargs):
+            calls.append(("sidecar", Path(final_path).name))
+            return real_writer(final_path, **kwargs)
+
+        def spy_unlink(path, *args, **kwargs):
+            if Path(path) == drop_path:
+                # Committed by now: the new pair is on disk.
+                self._assert_pair_committed()
+                calls.append(("unlink-drop", Path(path).name))
+            else:
+                calls.append(("unlink-other", Path(path).name))
+            return real_unlink(path, *args, **kwargs)
+
+        with (
+            mock.patch("vicmap_acquire.operator_zip.os.link", side_effect=spy_link),
+            mock.patch("vicmap_acquire.operator_zip.os.unlink", side_effect=spy_unlink),
+            mock.patch(
+                "vicmap_acquire.operator_zip.write_provenance_sidecar",
+                side_effect=spy_writer,
+            ),
+        ):
+            result = self._single()
+
+        self.assertIsInstance(result, ZipIngested)
+        self.assertIs(True, result.drop_file_removed)
+        kinds = [kind for kind, _name in calls]
+        self.assertEqual(1, kinds.count("unlink-drop"), calls)
+        self.assertEqual("unlink-drop", kinds[-1], calls)
+        self.assertLess(kinds.index("link"), kinds.index("unlink-drop"))
+        self.assertLess(kinds.index("sidecar"), kinds.index("unlink-drop"))
+        self.assertEqual(("link", ZIP_NAME), calls[kinds.index("link")])
+        self.assertFalse(os.path.lexists(self.drop_path))
 
 
 if __name__ == "__main__":

@@ -372,6 +372,138 @@ class OperatorZipsConfigTest(_ConfigCase):
             )
         self.assertEqual("config_invalid", caught.exception.code)
 
+    # -- validation half (Task 2) --------------------------------------------
+
+    def test_unsafe_drop_dir_strings_are_config_invalid(self):
+        for value in (
+            "drop",
+            "./drop",
+            "/abs/./drop",
+            "/abs/../drop",
+            "/abs//drop",
+            "/abs/drop/",
+            "/",
+            "",
+            " /abs/drop",
+            f"{self.drop_dir}/",
+            f"{self.drop_dir}/.",
+        ):
+            with self.subTest(value=value):
+                self._assert_zip_config_refused(
+                    _with_operator_zips(SHIPPED, _drop_dir_line(value))
+                )
+
+    def test_wrong_shapes_are_config_invalid(self):
+        cases = {
+            "not a string": _with_operator_zips(SHIPPED, _drop_dir_line(123)),
+            "a list": _with_operator_zips(SHIPPED, f'drop_dir = ["{self.drop_dir}"]'),
+            "extra key": _with_operator_zips(
+                SHIPPED, _drop_dir_line(str(self.drop_dir)) + "\nmode = 1"
+            ),
+            "missing key": _with_operator_zips(SHIPPED, "mode = 1"),
+            "empty table": _with_operator_zips(SHIPPED, ""),
+            # A bare key before the first table header is a top-level value.
+            "not a table": "operator_zips = 1\n" + SHIPPED,
+        }
+        for label, text in cases.items():
+            with self.subTest(case=label):
+                self._assert_zip_config_refused(text)
+
+    def test_a_symlinked_drop_dir_is_config_invalid(self):
+        link = self.drop_dir.parent / "link"
+        link.symlink_to(self.drop_dir, target_is_directory=True)
+
+        self._assert_zip_config_refused(_with_operator_zips(SHIPPED, _drop_dir_line(str(link))))
+
+    def test_an_existing_regular_file_is_config_invalid(self):
+        regular = self.drop_dir.parent / "a-file"
+        regular.write_text("not a directory\n", encoding="utf-8")
+
+        self._assert_zip_config_refused(
+            _with_operator_zips(SHIPPED, _drop_dir_line(str(regular)))
+        )
+
+    def test_a_drop_dir_overlapping_the_pipeline_directories_is_config_invalid(self):
+        # D-152 / RESEARCH Pitfall 2: an overlap would let the verified move
+        # delete the pipeline's own output.
+        root = self.root.resolve()
+        overlapping = (
+            root / "artifacts",
+            root / "artifacts" / "drop",
+            root,
+            root / "runs",
+            root / "runs" / "x",
+            root / "reports",
+            root / "reports" / "x",
+        )
+        for create in (False, True):
+            if create:
+                for name in ("artifacts", "runs", "reports"):
+                    (root / name).mkdir(exist_ok=True)
+            for value in overlapping:
+                with self.subTest(created=create, value=value.relative_to(root.parent)):
+                    self._assert_zip_config_refused(
+                        _with_operator_zips(SHIPPED, _drop_dir_line(str(value)))
+                    )
+
+    def test_a_drop_dir_resolving_into_artifacts_through_a_parent_link_is_refused(self):
+        artifacts = self.root.resolve() / "artifacts"
+        artifacts.mkdir()
+        parent_link = self.drop_dir.parent / "parent-link"
+        parent_link.symlink_to(artifacts, target_is_directory=True)
+
+        self._assert_zip_config_refused(
+            _with_operator_zips(SHIPPED, _drop_dir_line(str(parent_link / "drop")))
+        )
+
+    def test_a_sibling_and_a_not_yet_existing_directory_are_accepted(self):
+        sibling = self.root.resolve() / "drop"
+        sibling.mkdir()
+        later = self.drop_dir.parent / "later" / "drop"
+        for value in (sibling, later):
+            with self.subTest(value=value.name):
+                config = self._load_zip_config(
+                    _with_operator_zips(SHIPPED, _drop_dir_line(str(value)))
+                )
+                self.assertEqual(OperatorZipConfig(drop_dir=value), config)
+        self.assertFalse(later.exists())
+
+    def test_validate_operator_zip_policy_rejects_direct_construction_bypasses(self):
+        root = self.root.resolve()
+        directories = dict(
+            artifacts_dir=root / "artifacts",
+            run_root=root / "runs",
+            report_root=root / "reports",
+        )
+        shared_config.validate_operator_zip_policy(
+            OperatorZipConfig(drop_dir=self.drop_dir), **directories
+        )
+        for label, value in {
+            "artifacts": root / "artifacts",
+            "inside runs": root / "runs" / "x",
+            "containing all three": root,
+            "relative": Path("drop"),
+            "a string": str(self.drop_dir),
+        }.items():
+            with self.subTest(case=label):
+                with self.assertRaises(AcquisitionFailure) as caught:
+                    shared_config.validate_operator_zip_policy(
+                        OperatorZipConfig(drop_dir=value), **directories
+                    )
+                self.assertEqual("config_invalid", caught.exception.code)
+
+    def test_the_tracked_file_mentions_the_section_only_in_comments(self):
+        lines = [line for line in SHIPPED.splitlines() if "operator_zips" in line]
+        self.assertTrue(lines, "vicmap.toml should document the optional section")
+        for line in lines:
+            self.assertTrue(line.startswith("#"), line)
+        self.assertNotIn("[operator_zips]", SHIPPED)
+        self.assertEqual(
+            ["database", "discovery", "download", "extraction", "inventory", "mailbox"],
+            sorted(tomllib.loads(SHIPPED)),
+        )
+        self.assertNotIn("drop_dir =", SHIPPED)
+
 
 if __name__ == "__main__":
     unittest.main()

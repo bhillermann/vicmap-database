@@ -70,3 +70,13 @@ reader_user = "vicmap_reader"
 expiry_margin_seconds = 3600
 link_retention_days = 15
 report_dir = "reports"
+
+# D-135/D-152: an optional operator_zips table, read only by
+# `ingest_zip.py --drop-folder`, holds one key, drop_dir: the absolute path of
+# the folder the operator drops Order_<ID>.zip files into, for example a
+# Windows folder under /mnt/c. It must not be, contain or sit inside the
+# artifacts, runs or reports directories. The operator adds it locally; this
+# tracked file ships none, so --drop-folder refuses with
+# zip_drop_dir_not_configured until it is added. D-136: each successfully
+# ingested file is removed from the folder once its artifact and provenance
+# sidecar are committed; anything refused or ignored is left in place.
