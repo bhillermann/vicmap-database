@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import dataclasses
 import io
 import json
 import subprocess
@@ -706,6 +707,90 @@ class _CliCase(unittest.TestCase):
 
 def _raising_factory(**_kwargs):
     raise AssertionError("the graph factory must not be called")
+
+
+class ScanInventoryExtractionTest(unittest.TestCase):
+    """D-139: scan_inventory is the report-free, single-scan building block
+    ingest_zip.py uses as fresh evidence; run_inventory_only delegates to it."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.config_path = self.root / "vicmap.toml"
+        self.config_path.write_text(_config_text(), encoding="utf-8")
+        self.config = run_baseline.load_inventory_config(self.config_path)
+        self.clock_calls = 0
+
+    def _clock(self):
+        self.clock_calls += 1
+        return REFERENCE_TIME
+
+    def test_scan_inventory_matches_the_report_and_writes_nothing(self):
+        environ = {}
+        graph = _FakeGraph(_three_order_inbox())
+
+        result = run_baseline.scan_inventory(
+            self.config, environ, graph_factory=graph.factory, clock=self._clock
+        )
+
+        self.assertIsInstance(result, inventory.InventoryResult)
+        self.assertEqual(REFERENCE_TIME, result.reference_time)
+        self.assertFalse(self.config.report_root.exists())
+        self.assertEqual(1, self.clock_calls)
+        self.assertEqual(1, graph.factory_calls)
+        self.assertEqual(
+            {"credentials": environ, "mailbox_address": MAILBOX, "folder_name": "Inbox"},
+            graph.factory_kwargs,
+        )
+        self.assertIs(environ, graph.factory_kwargs["credentials"])
+        scanned = {row.order_id: row.status.value for row in result.orders}
+
+        report_graph = _FakeGraph(_three_order_inbox())
+        run_baseline.run_inventory_only(
+            self.config, {}, graph_factory=report_graph.factory, clock=lambda: REFERENCE_TIME
+        )
+        (report_dir,) = sorted(self.config.report_root.iterdir())
+        report = json.loads((report_dir / REPORT_FILENAME).read_text("utf-8"))
+        reported = {row["order_id"]: row["status"] for row in report["orders"]}
+        self.assertEqual(reported, scanned)
+        self.assertEqual(
+            {"AAA111": "downloadable", "BBB222": "expired", "CCC333": "downloadable"},
+            scanned,
+        )
+
+    def test_an_invalid_config_fails_before_the_graph_is_built(self):
+        config = dataclasses.replace(self.config, folder="Archive")
+
+        with self.assertRaises(run_baseline.AcquisitionFailure) as caught:
+            run_baseline.scan_inventory(
+                config, {}, graph_factory=_raising_factory, clock=self._clock
+            )
+
+        self.assertEqual("config_invalid", caught.exception.code)
+        self.assertEqual(0, self.clock_calls)
+        self.assertFalse(self.config.report_root.exists())
+
+    def test_run_inventory_only_calls_scan_inventory_exactly_once(self):
+        real = run_baseline.scan_inventory
+        calls = []
+
+        def counting(*args, **kwargs):
+            calls.append(kwargs)
+            return real(*args, **kwargs)
+
+        graph = _FakeGraph(_three_order_inbox())
+        with mock.patch.object(run_baseline, "scan_inventory", counting):
+            outcome = run_baseline.run_inventory_only(
+                self.config, {}, graph_factory=graph.factory, clock=self._clock
+            )
+
+        self.assertEqual(1, len(calls))
+        self.assertEqual(graph.factory, calls[0]["graph_factory"])
+        self.assertEqual(1, self.clock_calls)
+        self.assertEqual(1, graph.factory_calls)
+        self.assertEqual(REFERENCE_TIME, outcome.scan_reference_time)
+        self.assertEqual(report_directory_name(REFERENCE_TIME), outcome.report_path.parent.name)
 
 
 class InventoryOnlyCliContractTest(_CliCase):
