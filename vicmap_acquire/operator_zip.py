@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Callable
 
 from vicmap_acquire.download import (
+    PROVENANCE_SIDECAR_SUFFIX,
     PROVENANCE_SOURCE_OPERATOR_ZIP,
     ArtifactWriteFailed,
     _fsync_directory,
@@ -39,6 +40,7 @@ from vicmap_acquire.inventory import (
     OrderInventory,
     OrderStatus,
 )
+from vicmap_acquire.report import report_directory_name
 from vicmap_acquire.subjects import _ORDER_ID_PATTERN
 
 
@@ -265,6 +267,43 @@ def _hash_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _archive_existing(artifacts_dir: Path, order_id: str, supplied_at: datetime) -> bool:
+    """D-137: move an existing zip and/or sidecar into a fresh superseded dir.
+
+    Returns False, touching nothing, when neither name exists. Otherwise
+    creates ``superseded-<supplied_at, microsecond UTC>`` exclusively
+    (RESEARCH Pitfall 7: two ingests in one second never share it) and
+    renames whatever exists into it under its own name, zip first. Nothing
+    is unlinked, truncated or opened for writing. Any failure raises
+    ``ArtifactWriteFailed``; a partial move is the crash state the next
+    ingest archives ("and/or").
+    """
+
+    existing = [
+        path
+        for path in (
+            artifacts_dir / f"Order_{order_id}.zip",
+            artifacts_dir / f"Order_{order_id}{PROVENANCE_SIDECAR_SUFFIX}",
+        )
+        if os.path.lexists(path)
+    ]
+    if not existing:
+        return False
+    archive_dir = artifacts_dir / f"superseded-{report_directory_name(supplied_at)}"
+    try:
+        archive_dir.mkdir(exist_ok=False)
+    except OSError:
+        raise ArtifactWriteFailed() from None
+    for path in existing:
+        try:
+            os.rename(path, archive_dir / path.name)
+        except OSError:
+            raise ArtifactWriteFailed() from None
+    _fsync_directory(archive_dir)
+    _fsync_directory(artifacts_dir)
+    return True
+
+
 def ingest_zip_file(
     source: Path,
     *,
@@ -369,7 +408,13 @@ def ingest_zip_file(
                 if copied_sha256 != source_sha256:
                     return ZipRefused(ReasonCode.ZIP_COPY_MISMATCH, order_id)
 
-                # Plan 08-03 inserts the D-137 archive step before this link.
+                # D-137: an existing pair is moved aside, never overwritten.
+                try:
+                    archived_existing = _archive_existing(
+                        policy.artifacts_dir, order_id, supplied_at
+                    )
+                except ArtifactWriteFailed:
+                    return ZipRefused(ReasonCode.ARTIFACT_WRITE_FAILED, order_id)
                 try:
                     os.link(temp_path, final_path)
                 except OSError:
@@ -393,8 +438,9 @@ def ingest_zip_file(
                 except ArtifactWriteFailed:
                     return ZipRefused(ReasonCode.ARTIFACT_WRITE_FAILED, order_id)
             finally:
+                # The only name this module ever removes is its own temp.
                 try:
-                    temp_path.unlink()
+                    os.unlink(temp_path)
                 except OSError:
                     pass
         finally:
@@ -412,7 +458,7 @@ def ingest_zip_file(
         message_fingerprint=message_fingerprint,
         supplied_at=supplied_at,
         intake="file",
-        archived_existing=False,
+        archived_existing=archived_existing,
         drop_file_removed=None,
         fingerprint_hex_chars=policy.fingerprint_hex_chars,
     )

@@ -70,6 +70,21 @@ class RepositoryIgnoreCoverageTest(unittest.TestCase):
         finally:
             shutil.rmtree(output_root.parent)
 
+    def test_superseded_archive_is_ignored(self):
+        # D-137: a replaced pair moved aside by ingest_zip stays out of git.
+        output_root = REPO_ROOT / f"superseded-probe-{uuid.uuid4().hex}" / "artifacts"
+        archive = output_root / "superseded-20261110T000000000000Z"
+        archive.mkdir(parents=True)
+        try:
+            artifact = archive / "Order_ABC123.zip"
+            artifact.write_bytes(b"probe")
+            self._assert_ignored(
+                artifact.relative_to(REPO_ROOT),
+                "a superseded artifact archived by an operator-zip ingest",
+            )
+        finally:
+            shutil.rmtree(output_root.parent)
+
     def test_private_partial_download_is_ignored(self):
         output_root = REPO_ROOT / f"partial-probe-{uuid.uuid4().hex}" / "artifacts"
         output_root.mkdir(parents=True)
