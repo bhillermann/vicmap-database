@@ -5,17 +5,17 @@ milestone_name: Load All Layers
 current_phase: 8 — Operator-Supplied Zip Ingestion
 current_phase_name: Operator-Supplied Zip Ingestion
 current_plan: 5
-status: executing
-stopped_at: Completed 08-04-PLAN.md
-last_updated: "2026-11-10T07:11:33.194Z"
-last_activity: 2026-11-10
-last_activity_desc: 08-04 executed (drop folder, operator_zips drop_dir, verified move, --drop-folder)
-state_head: ffda601dc769cc3b6431c5bfc17eb4f5c78c0301
+status: verifying
+stopped_at: Completed 08-05-PLAN.md
+last_updated: "2026-11-16T09:32:32.895Z"
+last_activity: 2026-11-16
+last_activity_desc: 08-05 executed (D-147 live proof on 1MJGW0, --file and drop folder, discovery only)
+state_head: 1e1fed02c59b4fc18ec6e584235b2e6e1959ebe9
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 18
-  completed_plans: 17
+  completed_plans: 18
   percent: 20
 ---
 
@@ -32,7 +32,7 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 
 **Milestone:** v0.2 Load All Layers
 **Current phase:** 8 — Operator-Supplied Zip Ingestion
-**Status:** Ready to execute
+**Status:** Phase complete — ready for verification
 
 ## Session Log
 
@@ -47,21 +47,21 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 
 ## Current Position
 
-Phase: 08 (Operator-Supplied Zip Ingestion) — EXECUTING
+Phase: 08 (Operator-Supplied Zip Ingestion) — VERIFYING
 Current Plan: 5
 Total Plans in Phase: 5
-Status: Ready to execute
-Last activity: 2026-11-10 — 08-04 executed (drop folder: [operator_zips] drop_dir, verified move, --drop-folder)
+Status: Phase complete — ready for verification
+Last activity: 2026-11-16 — 08-05 executed (D-147 live proof: real expired order 1MJGW0 via --file and the drop folder, discovery only)
 
-Progress: [████████████████░░░░] 4/5 Phase 8 plans; phases 1/5 (20%)
+Progress: [████████████████████] 5/5 Phase 8 plans; phases 1/5 ([██░░░░░░░░] 20%)
 
 ## Session
 
-**Last session:** 2026-11-10T07:11:33.091Z
-**Stopped at:** Completed 08-04-PLAN.md
+**Last session:** 2026-11-16T09:32:32.720Z
+**Stopped at:** Completed 08-05-PLAN.md
 **Resume file:** None
 
-Next: execute 08-05-PLAN.md (Wave 4, BLOCKING D-147 live proof)
+Next: verify Phase 8 (/gsd-verify-work 08)
 
 ## Performance Metrics
 
@@ -118,6 +118,7 @@ Next: execute 08-05-PLAN.md (Wave 4, BLOCKING D-147 live proof)
 | Phase 08 P02 | 15min | 3 tasks | 2 files |
 | Phase 08 P03 | 11min | 2 tasks | 3 files |
 | Phase 08 P04 | 14min | 2 tasks | 7 files |
+| Phase 08 P05 | 4h45m | 2 tasks | 1 files |
 
 ## Decisions
 
@@ -246,6 +247,8 @@ Next: execute 08-05-PLAN.md (Wave 4, BLOCKING D-147 live proof)
 - [Phase 08]: 08-03: D-137 archive renames into an exclusively created superseded-<microsecond UTC> dir after every copy check; nothing in artifacts/ is ever unlinked
 - [Phase 08]: 08-04: drop-folder delete is last and identity-checked against the pre-copy fstat (st_dev/st_ino/st_size/st_mtime_ns); any mismatch keeps the file
 - [Phase 08]: 08-04: --drop-folder exits 1 only for artifact_write_failed or a run failure; other refusals and ignores exit 0 (D-146)
+- [Phase 08]: 08-05: D-147 proven on real expired order 1MJGW0 via --file and the drop folder, then discovery only; repository artifacts/ and runs/ digests equal before and after
+- [Phase 08]: 08-05: a drop_dir the operator account cannot write to blocks junk placement and the D-136 delete; Phase 9 guidance must require a writable drop folder
 
 ### Pending Todos
 

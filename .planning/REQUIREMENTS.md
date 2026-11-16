@@ -19,10 +19,10 @@ Requirements for this milestone. Each maps to roadmap phases.
 
 ### Operator-Supplied Zips
 
-- [ ] **ZIP-01**: Operator can supply a zip for an order via a CLI argument naming the order ID and path
-- [ ] **ZIP-02**: Operator can place `Order_<ID>.zip` files in a configured drop folder, and the batch picks up those matching flagged orders
-- [ ] **ZIP-03**: A supplied zip is accepted only when its order is evidenced by a trusted ready notification in the inbox and the filename's order ID matches; otherwise it is rejected with a stated reason
-- [ ] **ZIP-04**: An accepted zip is recorded with operator-supplied provenance (distinct from email-download provenance) and its SHA-256, then passes through the same extraction, discovery, staging and publication guards
+- [x] **ZIP-01**: Operator can supply a zip for an order via a CLI argument naming the order ID and path
+- [x] **ZIP-02**: Operator can place `Order_<ID>.zip` files in a configured drop folder, and the batch picks up those matching flagged orders
+- [x] **ZIP-03**: A supplied zip is accepted only when its order is evidenced by a trusted ready notification in the inbox and the filename's order ID matches; otherwise it is rejected with a stated reason
+- [x] **ZIP-04**: An accepted zip is recorded with operator-supplied provenance (distinct from email-download provenance) and its SHA-256, then passes through the same extraction, discovery, staging and publication guards
 
 ### Batch Run
 
@@ -87,10 +87,10 @@ Which phases cover which requirements. Updated during roadmap creation.
 | INV-04 | Phase 6 | Complete |
 | INV-05 | Phase 6 | Complete |
 | INV-06 | Phase 6 | Complete |
-| ZIP-01 | Phase 8 | Pending |
-| ZIP-02 | Phase 8 | Pending |
-| ZIP-03 | Phase 8 | Pending |
-| ZIP-04 | Phase 8 | Pending |
+| ZIP-01 | Phase 8 | Complete |
+| ZIP-02 | Phase 8 | Complete |
+| ZIP-03 | Phase 8 | Complete |
+| ZIP-04 | Phase 8 | Complete |
 | BATCH-01 | Phase 9 | Pending |
 | BATCH-02 | Phase 9 | Pending |
 | BATCH-03 | Phase 9 | Pending |
