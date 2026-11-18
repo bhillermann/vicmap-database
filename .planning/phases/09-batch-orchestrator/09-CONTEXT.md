@@ -129,6 +129,14 @@ Out of scope:
 
   The saved zips (see specifics) reach the run through the drop folder.
 
+### Research-time resolutions (orchestrator defaults, 2026-11-18)
+- **D-175 (amends D-174, specifics):** the drop folder refuses `downloadable` orders (operator_zip.py:116-120). The rescued orders were redelivered between 11 and 18 Nov, so they remain `downloadable` for now. The batch therefore downloads them itself while their links are live, and the copies in `~/vicmap-saved-zips/` are a backup only. A rescued order that has turned `expired` by the live run goes in through the drop folder. The drop folder is otherwise for the nine expired 2026-08-19 orders plus 1MJGW0.
+- **D-176 (refines D-170):** `batch_runs` is keyed `(run_id, phase)` and has a `started` row and a `finished` row, because the loader has no UPDATE (D-115). A run with no `finished` row is a crashed run.
+- **D-177 (refines D-157/D-171):** `--dry-run` takes both locks and needs a database connection, because it reads `outcomes` and publication markers for the skip and recognition decisions. It still writes no rows.
+- **D-178 (IN-06):** reword the hint for `zip_drop_file_not_removed` so that it fits both causes, an undeletable file and a file re-saved during the run. It must not tell the operator to remove the file by hand.
+- **D-179 (D-126 timing):** the operator provisions the new audit tables at a blocking checkpoint at the end of the audit-DDL plan, as 07-03 did, so live tests can run. D-174 step 1 becomes a confirmation only.
+- **D-180 (D-160 caveat):** OK0VUZ is recognised only while the scan's selected ready notification is the delivery whose zip is on disk. A newer OK0VUZ delivery makes it reload under D-161/D-159. The `--dry-run` at D-174 step 2 shows which case applies before any real run.
+
 ### Claude's Discretion
 - **Module layout:** the library lives in `vicmap_acquire/batch.py`, with `run_baseline.py` as a thin CLI over it. The batch calls library functions, never the v0.1 CLIs.
 - **Before each download:** re-fetch the selected message and re-verify its origin and its single link (D-05, D-106, D-112), because the inventory does not keep the link (inventory.py:130-142). The run shares one scan, which is passed to `process_drop_folder`.
