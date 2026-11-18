@@ -260,6 +260,7 @@ None yet.
 - [Phase 6] D-109's 15-day link retention is operator-stated, not measured; Phase 9 must measure it before relying on `downloadable`.
 - [Phase 6] D-112 accepted residual risk: a forged legacy-shape Authentication-Results header can count on an inbound path where Exchange adds no header of its own (all 413 observed messages carry exactly one Exchange-stamped header).
 - [Phase 6] IN-01: the `newer_unauthenticated_message` note is sender-influenceable. In Phase 9 it must mean "needs operator review", never a permanent download refusal; any hold must clear on operator acknowledgement or a newer authenticated delivery.
+- [Phase 8] Review IN-06: the "kept drop file is a run failure" rule (`zip_drop_file_not_removed`, exit 1) lives only in ingest_zip.py's renderer; Phase 9's batch must apply it when it calls `process_drop_folder`, and give a re-saved-file case a hint that does not say "remove by hand".
 
 ## Accumulated Context
 
