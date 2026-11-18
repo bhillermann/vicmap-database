@@ -30,7 +30,7 @@ covered_files:
   - vicmap_acquire/download.py
   - vicmap_acquire/evidence.py
   - vicmap_acquire/operator_zip.py
-covered_digest: "v4:sha256:7823540a9e1bb8438fd7ef43732c7166a87456e9b5f13061a5ba7a7d4c922dfc"
+covered_digest: "v4:sha256:25ef2ddf0f1e13ac452d9445c149ec2326e7d17efa1c0109c1d0274a0e37a779"
 behavior_unverified: 0
 overrides_applied: 0
 deferred:

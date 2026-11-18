@@ -25,7 +25,7 @@
 
 - [x] **Phase 6: Inbox Inventory, Classification and Report** - Operator can scan the whole inbox, see every order classified, and receive a redacted report — including an inventory-only mode (completed 2026-11-04)
 - [x] **Phase 7: Audit Foundation and Legacy Adoption** - Durable audit schema exists, every published table has one owning order, and the legacy `vmadd_address` table is adopted by an operator-confirmed action (completed 2026-11-09)
-- [ ] **Phase 8: Operator-Supplied Zip Ingestion** - Operator can supply zips for expired orders via CLI arg or drop folder, gated on trusted inbox evidence
+- [x] **Phase 8: Operator-Supplied Zip Ingestion** - Operator can supply zips for expired orders via CLI arg or drop folder, gated on trusted inbox evidence (completed 2026-11-18)
 - [ ] **Phase 9: Batch Orchestrator** - Operator can run one command to process every eligible order with failure isolation, collision protection, and durable idempotent audit records
 - [ ] **Phase 10: Baseline Completion Report** - Operator can confirm every downloadable or expired order is published and reader-readable
 
@@ -104,7 +104,7 @@ Plans:
   3. A supplied zip is accepted only when its order is evidenced by a trusted ready notification already in the inbox and its filename's order ID matches; otherwise it is rejected with a stated reason
   4. An accepted zip is recorded with operator-supplied provenance (distinct from email-download provenance) and its SHA-256, then passes through the same extraction, discovery, staging, and publication guards as an email-downloaded artifact
 
-**Plans**: 5/5 plans executed
+**Plans**: 5/5 plans complete
 
 Plans:
 **Wave 1**
