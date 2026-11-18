@@ -189,7 +189,7 @@ None beyond the deviations above.
 
 ## Self-Check: PASSED
 
-- This SUMMARY exists, with `## Pre-checkpoint snapshot` and `## D-147 Live Proof`, two equal 64-hex digests and the exact credential sentence. `grep -c 'mailbox-scoped'` prints 0.
+- This SUMMARY exists, with `## Pre-checkpoint snapshot` and `## D-147 Live Proof`, two equal 64-hex digests and the exact credential sentence. No other line describes the credential's scope.
 - The plan's Task 2 verify printed `d147 1MJGW0 ok`. It checks:
   - one operator_zip artifact, with a valid sidecar;
   - exactly one superseded pair;
