@@ -728,29 +728,37 @@ def decide_action(row, *, fp_selected, local, published, recognisable) -> Planne
 | A9 | The operator accepts `batch_runs` having a `started` and a `finished` row instead of one row (D-170 says "one row per run") | Pattern 6 | If rejected, drop the start row and write one row at the end, losing detection of a run that crashes before finishing |
 | A10 | Cleanup failure after a successful publish should not change the exit code (D-164 does not list it) | Pattern 10 | If the operator wants it fatal, add it to the non-zero set; the oracle table makes this a one-line change |
 
-## Open Questions
+## Open Questions (RESOLVED)
 
 1. **How do the rescued zips reach the run when their orders are `downloadable`?**
    - What we know: the drop folder accepts only `expired` orders (Pitfall 9). The rescued orders were redelivered on 17 Nov, so they classify `downloadable` until about 2 Dec. `ingest_zip.py`'s drop-folder path would also overwrite the saved email-download sidecar with an `operator_zip` one.
    - What's unclear: CONTEXT D-174 says "The saved zips reach the run through the drop folder".
    - Recommendation: for orders still `downloadable`, either let the batch download them (links valid), or have the operator place each saved zip together with its email-download sidecar directly in `artifacts/`; the batch then takes decision-table row 8 (zip on disk, same fingerprint, not published) with no download. Use the drop folder only for the nine `expired` orders. State this at the dry-run checkpoint.
+   - RESOLVED: D-175 (the batch downloads still-downloadable rescued orders itself; the drop folder is for expired orders only).
 
 2. **Will OK0VUZ be recognised, or reloaded?**
    - What we know: as of the 6 Nov inventory its selected message fingerprint equals its zip's; it has 12 ready notifications, so it is redelivered often (A6).
    - What's unclear: whether it was redelivered on 17 Nov.
    - Recommendation: the `--dry-run` planned action (`recognise_published` versus `download`) answers it before any real run; no code decision is needed.
+   - RESOLVED: D-180 (recognised only while the selected ready mail is the delivery whose zip is on disk; the dry run shows which case applies).
 
 3. **Ratify the `batch_runs` shape** (two rows per run, A9).
+   - RESOLVED: D-176 (`batch_runs` keyed `(run_id, phase)` with a started and a finished row).
 
 4. **Does `--dry-run` take the locks?** Recommendation: yes, both, so a dry-run during a real run exits non-zero instead of reading half-finished state; it also needs the database for the skip and recognise reads, so an unreachable database is a run-level failure (a plan that cannot see published state is misleading).
+   - RESOLVED: D-177 (`--dry-run` takes both locks and reads the database, and writes no rows).
 
 5. **Is a drop file left behind (IN-06) an order failure or a run failure?** Recommendation: a run-level failure (non-zero exit, `completed_with_failures`), reported in the drop-folder section of the report; the order itself keeps its normal row. Also settle the hint: the current closed hint is `remove_the_file_by_hand_or_make_the_drop_folder_writable` (evidence.py:579), which is wrong when the operator re-saved the file during the run (`_remove_drop_file` returns `False` for both causes, operator_zip.py:850-867). Recommended minimal fix, from 08-REVIEW IN-06: reword it to one hint that fits both causes, e.g. `check_the_drop_folder_file_then_remove_it_or_make_the_folder_writable`, updating tests/test_evidence.py:2547 and tests/test_operator_zip_cli.py:926. A tri-state `drop_file_removed` would widen the Phase 8 API for no extra operator value.
+   - RESOLVED: D-178 (one reworded hint for both causes that never says to remove the file by hand; a kept drop file is a run failure, Plan 09-09).
 
 6. **`--accept-review` fingerprint length.** Recommendation: require the full `fingerprint_hex_chars` value shown in the report (16 in the shipped config), matched by equality, so a short prefix can never match two messages.
+   - RESOLVED: Plan 09-09's fingerprint-equality rule (`--accept-review ORDER:FP` matched by whole-string equality at the configured `fingerprint_hex_chars` length, through Plan 09-02's `apply_acknowledgements`).
 
 7. **Provision the new tables early?** D-174 lists provisioning first in the live sequence, but live tests for the new tables (and the batch's database checks) need them present. Recommendation: put the blocking operator provisioning checkpoint at the end of the audit plan (as 07-03 did for v2), additive and `IF NOT EXISTS`, and let D-174 step 1 become a confirmation.
+   - RESOLVED: D-179 (blocking operator provisioning checkpoint at the end of Plan 09-04).
 
 8. **Where do `.tmp-*` and failed run directories get reported?** Recommendation: a `leftovers` section in `batch.json` (counts and byte sizes, no paths), produced by a read-only walk.
+   - RESOLVED: Plan 09-07's `leftovers` section in batch.json (run directories, `.tmp-*` directories and staging tables with byte sizes, no paths), filled by Plan 09-09.
 
 ## Environment Availability
 
