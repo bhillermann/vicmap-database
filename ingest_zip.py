@@ -23,8 +23,10 @@ Stdout carries only success events and stderr only failure events, one line
 per outcome, none naming a path (D-144, D-146). With ``--file``, exit 0 means
 the zip was ingested and exit 1 that it was refused or the run failed. With
 ``--drop-folder``, exit 0 means the run itself succeeded, whatever was
-refused or ignored; exit 1 means a run failure, including any file refused
-as ``artifact_write_failed``. Exit 2 is argparse's usage error.
+refused or ignored; exit 1 means a run failure, including a drop folder the
+operator account cannot write (refused before anything is ingested, since the
+file could not then be removed) and any file refused as
+``artifact_write_failed``. Exit 2 is argparse's usage error.
 """
 
 from __future__ import annotations

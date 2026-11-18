@@ -198,6 +198,7 @@ class ReasonCode(str, Enum):
     ZIP_COPY_MISMATCH = "zip_copy_mismatch"
     ZIP_DROP_DIR_NOT_CONFIGURED = "zip_drop_dir_not_configured"
     ZIP_DROP_DIR_UNREADABLE = "zip_drop_dir_unreadable"
+    ZIP_DROP_DIR_NOT_WRITABLE = "zip_drop_dir_not_writable"
 
 
 _FAILURE_POLICY = MappingProxyType(
@@ -562,6 +563,12 @@ _FAILURE_POLICY = MappingProxyType(
         ReasonCode.ZIP_DROP_DIR_UNREADABLE: (
             Stage.ZIP_INTAKE,
             "check_the_drop_folder_exists_and_is_readable",
+        ),
+        # WR-01: the verified move cannot delete from a folder the operator
+        # account cannot write, so the run is refused before anything is read.
+        ReasonCode.ZIP_DROP_DIR_NOT_WRITABLE: (
+            Stage.ZIP_INTAKE,
+            "make_the_drop_folder_writable_by_the_operator_account",
         ),
     }
 )

@@ -751,6 +751,13 @@ def _check_drop_dir(drop_dir: Path, policy: ZipIntakePolicy) -> None:
         raise OperatorZipRunFailure(ReasonCode.CONFIG_INVALID)
     if not stat.S_ISDIR(dir_stat.st_mode):
         raise OperatorZipRunFailure(ReasonCode.ZIP_DROP_DIR_UNREADABLE)
+    # WR-01: the verified move ends with an unlink inside this folder. When
+    # that cannot succeed, every run would re-ingest the same file (a new
+    # superseded-* directory and a rewritten sidecar each time), so refuse
+    # before anything is read or touched. ``_remove_drop_file`` still reports
+    # a failed delete as ``drop_file_removed=False`` as defence in depth.
+    if not os.access(drop_dir, os.W_OK | os.X_OK):
+        raise OperatorZipRunFailure(ReasonCode.ZIP_DROP_DIR_NOT_WRITABLE)
 
 
 def _classify(entry) -> ZipIgnored | None:
@@ -821,7 +828,10 @@ def process_drop_folder(
 
     1. ``drop_dir`` is refused, untouched, when it is not absolute, is a
        symlink, or overlaps ``artifacts/`` (``config_invalid``), or when it
-       is missing, unreadable or not a directory (``zip_drop_dir_unreadable``).
+       is missing, unreadable or not a directory (``zip_drop_dir_unreadable``),
+       or when the operator account cannot delete from it
+       (``zip_drop_dir_not_writable``), since a file that cannot be removed
+       would be ingested again on every run.
     2. Entries come only from ``os.scandir``, in name order, under their
        real names (DrvFs lookups are case-insensitive, RESEARCH M4). Anything
        not a regular file, or not named exactly ``Order_<ID>.zip``, is

@@ -769,6 +769,36 @@ class DropFolderCliTest(unittest.TestCase):
         self.assertEqual(1, len(failures), stderr)
         self.assertEqual("zip_drop_dir_unreadable", failures[0]["reason"])
 
+    def test_an_unwritable_drop_dir_is_a_run_failure_that_ingests_nothing(self):
+        # WR-01: refused before any scan or artifact write, on every run.
+        kept = self._drop("Order_TRC001.zip")
+        kept_digest = _sha256(kept)
+        real_access = os.access
+        drop_dir = self.drop_dir
+
+        def access(path, mode, *args, **kwargs):
+            if Path(path) == drop_dir and mode & os.W_OK:
+                return False
+            return real_access(path, mode, *args, **kwargs)
+
+        with mock.patch("vicmap_acquire.operator_zip.os.access", side_effect=access):
+            for _pass in range(2):
+                code, stdout, stderr = self._run(_raising_factory)
+
+                self.assertEqual(1, code)
+                self.assertEqual("", stdout)
+                failures = self._events(stderr)
+                self.assertEqual(1, len(failures), stderr)
+                self.assertEqual("zip_drop_dir_not_writable", failures[0]["reason"])
+                self.assertEqual("zip_intake", failures[0]["stage"])
+                self.assertEqual(
+                    "make_the_drop_folder_writable_by_the_operator_account",
+                    failures[0]["hint"],
+                )
+
+        self.assertEqual([], list(self.artifacts.glob("*")))
+        self.assertEqual(kept_digest, _sha256(kept))
+
     def test_mode_options_are_mutually_exclusive_and_required(self):
         config = ["--config", str(self.config_path)]
         for argv in (

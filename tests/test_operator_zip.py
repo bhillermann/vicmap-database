@@ -1066,6 +1066,51 @@ class DropFolderLibraryTest(_DropHarness):
         ):
             self._assert_run_failure(self.drop_dir, ReasonCode.ZIP_DROP_DIR_UNREADABLE)
 
+    def _unwritable_drop_dir(self):
+        """``os.access`` says the operator cannot write ``self.drop_dir``.
+
+        A mock rather than ``chmod``: as root the real check always passes,
+        and a skipped test is not allowed here.
+        """
+
+        real_access = os.access
+        drop_dir = self.drop_dir
+
+        def access(path, mode, *args, **kwargs):
+            if Path(path) == drop_dir and mode & os.W_OK:
+                return False
+            return real_access(path, mode, *args, **kwargs)
+
+        return mock.patch("vicmap_acquire.operator_zip.os.access", side_effect=access)
+
+    def test_an_unwritable_drop_dir_is_refused_on_every_pass_and_ingests_nothing(self):
+        # WR-01: a file that cannot be deleted must not be re-ingested each run.
+        dropped = self._drop(ZIP_NAME)
+        (self.artifacts / ZIP_NAME).write_bytes(OLD_ZIP_BYTES)
+        (self.artifacts / SIDECAR_NAME).write_bytes(OLD_SIDECAR_BYTES)
+        before = _snapshot(self.artifacts)
+
+        with self._unwritable_drop_dir():
+            for _pass in range(2):
+                self._assert_run_failure(
+                    self.drop_dir, ReasonCode.ZIP_DROP_DIR_NOT_WRITABLE
+                )
+
+        self.assertEqual(before, _snapshot(self.artifacts))
+        self.assertEqual([], [p.name for p in self.artifacts.glob("superseded-*")])
+        self.assertEqual([], [p.name for p in self.artifacts.glob(TEMP_PATTERN)])
+        self.assertEqual(self.fixture_digest, _sha256_bytes(dropped.read_bytes()))
+        self.assertEqual(0, self.scans)
+
+    def test_a_writable_drop_dir_is_not_refused_by_the_access_check(self):
+        self._drop(ZIP_NAME)
+
+        outcome = self._process()
+
+        (result,) = outcome.results
+        self.assertIsInstance(result, ZipIngested)
+        self.assertIs(True, result.drop_file_removed)
+
     def test_a_case_variant_is_ignored_and_left_untouched(self):
         self._drop(ZIP_NAME)
         variant = self._drop("order_trc001.zip")

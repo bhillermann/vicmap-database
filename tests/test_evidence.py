@@ -323,6 +323,7 @@ class EvidenceContractTest(unittest.TestCase):
             "zip_copy_mismatch": "zip_intake",
             "zip_drop_dir_not_configured": "configuration",
             "zip_drop_dir_unreadable": "zip_intake",
+            "zip_drop_dir_not_writable": "zip_intake",
         }
         self.assertEqual(expected, evidence.reason_stage_vocabulary())
         self.assertEqual(set(expected.values()), {stage.value for stage in evidence.Stage})
@@ -1842,9 +1843,9 @@ class Phase051VocabularyTest(unittest.TestCase):
             "publication_summary", evidence.Stage.PUBLICATION_SUMMARY.value
         )
 
-    def test_totals_are_23_stages_and_80_reasons(self):
+    def test_totals_are_23_stages_and_81_reasons(self):
         self.assertEqual(23, len(list(evidence.Stage)))
-        self.assertEqual(80, len(list(evidence.ReasonCode)))
+        self.assertEqual(81, len(list(evidence.ReasonCode)))
 
     def test_each_new_reason_renders_exactly_event_stage_reason_hint(self):
         for reason in (
@@ -1930,9 +1931,9 @@ class Phase07VocabularyTest(unittest.TestCase):
                     self._rendered(evidence.SafeFailure(evidence.ReasonCode(reason))),
                 )
 
-    def test_totals_are_23_stages_and_80_reasons(self):
+    def test_totals_are_23_stages_and_81_reasons(self):
         self.assertEqual(23, len(list(evidence.Stage)))
-        self.assertEqual(80, len(list(evidence.ReasonCode)))
+        self.assertEqual(81, len(list(evidence.ReasonCode)))
 
     def test_safe_failure_names_the_table_and_its_owner(self):
         payload = self._rendered(
@@ -2092,9 +2093,9 @@ class Phase06VocabularyTest(unittest.TestCase):
             stream.getvalue(),
         )
 
-    def test_totals_are_23_stages_and_80_reasons(self):
+    def test_totals_are_23_stages_and_81_reasons(self):
         self.assertEqual(23, len(list(evidence.Stage)))
-        self.assertEqual(80, len(list(evidence.ReasonCode)))
+        self.assertEqual(81, len(list(evidence.ReasonCode)))
 
     def test_success_event_renders_exactly_the_documented_keys(self):
         stream = io.StringIO()
@@ -2536,6 +2537,10 @@ class Phase08VocabularyTest(unittest.TestCase):
             "zip_intake",
             "check_the_drop_folder_exists_and_is_readable",
         ),
+        "zip_drop_dir_not_writable": (
+            "zip_intake",
+            "make_the_drop_folder_writable_by_the_operator_account",
+        ),
     }
 
     def _rendered(self, event):
@@ -2543,8 +2548,8 @@ class Phase08VocabularyTest(unittest.TestCase):
         evidence.render_failure(event, stream=stream)
         return json.loads(stream.getvalue())
 
-    def test_there_are_exactly_fourteen_new_reasons(self):
-        self.assertEqual(14, len(self.NEW_REASONS))
+    def test_there_are_exactly_fifteen_new_reasons(self):
+        self.assertEqual(15, len(self.NEW_REASONS))
 
     def test_phase_8_reason_codes_extend_the_closed_vocabulary(self):
         vocabulary = evidence.reason_stage_vocabulary()
@@ -2572,9 +2577,9 @@ class Phase08VocabularyTest(unittest.TestCase):
                     self._rendered(evidence.SafeFailure(evidence.ReasonCode(reason))),
                 )
 
-    def test_totals_are_23_stages_and_80_reasons(self):
+    def test_totals_are_23_stages_and_81_reasons(self):
         self.assertEqual(23, len(list(evidence.Stage)))
-        self.assertEqual(80, len(list(evidence.ReasonCode)))
+        self.assertEqual(81, len(list(evidence.ReasonCode)))
 
     def test_success_event_values_are_never_stage_values(self):
         stages = {stage.value for stage in evidence.Stage}
