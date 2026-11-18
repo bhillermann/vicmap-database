@@ -758,6 +758,92 @@ class DropFolderCliTest(unittest.TestCase):
         self.assertEqual(kept_digest, _sha256(kept))
         self.assertEqual(1, graph.factory_calls)
 
+    def _two_file_graph(self):
+        self._drop("Order_TRC001.zip")
+        self._drop("Order_TRC004.zip")
+        return self._inbox(("TRC001", READY_RECEIVED), ("TRC004", READY_RECEIVED))
+
+    @staticmethod
+    def _sidecar_fault_for(order_id, error):
+        real_writer = operator_zip.write_provenance_sidecar
+
+        def writer(final_path, **kwargs):
+            if kwargs["order_id"] == order_id:
+                raise error
+            return real_writer(final_path, **kwargs)
+
+        return mock.patch(
+            "vicmap_acquire.operator_zip.write_provenance_sidecar", side_effect=writer
+        )
+
+    def test_an_unexpected_fault_on_a_later_file_keeps_the_earlier_files_event(self):
+        # WR-03: file one is published and deleted; file two raises.
+        graph = self._two_file_graph()
+
+        with self._sidecar_fault_for("TRC004", ValueError("a naive clock value")):
+            code, stdout, stderr = self._run(graph.factory)
+
+        self.assertEqual(1, code)
+        events = self._events(stdout)
+        self.assertEqual(
+            ["operator_zip_ingested", "zip_drop_folder_processed"],
+            [event["event"] for event in events],
+        )
+        self.assertEqual("TRC001", events[0]["order_id"])
+        self.assertIs(True, events[0]["drop_file_removed"])
+        self.assertEqual(self._summary(1, 1, 0), events[1])
+        failures = self._events(stderr)
+        self.assertEqual(1, len(failures), stderr)
+        self.assertEqual("internal_failure", failures[0]["reason"])
+        self.assertEqual("TRC004", failures[0]["order_id"])
+        self.assertEqual(["Order_TRC004.zip"], sorted(_drop_entries(self.drop_dir)))
+
+    def test_an_interrupt_on_a_later_file_has_already_printed_the_earlier_event(self):
+        graph = self._two_file_graph()
+        stdout, stderr = io.StringIO(), io.StringIO()
+
+        with self._sidecar_fault_for("TRC004", KeyboardInterrupt()):
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                with self.assertRaises(KeyboardInterrupt):
+                    ingest_zip.main(
+                        ["--config", str(self.config_path), "--drop-folder"],
+                        graph_factory=graph.factory,
+                        clock=lambda: EXPIRED_TIME,
+                        environ={},
+                    )
+
+        events = self._events(stdout.getvalue())
+        self.assertEqual(["operator_zip_ingested"], [event["event"] for event in events])
+        self.assertEqual("TRC001", events[0]["order_id"])
+        self.assertIs(True, events[0]["drop_file_removed"])
+        self.assertEqual(
+            ["Order_TRC004.zip"], sorted(_drop_entries(self.drop_dir)), stderr.getvalue()
+        )
+
+    def test_a_result_that_cannot_be_rendered_does_not_hide_the_files_after_it(self):
+        graph = self._two_file_graph()
+        real_render = ingest_zip.render_success
+
+        def render(event, *args, **kwargs):
+            if event.get("order_id") == "TRC001":
+                raise ValueError("a rendering fault")
+            return real_render(event, *args, **kwargs)
+
+        with mock.patch("ingest_zip.render_success", side_effect=render):
+            code, stdout, stderr = self._run(graph.factory)
+
+        self.assertEqual(1, code)
+        events = self._events(stdout)
+        self.assertEqual(
+            ["operator_zip_ingested", "zip_drop_folder_processed"],
+            [event["event"] for event in events],
+        )
+        self.assertEqual("TRC004", events[0]["order_id"])
+        self.assertEqual(self._summary(2, 0, 0), events[1])
+        failures = self._events(stderr)
+        self.assertEqual(["internal_failure"], [f["reason"] for f in failures])
+        self.assertEqual([], sorted(_drop_entries(self.drop_dir)))
+
     def test_a_missing_drop_dir_is_unreadable(self):
         self._write_config(self.drop_dir / "absent")
 

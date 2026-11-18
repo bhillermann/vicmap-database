@@ -557,6 +557,13 @@ def _ingest_accepted(
     source_stream = opened.stream
     final_path = policy.artifacts_dir / f"Order_{order_id}.zip"
 
+    # WR-03: computed before anything in artifacts/ is touched, so a value
+    # ``fingerprint`` rejects can never leave a published zip with no sidecar.
+    message_fingerprint = fingerprint(
+        accept.ready_message.graph_message_id,
+        policy.fingerprint_hex_chars,
+    )
+
     supplied_at = clock()
     try:
         policy.artifacts_dir.mkdir(exist_ok=True)
@@ -616,10 +623,6 @@ def _ingest_accepted(
             return ZipRefused(ReasonCode.ARTIFACT_WRITE_FAILED, order_id)
         _fsync_directory(policy.artifacts_dir)
 
-        message_fingerprint = fingerprint(
-            accept.ready_message.graph_message_id,
-            policy.fingerprint_hex_chars,
-        )
         try:
             write_provenance_sidecar(
                 final_path,
@@ -864,6 +867,7 @@ def process_drop_folder(
     inventory_source: Callable[[], InventoryResult],
     policy: ZipIntakePolicy,
     clock: Callable[[], datetime],
+    on_result: Callable[[object], None] | None = None,
 ) -> DropFolderOutcome:
     """Ingest every expired ``Order_<ID>.zip`` in the drop folder (ZIP-02).
 
@@ -871,8 +875,8 @@ def process_drop_folder(
     ``inventory_source``, so the CLI and the batch share one code path.
 
     1. ``drop_dir`` is refused, untouched, when it is not absolute, is a
-       symlink, or overlaps ``artifacts/`` (``config_invalid``), or when it
-       is missing, unreadable or not a directory (``zip_drop_dir_unreadable``),
+       symlink, or overlaps ``artifacts/`` (``config_invalid``), when it is
+       missing, unreadable or not a directory (``zip_drop_dir_unreadable``),
        or when the operator account cannot delete from it
        (``zip_drop_dir_not_writable``), since a file that cannot be removed
        would be ingested again on every run.
@@ -887,7 +891,18 @@ def process_drop_folder(
        deleted only if it is still the same unchanged file (D-136). Nothing
        else ever deletes or renames a drop-folder entry.
 
-    Exceptions from ``inventory_source`` propagate as run failures.
+    Exceptions from ``inventory_source`` propagate as run failures; nothing
+    has been committed by then. An unexpected ``Exception`` while one file is
+    ingested is that file's ``internal_failure`` refusal and the run goes on
+    (WR-03); ``KeyboardInterrupt`` and ``SystemExit`` propagate.
+
+    ``on_result`` (WR-03) is called once per entry, in entry-name order, as
+    soon as that entry and every entry before it are final, and never before
+    the scan has succeeded (a run failure at the scan produces no calls). A
+    caller that renders there keeps the outcomes of files already committed
+    and deleted even if a later file, or the process, fails. The returned
+    outcome holds every result as well. An exception from ``on_result``
+    propagates.
     """
 
     _check_drop_dir(drop_dir, policy)
@@ -898,6 +913,16 @@ def process_drop_folder(
         raise OperatorZipRunFailure(ReasonCode.ZIP_DROP_DIR_UNREADABLE) from None
 
     results: dict[str, object] = {}
+    emitted = 0
+
+    def emit_ready() -> None:
+        nonlocal emitted
+        while emitted < len(entries) and entries[emitted].name in results:
+            result = results[entries[emitted].name]
+            emitted += 1
+            if on_result is not None:
+                on_result(result)
+
     candidates: list[str] = []
     for entry in entries:
         ignored = _classify(entry)
@@ -917,36 +942,62 @@ def process_drop_folder(
         passing.append(name)
 
     if passing:
-        # D-139: one fresh scan per run, shared by every file.
+        # D-139: one fresh scan per run, shared by every file. Nothing is
+        # emitted before it: a failed scan leaves the run with no output.
         inventory = inventory_source()
+        emit_ready()
         for name in passing:
-            path = drop_dir / name
-            opened = _preflight(path, policy)
-            if isinstance(opened, ZipRefused):
-                results[name] = opened
-                continue
             try:
-                existing_zip, existing_sidecar = _existing_flags(policy, opened.order_id)
-                decision = decide(
-                    inventory.orders,
-                    filename=name,
-                    requested_order_id=None,
-                    existing_zip=existing_zip,
-                    existing_sidecar=existing_sidecar,
+                results[name] = _ingest_drop_file(
+                    drop_dir / name, drop_dir, inventory, policy=policy, clock=clock
                 )
-                if isinstance(decision, ZipRefuse):
-                    results[name] = ZipRefused(decision.reason, decision.order_id)
-                    continue
-                result = _ingest_accepted(
-                    opened, decision, policy=policy, clock=clock, intake="drop_folder"
+            except Exception:
+                results[name] = ZipRefused(
+                    ReasonCode.INTERNAL_FAILURE, parse_zip_filename(name)
                 )
-            finally:
-                opened.close()
-            if isinstance(result, ZipIngested):
-                removed = _remove_drop_file(path, drop_dir, opened.copy_stat)
-                result = dataclasses.replace(result, drop_file_removed=removed)
-            results[name] = result
+            emit_ready()
 
+    emit_ready()
     return DropFolderOutcome(
         tuple(results[entry.name] for entry in entries)
     )
+
+
+def _ingest_drop_file(
+    path: Path,
+    drop_dir: Path,
+    inventory: InventoryResult,
+    *,
+    policy: ZipIntakePolicy,
+    clock: Callable[[], datetime],
+) -> ZipIngested | ZipRefused:
+    """Preflight, decide, ingest and (on success) delete one dropped file."""
+
+    opened = _preflight(path, policy)
+    if isinstance(opened, ZipRefused):
+        return opened
+    try:
+        existing_zip, existing_sidecar = _existing_flags(policy, opened.order_id)
+        decision = decide(
+            inventory.orders,
+            filename=path.name,
+            requested_order_id=None,
+            existing_zip=existing_zip,
+            existing_sidecar=existing_sidecar,
+        )
+        if isinstance(decision, ZipRefuse):
+            return ZipRefused(decision.reason, decision.order_id)
+        result = _ingest_accepted(
+            opened, decision, policy=policy, clock=clock, intake="drop_folder"
+        )
+    finally:
+        opened.close()
+    if isinstance(result, ZipIngested):
+        # The artifact is committed: a fault in the delete is a kept file,
+        # never a refusal of a file that was in fact ingested.
+        try:
+            removed = _remove_drop_file(path, drop_dir, opened.copy_stat)
+        except Exception:
+            removed = False
+        result = dataclasses.replace(result, drop_file_removed=removed)
+    return result

@@ -26,7 +26,8 @@ the zip was ingested and exit 1 that it was refused or the run failed. With
 refused or ignored; exit 1 means a run failure, including a drop folder the
 operator account cannot write (refused before anything is ingested, since the
 file could not then be removed) and any file refused as
-``artifact_write_failed``. Exit 2 is argparse's usage error.
+``artifact_write_failed`` or ``internal_failure``. Each file's event is
+printed as soon as that file is done, so a later fault never hides it. Exit 2 is argparse's usage error.
 """
 
 from __future__ import annotations
@@ -77,25 +78,47 @@ def _render_failure_safely(event: SafeFailure) -> None:
         pass
 
 
-def _render_drop_folder(outcome: DropFolderOutcome) -> int:
-    """Render every result in entry-name order, then the summary (D-146).
+class _DropFolderRenderer:
+    """Renders each drop-folder result the moment it is final (D-146, WR-03).
+
+    ``process_drop_folder`` calls this once per entry, in entry-name order, so
+    the outcome of a file already committed and deleted is on stdout or stderr
+    even if a later file raises or the run is interrupted.
 
     A refusal is a normal outcome of a successful run, except
-    ``artifact_write_failed``: failing to write into ``artifacts/`` is a
-    filesystem run failure, so it makes the run exit 1 after every other
-    file has still been processed.
+    ``artifact_write_failed`` and ``internal_failure``: failing to write into
+    ``artifacts/``, or an unexpected fault on one file, is a run failure, so
+    it makes the run exit 1 after every other file has still been processed.
     """
 
-    run_failed = False
-    for result in outcome.results:
-        if isinstance(result, ZipRefused):
-            _render_failure_safely(result.failure())
-            if result.reason is ReasonCode.ARTIFACT_WRITE_FAILED:
-                run_failed = True
-        else:
-            render_success(result.event())
-    render_success(outcome.summary_event())
-    return 1 if run_failed else 0
+    _RUN_FAILURES = frozenset(
+        {ReasonCode.ARTIFACT_WRITE_FAILED, ReasonCode.INTERNAL_FAILURE}
+    )
+
+    def __init__(self) -> None:
+        self.run_failed = False
+        self.render_failed = False
+
+    def __call__(self, result) -> None:
+        try:
+            if isinstance(result, ZipRefused):
+                _render_failure_safely(result.failure())
+                if result.reason in self._RUN_FAILURES:
+                    self.run_failed = True
+            else:
+                render_success(result.event())
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:
+            # One result that cannot be rendered must not stop the files after it.
+            self.render_failed = True
+
+    def finish(self, outcome: DropFolderOutcome) -> int:
+        render_success(outcome.summary_event())
+        if self.render_failed:
+            _render_failure_safely(SafeFailure(ReasonCode.INTERNAL_FAILURE))
+            return 1
+        return 1 if self.run_failed else 0
 
 
 def main(
@@ -165,13 +188,15 @@ def main(
                 run_root=discovery_config.run_root,
                 report_root=inventory_config.report_root,
             )
+            renderer = _DropFolderRenderer()
             outcome = process_drop_folder(
                 zip_config.drop_dir,
                 inventory_source=inventory_source,
                 policy=policy,
                 clock=clock,
+                on_result=renderer,
             )
-            return _render_drop_folder(outcome)
+            return renderer.finish(outcome)
 
         result = ingest_zip_file(
             args.file,

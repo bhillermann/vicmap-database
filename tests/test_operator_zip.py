@@ -1347,6 +1347,156 @@ class DropFolderLibraryTest(_DropHarness):
         self.assertTrue((self.drop_dir / ZIP_NAME).is_file())
 
 
+class DropFolderResultDeliveryTest(_DropHarness):
+    """WR-03: a fault on file N never discards the outcomes of files before it."""
+
+    def setUp(self):
+        super().setUp()
+        self.inventory = _merged_result(ORDER_ID, "TRC004", "TRC007")
+        self.delivered: list = []
+
+    def _fail_sidecar_for(self, order_id: str, error: BaseException):
+        real_writer = operator_zip.write_provenance_sidecar
+
+        def writer(final_path, **kwargs):
+            if kwargs["order_id"] == order_id:
+                raise error
+            return real_writer(final_path, **kwargs)
+
+        return mock.patch(
+            "vicmap_acquire.operator_zip.write_provenance_sidecar", side_effect=writer
+        )
+
+    def _process_collecting(self):
+        return self._process_with(self.delivered.append)
+
+    def _process_with(self, on_result):
+        return operator_zip.process_drop_folder(
+            self.drop_dir,
+            inventory_source=self._inventory_source,
+            policy=self.policy,
+            clock=_advancing_clock(CLOCK_START),
+            on_result=on_result,
+        )
+
+    def test_on_result_is_called_once_per_entry_in_entry_name_order(self):
+        self._drop(ZIP_NAME)
+        self._drop("Order_TRC004.zip", b"not a zip at all\n")
+        self._drop("Order_TRC007.zip")
+        self._drop("zzz.txt", b"notes\n")
+
+        outcome = self._process_collecting()
+
+        self.assertEqual(list(outcome.results), self.delivered)
+        self.assertEqual(
+            ["ZipIngested", "ZipRefused", "ZipIngested", "ZipIgnored"],
+            [type(result).__name__ for result in self.delivered],
+        )
+
+    def test_an_interrupt_on_file_two_still_delivers_the_committed_first_file(self):
+        self._drop(ZIP_NAME)
+        self._drop("Order_TRC004.zip")
+        self._drop("Order_TRC007.zip")
+
+        with self._fail_sidecar_for("TRC004", KeyboardInterrupt()):
+            with self.assertRaises(KeyboardInterrupt):
+                self._process_collecting()
+
+        (first,) = self.delivered
+        self.assertIsInstance(first, ZipIngested)
+        self.assertEqual(ORDER_ID, first.order_id)
+        self.assertIs(True, first.drop_file_removed)
+        self.assertFalse(os.path.lexists(self.drop_dir / ZIP_NAME))
+        self._assert_pair_committed(ORDER_ID)
+        self.assertTrue((self.drop_dir / "Order_TRC004.zip").is_file())
+        self.assertTrue((self.drop_dir / "Order_TRC007.zip").is_file())
+
+    def test_an_unexpected_fault_on_one_file_is_its_internal_failure_and_the_run_goes_on(self):
+        for name in (ZIP_NAME, "Order_TRC004.zip", "Order_TRC007.zip"):
+            self._drop(name)
+
+        with self._fail_sidecar_for("TRC004", ValueError("a naive clock value")):
+            outcome = self._process_collecting()
+
+        first, second, third = outcome.results
+        self.assertIsInstance(first, ZipIngested)
+        self.assertIs(True, first.drop_file_removed)
+        self.assertEqual(
+            ZipRefused(ReasonCode.INTERNAL_FAILURE, "TRC004"), second
+        )
+        self.assertEqual("internal_failure", second.failure()["reason"])
+        self.assertIsInstance(third, ZipIngested)
+        self.assertIs(True, third.drop_file_removed)
+        self.assertEqual(list(outcome.results), self.delivered)
+        self.assertTrue((self.drop_dir / "Order_TRC004.zip").is_file())
+        self.assertEqual(1, self.scans)
+
+    def test_a_failed_scan_delivers_nothing(self):
+        self._drop(ZIP_NAME)
+        self._drop("zzz.txt", b"notes\n")
+
+        def failing_scan():
+            raise RuntimeError("injected scan failure")
+
+        with self.assertRaises(RuntimeError):
+            operator_zip.process_drop_folder(
+                self.drop_dir,
+                inventory_source=failing_scan,
+                policy=self.policy,
+                clock=_fixed_clock(),
+                on_result=self.delivered.append,
+            )
+
+        self.assertEqual([], self.delivered)
+        self.assertEqual({}, _snapshot(self.artifacts))
+
+    def test_a_fingerprint_fault_touches_nothing_for_a_single_file(self):
+        # WR-03: computed before the archive and the link, so a rejected
+        # value can never publish a zip that has no sidecar.
+        source_dir = self.root / "operator"
+        source_dir.mkdir()
+        source = source_dir / ZIP_NAME
+        source.write_bytes(FIXTURE_ARCHIVE.read_bytes())
+        (self.artifacts / ZIP_NAME).write_bytes(OLD_ZIP_BYTES)
+        (self.artifacts / SIDECAR_NAME).write_bytes(OLD_SIDECAR_BYTES)
+        before = _snapshot(self.artifacts)
+
+        with mock.patch(
+            "vicmap_acquire.operator_zip.fingerprint", side_effect=ValueError("rejected")
+        ):
+            with self.assertRaises(ValueError):
+                ingest_zip_file(
+                    source,
+                    requested_order_id=ORDER_ID,
+                    inventory_source=self._inventory_source,
+                    policy=self.policy,
+                    clock=_fixed_clock(),
+                )
+
+        self.assertEqual(before, _snapshot(self.artifacts))
+        self.assertEqual([], [p.name for p in self.artifacts.glob("superseded-*")])
+        self.assertEqual([], [p.name for p in self.artifacts.glob(TEMP_PATTERN)])
+        self.assertEqual(OLD_ZIP_BYTES, (self.artifacts / ZIP_NAME).read_bytes())
+
+    def test_a_fingerprint_fault_in_the_drop_folder_keeps_the_file_and_the_pair(self):
+        dropped = self._drop(ZIP_NAME)
+        (self.artifacts / ZIP_NAME).write_bytes(OLD_ZIP_BYTES)
+        (self.artifacts / SIDECAR_NAME).write_bytes(OLD_SIDECAR_BYTES)
+        before = _snapshot(self.artifacts)
+
+        with mock.patch(
+            "vicmap_acquire.operator_zip.fingerprint", side_effect=ValueError("rejected")
+        ):
+            outcome = self._process_collecting()
+
+        (result,) = outcome.results
+        self.assertEqual(ZipRefused(ReasonCode.INTERNAL_FAILURE, ORDER_ID), result)
+        self.assertEqual([result], self.delivered)
+        self.assertEqual(before, _snapshot(self.artifacts))
+        self.assertEqual([], [p.name for p in self.artifacts.glob("superseded-*")])
+        self.assertEqual(self.fixture_digest, _sha256_bytes(dropped.read_bytes()))
+
+
 class VerifiedMoveFailureTest(_DropHarness):
     """D-136: delete only after the commit, and only the file that was copied."""
 
