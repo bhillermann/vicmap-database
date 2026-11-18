@@ -25,7 +25,8 @@ the zip was ingested and exit 1 that it was refused or the run failed. With
 ``--drop-folder``, exit 0 means the run itself succeeded, whatever was
 refused or ignored; exit 1 means a run failure, including a drop folder the
 operator account cannot write (refused before anything is ingested, since the
-file could not then be removed) and any file refused as
+file could not then be removed), a file that was ingested but could not be
+removed from the drop folder, and any file refused as
 ``artifact_write_failed`` or ``internal_failure``. Each file's event is
 printed as soon as that file is done, so a later fault never hides it. Exit 2 is argparse's usage error.
 """
@@ -89,6 +90,9 @@ class _DropFolderRenderer:
     ``artifact_write_failed`` and ``internal_failure``: failing to write into
     ``artifacts/``, or an unexpected fault on one file, is a run failure, so
     it makes the run exit 1 after every other file has still been processed.
+    So is a file that was ingested but could not be deleted from the drop
+    folder (``zip_drop_file_not_removed``, WR-02): its success event is still
+    printed, then one failure line, because the next run would ingest it again.
     """
 
     _RUN_FAILURES = frozenset(
@@ -107,6 +111,20 @@ class _DropFolderRenderer:
                     self.run_failed = True
             else:
                 render_success(result.event())
+                if (
+                    isinstance(result, ZipIngested)
+                    and result.drop_file_removed is False
+                ):
+                    # WR-02: ingested but the drop file is still there, so the
+                    # next run would ingest it again. The success event above
+                    # stands; this is the run failure the operator must act on.
+                    self.run_failed = True
+                    _render_failure_safely(
+                        SafeFailure(
+                            ReasonCode.ZIP_DROP_FILE_NOT_REMOVED,
+                            order_id=result.order_id,
+                        )
+                    )
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception:

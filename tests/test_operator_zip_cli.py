@@ -885,6 +885,86 @@ class DropFolderCliTest(unittest.TestCase):
         self.assertEqual([], list(self.artifacts.glob("*")))
         self.assertEqual(kept_digest, _sha256(kept))
 
+    @staticmethod
+    def _undeletable(*names):
+        """Make ``os.unlink`` refuse the named drop files only (not ``os.access``)."""
+
+        real_unlink = os.unlink
+
+        def unlink(path, *args, **kwargs):
+            if Path(path).name in names:
+                raise PermissionError("injected: the delete is denied")
+            return real_unlink(path, *args, **kwargs)
+
+        return mock.patch("vicmap_acquire.operator_zip.os.unlink", side_effect=unlink)
+
+    def test_an_ingested_file_that_cannot_be_deleted_is_a_run_failure(self):
+        # WR-02: os.access cannot see every undeletable file. The success event
+        # stands, one failure line follows, the run exits 1 and the file stays.
+        kept = self._drop("Order_TRC001.zip")
+        kept_digest = _sha256(kept)
+
+        with self._undeletable("Order_TRC001.zip"):
+            code, stdout, stderr = self._run(
+                self._inbox(("TRC001", READY_RECEIVED)).factory
+            )
+
+        self.assertEqual(1, code)
+        events = self._events(stdout)
+        self.assertEqual(
+            ["operator_zip_ingested", "zip_drop_folder_processed"],
+            [event["event"] for event in events],
+        )
+        self.assertEqual("TRC001", events[0]["order_id"])
+        self.assertIs(False, events[0]["drop_file_removed"])
+        self.assertEqual(self._summary(1, 0, 0), events[1])
+        failures = self._events(stderr)
+        self.assertEqual(1, len(failures), stderr)
+        self.assertEqual("zip_drop_file_not_removed", failures[0]["reason"])
+        self.assertEqual("zip_intake", failures[0]["stage"])
+        self.assertEqual(
+            "remove_the_file_by_hand_or_make_the_drop_folder_writable",
+            failures[0]["hint"],
+        )
+        self.assertEqual("TRC001", failures[0]["order_id"])
+        self.assertNotIn("Order_TRC001.zip", stderr)
+        self.assertNotIn(str(self.drop_dir), stderr)
+        self.assertEqual(["Order_TRC001.zip"], sorted(_drop_entries(self.drop_dir)))
+        self.assertEqual(kept_digest, _sha256(kept))
+
+    def test_an_undeletable_file_does_not_stop_the_files_after_it(self):
+        self._drop("Order_TRC001.zip")
+        self._drop("Order_TRC004.zip")
+        graph = self._inbox(("TRC001", READY_RECEIVED), ("TRC004", READY_RECEIVED))
+
+        with self._undeletable("Order_TRC001.zip"):
+            code, stdout, stderr = self._run(graph.factory)
+
+        self.assertEqual(1, code)
+        events = self._events(stdout)
+        self.assertEqual(
+            ["operator_zip_ingested", "operator_zip_ingested", "zip_drop_folder_processed"],
+            [event["event"] for event in events],
+        )
+        self.assertEqual(
+            [("TRC001", False), ("TRC004", True)],
+            [(event["order_id"], event["drop_file_removed"]) for event in events[:2]],
+        )
+        self.assertEqual(self._summary(2, 0, 0), events[2])
+        failures = self._events(stderr)
+        self.assertEqual(["zip_drop_file_not_removed"], [f["reason"] for f in failures])
+        self.assertEqual("TRC001", failures[0]["order_id"])
+        self.assertEqual(["Order_TRC001.zip"], sorted(_drop_entries(self.drop_dir)))
+
+    def test_a_deleted_file_adds_no_failure_line(self):
+        self._drop("Order_TRC001.zip")
+
+        code, stdout, stderr = self._run(self._inbox(("TRC001", READY_RECEIVED)).factory)
+
+        self.assertEqual(0, code, stderr)
+        self.assertEqual("", stderr)
+        self.assertIs(True, self._events(stdout)[0]["drop_file_removed"])
+
     def test_mode_options_are_mutually_exclusive_and_required(self):
         config = ["--config", str(self.config_path)]
         for argv in (

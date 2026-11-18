@@ -199,6 +199,7 @@ class ReasonCode(str, Enum):
     ZIP_DROP_DIR_NOT_CONFIGURED = "zip_drop_dir_not_configured"
     ZIP_DROP_DIR_UNREADABLE = "zip_drop_dir_unreadable"
     ZIP_DROP_DIR_NOT_WRITABLE = "zip_drop_dir_not_writable"
+    ZIP_DROP_FILE_NOT_REMOVED = "zip_drop_file_not_removed"
 
 
 _FAILURE_POLICY = MappingProxyType(
@@ -569,6 +570,13 @@ _FAILURE_POLICY = MappingProxyType(
         ReasonCode.ZIP_DROP_DIR_NOT_WRITABLE: (
             Stage.ZIP_INTAKE,
             "make_the_drop_folder_writable_by_the_operator_account",
+        ),
+        # WR-02: the zip was ingested but its drop file could not be deleted
+        # (a cause os.access cannot see). The next run would ingest it again,
+        # so the operator must act: D-146 run failure.
+        ReasonCode.ZIP_DROP_FILE_NOT_REMOVED: (
+            Stage.ZIP_INTAKE,
+            "remove_the_file_by_hand_or_make_the_drop_folder_writable",
         ),
     }
 )
