@@ -422,8 +422,9 @@ def _archive_existing(artifacts_dir: Path, order_id: str, supplied_at: datetime)
     (RESEARCH Pitfall 7: two ingests in one second never share it) and
     renames whatever exists into it under its own name, zip first. Nothing
     is unlinked, truncated or opened for writing. Any failure raises
-    ``ArtifactWriteFailed``; a partial move is the crash state the next
-    ingest archives ("and/or").
+    ``ArtifactWriteFailed``; a failed rename first restores whatever this
+    call already moved (WR-01). A restore that cannot finish leaves the
+    crash state the next ingest archives ("and/or").
     """
 
     existing = [
@@ -445,6 +446,11 @@ def _archive_existing(artifacts_dir: Path, order_id: str, supplied_at: datetime)
         try:
             os.rename(path, archive_dir / path.name)
         except OSError:
+            # WR-01: undo what this call moved so a failed sidecar rename does
+            # not strip the live zip. Only here, after our own exclusive
+            # mkdir: a mkdir that failed means the directory is someone
+            # else's, and restoring from it could pull an older archive back.
+            _restore_archived(artifacts_dir, order_id, supplied_at)
             raise ArtifactWriteFailed() from None
     _fsync_directory(archive_dir)
     _fsync_directory(artifacts_dir)

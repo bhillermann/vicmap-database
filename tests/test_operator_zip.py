@@ -360,26 +360,72 @@ class CommitPointCrashWindowTest(_IngestHarness):
         self.assertEqual([], self._temps())
         self._assert_whole(before)
 
-    def test_e_sidecar_rename_fails_after_zip_moved_then_rerun_completes(self):
-        self._write_existing()
-        before = _snapshot(self.artifacts)
+    def _failing_archive_renames(self, *, failing_calls):
+        """Fail the listed ``os.rename`` calls (1 = archive zip, 2 = archive sidecar)."""
+
         real_rename = os.rename
         calls = {"count": 0}
 
-        def second_rename_fails(source, destination, *args, **kwargs):
+        def rename(source, destination, *args, **kwargs):
             calls["count"] += 1
-            if calls["count"] == 2:
-                raise OSError("injected sidecar rename failure")
+            if calls["count"] in failing_calls:
+                raise OSError("injected archive rename failure")
             return real_rename(source, destination, *args, **kwargs)
 
-        clock = _advancing_clock(CLOCK_START)
-        with mock.patch(
-            "vicmap_acquire.operator_zip.os.rename", side_effect=second_rename_fails
-        ):
-            result = self._ingest(clock=clock)
+        return mock.patch("vicmap_acquire.operator_zip.os.rename", side_effect=rename)
+
+    def test_e_sidecar_rename_fails_after_zip_moved_restores_the_zip_then_rerun_completes(self):
+        # WR-01: a partial archive must not strip the live artifact.
+        self._write_existing()
+        before = _snapshot(self.artifacts)
+
+        with self._failing_archive_renames(failing_calls={2}):
+            result = self._ingest(clock=_fixed_clock(CLOCK_START))
 
         self._assert_refused(result, ReasonCode.ARTIFACT_WRITE_FAILED)
-        self.assertEqual(2, calls["count"])
+        self.assertEqual(OLD_ZIP_BYTES, (self.artifacts / ZIP_NAME).read_bytes())
+        self.assertEqual(OLD_SIDECAR_BYTES, (self.artifacts / SIDECAR_NAME).read_bytes())
+        self.assertEqual([], self._superseded_dirs())
+        self.assertEqual([], self._temps())
+        self.assertEqual(before, _snapshot(self.artifacts))
+        self._assert_whole(before)
+
+        rerun = self._ingest(clock=_fixed_clock(CLOCK_START + timedelta(seconds=1)))
+
+        self.assertIsInstance(rerun, ZipIngested)
+        self.assertTrue(rerun.archived_existing)
+        self.assertEqual([SECOND_ARCHIVE], self._superseded_dirs())
+        second = self.artifacts / SECOND_ARCHIVE
+        self.assertEqual(OLD_ZIP_BYTES, (second / ZIP_NAME).read_bytes())
+        self.assertEqual(OLD_SIDECAR_BYTES, (second / SIDECAR_NAME).read_bytes())
+        self._assert_complete_new_pair(rerun)
+        self.assertEqual([], self._temps())
+        self._assert_whole(before)
+
+    def test_e_zip_rename_fails_leaves_the_pair_and_no_empty_directory(self):
+        self._write_existing()
+        before = _snapshot(self.artifacts)
+
+        with self._failing_archive_renames(failing_calls={1}):
+            result = self._ingest(clock=_fixed_clock(CLOCK_START))
+
+        self._assert_refused(result, ReasonCode.ARTIFACT_WRITE_FAILED)
+        self.assertEqual(OLD_ZIP_BYTES, (self.artifacts / ZIP_NAME).read_bytes())
+        self.assertEqual(OLD_SIDECAR_BYTES, (self.artifacts / SIDECAR_NAME).read_bytes())
+        self.assertEqual([], self._superseded_dirs())
+        self.assertEqual(before, _snapshot(self.artifacts))
+        self._assert_whole(before)
+
+    def test_e_a_failed_restore_after_a_partial_archive_loses_nothing_and_a_rerun_completes(self):
+        # The restore is best effort: when it cannot move the zip back the
+        # zip stays archived, the directory is kept, and a rerun still works.
+        self._write_existing()
+        before = _snapshot(self.artifacts)
+
+        with self._failing_archive_renames(failing_calls={2, 3}):
+            result = self._ingest(clock=_fixed_clock(CLOCK_START))
+
+        self._assert_refused(result, ReasonCode.ARTIFACT_WRITE_FAILED)
         archive = self.artifacts / FIRST_ARCHIVE
         self.assertEqual([ZIP_NAME], sorted(p.name for p in archive.iterdir()))
         self.assertEqual(OLD_ZIP_BYTES, (archive / ZIP_NAME).read_bytes())
@@ -388,15 +434,33 @@ class CommitPointCrashWindowTest(_IngestHarness):
         self.assertEqual([], self._temps())
         self._assert_whole(before)
 
-        rerun = self._ingest(clock=clock)
+        rerun = self._ingest(clock=_fixed_clock(CLOCK_START + timedelta(seconds=1)))
 
         self.assertIsInstance(rerun, ZipIngested)
         self.assertTrue(rerun.archived_existing)
         second = self.artifacts / SECOND_ARCHIVE
         self.assertEqual([SIDECAR_NAME], sorted(p.name for p in second.iterdir()))
-        self.assertEqual(OLD_SIDECAR_BYTES, (second / SIDECAR_NAME).read_bytes())
         self._assert_complete_new_pair(rerun)
-        self.assertEqual([], self._temps())
+        self._assert_whole(before)
+
+    def test_e_the_restore_never_pulls_a_file_out_of_a_directory_it_did_not_create(self):
+        # The superseded name is taken by an earlier archive that holds a
+        # sidecar. The mkdir fails, nothing is moved, and that older sidecar
+        # must stay where it is rather than become the live sidecar.
+        self._write_existing(sidecar_bytes=None)
+        occupied = self.artifacts / FIRST_ARCHIVE
+        occupied.mkdir()
+        older_sidecar = b'{"earlier": "archived sidecar"}\n'
+        (occupied / SIDECAR_NAME).write_bytes(older_sidecar)
+        before = _snapshot(self.artifacts)
+
+        result = self._ingest(clock=_fixed_clock(CLOCK_START))
+
+        self._assert_refused(result, ReasonCode.ARTIFACT_WRITE_FAILED)
+        self.assertEqual(OLD_ZIP_BYTES, (self.artifacts / ZIP_NAME).read_bytes())
+        self.assertFalse(os.path.lexists(self.artifacts / SIDECAR_NAME))
+        self.assertEqual(older_sidecar, (occupied / SIDECAR_NAME).read_bytes())
+        self.assertEqual(before, _snapshot(self.artifacts))
         self._assert_whole(before)
 
     def test_f_link_file_exists_fails_closed_and_restores_the_archived_pair(self):
