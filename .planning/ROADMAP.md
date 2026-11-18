@@ -132,7 +132,31 @@ Plans:
   4. Before an order starts, insufficient free disk space (against a configured multiple of its archive size) skips the order with a recorded reason; after an order publishes successfully, its extracted run directory is removed while the checksummed zip and provenance are retained
   5. Operator can inspect durable Postgres audit records for messages, orders, artifacts, layers, and load outcomes after a run, and re-running the batch skips any order whose (order ID, artifact SHA-256) is already published while retrying orders that previously failed or were awaiting a zip
 
-**Plans**: TBD
+**Plans**: 11 plans
+
+Plans:
+**Wave 1**
+- [ ] 09-01-PLAN.md — Tracer: `run_baseline.py` (no flag) → batch skeleton over injected steps, pure decision module, real discovery, minimal batch.json, `--dry-run`/`--order`, all Phase 9 vocabulary (production path still refuses until 09-08)
+
+**Wave 2** *(blocked on Wave 1 completion)*
+- [ ] 09-02-PLAN.md — `apply_acknowledgements` (D-156) and an independent differential oracle with measured mutants for decide/order/filter/exit/acknowledge
+- [ ] 09-03-PLAN.md — Stdlib file lock `runlock.py`; D-172 lock in `ingest_zip.py`, `stage_order.py`, `publish_order.py`; extracted `stage_run_directory` and `publish_run_directory`
+- [ ] 09-04-PLAN.md — `batch_runs` and `run_orders` DDL, append-only ledger writers and readers, advisory lock, read-only ownership preflight; BLOCKING D-179 operator provisioning
+- [ ] 09-05-PLAN.md — Download step: re-fetch and re-verify, disk check 1, D-161 archive then download, link age; read-only `plan_drop_folder`
+- [ ] 09-06-PLAN.md — Recognition predicate (D-160), symlink-safe cleanup, leftovers walk, disk checks, shipped `[batch] free_space_multiple = 5`
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 09-07-PLAN.md — `show_audit.py` (D-173) and the complete batch.json (collisions, filtered actions, drop folder, leftovers, D-169 note)
+- [ ] 09-08-PLAN.md — `production_runtime`: both locks, audit ledger, real steps wired; the batch runs for real
+
+**Wave 4** *(blocked on Wave 3 completion)*
+- [ ] 09-09-PLAN.md — Drop folder in the batch (IN-03, IN-06), `--accept-review`, production dry run, audit-sourced report data, SIGTERM
+
+**Wave 5** *(blocked on Wave 4 completion)*
+- [ ] 09-10-PLAN.md — Two-run recovery, three crash windows and the per-order fault-injection matrix
+
+**Wave 6** *(blocked on Wave 5 completion)*
+- [ ] 09-11-PLAN.md — BLOCKING D-174 live proof: reviewed dry run, one full real run checked in QGIS, immediate re-run plus a concurrent invocation
 
 ### Phase 10: Baseline Completion Report
 

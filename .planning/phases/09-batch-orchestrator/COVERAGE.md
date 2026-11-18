@@ -1,0 +1,1 @@
+No external API integration: reuses the unchanged read-only Graph adapter and SSRF-guarded DataShare downloader; new code composes in-repo modules, a stdlib file lock and the existing database driver.
