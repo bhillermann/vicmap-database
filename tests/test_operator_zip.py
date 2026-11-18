@@ -399,7 +399,8 @@ class CommitPointCrashWindowTest(_IngestHarness):
         self.assertEqual([], self._temps())
         self._assert_whole(before)
 
-    def test_f_link_file_exists_fails_closed_with_pair_archived(self):
+    def test_f_link_file_exists_fails_closed_and_restores_the_archived_pair(self):
+        # WR-02: a failed publish must not leave the order without its artifact.
         self._write_existing()
         before = _snapshot(self.artifacts)
 
@@ -410,6 +411,76 @@ class CommitPointCrashWindowTest(_IngestHarness):
             result = self._ingest()
 
         self._assert_refused(result, ReasonCode.ARTIFACT_WRITE_FAILED)
+        self.assertEqual(OLD_ZIP_BYTES, (self.artifacts / ZIP_NAME).read_bytes())
+        self.assertEqual(OLD_SIDECAR_BYTES, (self.artifacts / SIDECAR_NAME).read_bytes())
+        self.assertEqual([], self._superseded_dirs())
+        self.assertEqual([], self._temps())
+        self.assertEqual(before, _snapshot(self.artifacts))
+        self._assert_whole(before)
+
+        rerun = self._ingest(clock=_fixed_clock(CLOCK_START + timedelta(seconds=1)))
+
+        self.assertIsInstance(rerun, ZipIngested)
+        self.assertTrue(rerun.archived_existing)
+        self.assertEqual([SECOND_ARCHIVE], self._superseded_dirs())
+        second = self.artifacts / SECOND_ARCHIVE
+        self.assertEqual(OLD_ZIP_BYTES, (second / ZIP_NAME).read_bytes())
+        self.assertEqual(OLD_SIDECAR_BYTES, (second / SIDECAR_NAME).read_bytes())
+        self._assert_complete_new_pair(rerun)
+        self._assert_whole(before)
+
+    def test_f_link_failure_with_a_zip_only_pair_restores_just_the_zip(self):
+        self._write_existing(sidecar_bytes=None)
+        before = _snapshot(self.artifacts)
+
+        with mock.patch(
+            "vicmap_acquire.operator_zip.os.link", side_effect=OSError("no hard links")
+        ):
+            result = self._ingest()
+
+        self._assert_refused(result, ReasonCode.ARTIFACT_WRITE_FAILED)
+        self.assertEqual(before, _snapshot(self.artifacts))
+        self.assertFalse(os.path.lexists(self.artifacts / SIDECAR_NAME))
+        self.assertEqual([], self._superseded_dirs())
+        self._assert_whole(before)
+
+    def test_f_link_failure_without_an_existing_pair_creates_no_directory(self):
+        with mock.patch(
+            "vicmap_acquire.operator_zip.os.link", side_effect=OSError("no hard links")
+        ):
+            result = self._ingest()
+
+        self._assert_refused(result, ReasonCode.ARTIFACT_WRITE_FAILED)
+        self.assertEqual([], self._superseded_dirs())
+        self.assertEqual({}, _snapshot(self.artifacts))
+        self.assertEqual([], self._temps())
+
+    def _failing_restore(self, *, failing_calls):
+        """Archive renames (calls 1 and 2) succeed; the listed later calls fail."""
+
+        real_rename = os.rename
+        calls = {"count": 0}
+
+        def rename(source, destination, *args, **kwargs):
+            calls["count"] += 1
+            if calls["count"] in failing_calls:
+                raise OSError("injected restore failure")
+            return real_rename(source, destination, *args, **kwargs)
+
+        return mock.patch("vicmap_acquire.operator_zip.os.rename", side_effect=rename)
+
+    def test_f_a_failed_restore_still_fails_closed_and_loses_nothing(self):
+        self._write_existing()
+        before = _snapshot(self.artifacts)
+
+        with mock.patch(
+            "vicmap_acquire.operator_zip.os.link",
+            side_effect=FileExistsError("injected link collision"),
+        ), self._failing_restore(failing_calls={3, 4}):
+            result = self._ingest()
+
+        self._assert_refused(result, ReasonCode.ARTIFACT_WRITE_FAILED)
+        self.assertEqual([FIRST_ARCHIVE], self._superseded_dirs())
         archive = self.artifacts / FIRST_ARCHIVE
         self.assertEqual(
             sorted([ZIP_NAME, SIDECAR_NAME]), sorted(p.name for p in archive.iterdir())
@@ -424,6 +495,46 @@ class CommitPointCrashWindowTest(_IngestHarness):
         self.assertIsInstance(rerun, ZipIngested)
         self.assertFalse(rerun.archived_existing)
         self._assert_complete_new_pair(rerun)
+        self._assert_whole(before)
+
+    def test_f_a_partly_failed_restore_keeps_the_directory_that_still_holds_a_file(self):
+        self._write_existing()
+        before = _snapshot(self.artifacts)
+
+        with mock.patch(
+            "vicmap_acquire.operator_zip.os.link",
+            side_effect=FileExistsError("injected link collision"),
+        ), self._failing_restore(failing_calls={4}):
+            result = self._ingest()
+
+        self._assert_refused(result, ReasonCode.ARTIFACT_WRITE_FAILED)
+        self.assertEqual(OLD_ZIP_BYTES, (self.artifacts / ZIP_NAME).read_bytes())
+        self.assertFalse(os.path.lexists(self.artifacts / SIDECAR_NAME))
+        archive = self.artifacts / FIRST_ARCHIVE
+        self.assertEqual([SIDECAR_NAME], sorted(p.name for p in archive.iterdir()))
+        self.assertEqual(OLD_SIDECAR_BYTES, (archive / SIDECAR_NAME).read_bytes())
+        self._assert_whole(before)
+
+    def test_f_the_restore_never_renames_over_a_name_that_is_occupied_again(self):
+        self._write_existing()
+        before = _snapshot(self.artifacts)
+        occupant = b"another writer published this name\n"
+        final_path = self.artifacts / ZIP_NAME
+
+        def occupy_then_collide(*_args, **_kwargs):
+            final_path.write_bytes(occupant)
+            raise FileExistsError("injected link collision")
+
+        with mock.patch(
+            "vicmap_acquire.operator_zip.os.link", side_effect=occupy_then_collide
+        ):
+            result = self._ingest()
+
+        self._assert_refused(result, ReasonCode.ARTIFACT_WRITE_FAILED)
+        self.assertEqual(occupant, final_path.read_bytes())
+        archive = self.artifacts / FIRST_ARCHIVE
+        self.assertEqual(OLD_ZIP_BYTES, (archive / ZIP_NAME).read_bytes())
+        self.assertEqual(OLD_SIDECAR_BYTES, (self.artifacts / SIDECAR_NAME).read_bytes())
         self._assert_whole(before)
 
     def test_g_sidecar_write_fails_then_rerun_archives_orphan_zip(self):

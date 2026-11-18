@@ -8,7 +8,10 @@ own, and it touches no database (D-145).
 Nothing in ``artifacts/`` is ever deleted or overwritten in place (D-137):
 the accepted bytes are copied into a same-directory temporary name, verified
 by re-hashing, and published with ``os.link``, which refuses an existing
-name. Every outcome is a closed-vocabulary ``SuccessEvent`` or
+name. If that publish fails after an existing pair was archived, the pair is
+renamed back and the then-empty superseded directory is removed (WR-02); the
+only directory this module ever removes is one it just created and emptied.
+Every outcome is a closed-vocabulary ``SuccessEvent`` or
 ``SafeFailure`` that names no path, directory or file name (D-144).
 
 ``process_drop_folder`` is the drop-folder entry point (ZIP-02), shared by
@@ -375,6 +378,42 @@ def _recheck_copy(temp_path: Path, byte_count: int, policy: ZipIntakePolicy):
     return None
 
 
+def _archive_dir_path(artifacts_dir: Path, supplied_at: datetime) -> Path:
+    """The superseded directory ``_archive_existing`` creates for ``supplied_at``."""
+
+    return artifacts_dir / f"superseded-{report_directory_name(supplied_at)}"
+
+
+def _restore_archived(artifacts_dir: Path, order_id: str, supplied_at: datetime) -> None:
+    """WR-02: best-effort undo of ``_archive_existing`` after a failed publish.
+
+    Renames the archived zip and sidecar back to their own names, then
+    removes the superseded directory if that left it empty. A name that is
+    occupied again is never renamed over (a rename silently replaces on
+    POSIX), so that file stays archived. Never raises: any failure leaves
+    the pair in the superseded directory, the same state as before this
+    helper existed, and the caller still fails closed.
+    """
+
+    archive_dir = _archive_dir_path(artifacts_dir, supplied_at)
+    for name in (
+        f"Order_{order_id}.zip",
+        f"Order_{order_id}{PROVENANCE_SIDECAR_SUFFIX}",
+    ):
+        archived = archive_dir / name
+        target = artifacts_dir / name
+        try:
+            if os.path.lexists(archived) and not os.path.lexists(target):
+                os.rename(archived, target)
+        except OSError:
+            continue
+    try:
+        os.rmdir(archive_dir)
+    except OSError:
+        pass
+    _fsync_directory(artifacts_dir)
+
+
 def _archive_existing(artifacts_dir: Path, order_id: str, supplied_at: datetime) -> bool:
     """D-137: move an existing zip and/or sidecar into a fresh superseded dir.
 
@@ -397,7 +436,7 @@ def _archive_existing(artifacts_dir: Path, order_id: str, supplied_at: datetime)
     ]
     if not existing:
         return False
-    archive_dir = artifacts_dir / f"superseded-{report_directory_name(supplied_at)}"
+    archive_dir = _archive_dir_path(artifacts_dir, supplied_at)
     try:
         archive_dir.mkdir(exist_ok=False)
     except OSError:
@@ -569,6 +608,11 @@ def _ingest_accepted(
         try:
             os.link(temp_path, final_path)
         except OSError:
+            # WR-02: the publish failed after the live pair was moved aside;
+            # put it back so a persistent failure (no hard links on this
+            # filesystem) does not strip the working artifact every attempt.
+            if archived_existing:
+                _restore_archived(policy.artifacts_dir, order_id, supplied_at)
             return ZipRefused(ReasonCode.ARTIFACT_WRITE_FAILED, order_id)
         _fsync_directory(policy.artifacts_dir)
 
