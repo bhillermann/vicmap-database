@@ -200,3 +200,203 @@ def recognise_published(
         except ValueError:
             continue
     return None
+
+
+# -- D-167: cleanup after a successful publish -------------------------------
+
+# The three D-167 proof files: the EVID-01 evidence and adoption's input.
+KEEP_NAMES = frozenset({"manifest.json", "manifest.json.sha256", "summary.json"})
+
+# A deliberate extension of D-167's keep list, which names only the three
+# proof files: the ogr2ogr diagnostics ``db_load_*.stderr`` are a few bytes
+# each and are kept too, so a suspect load can still be diagnosed after
+# cleanup (RESEARCH Pattern 10).
+_KEPT_LOG_PREFIX = "db_load_"
+_KEPT_LOG_SUFFIX = ".stderr"
+
+
+def _kept(name: str) -> bool:
+    return name in KEEP_NAMES or (
+        name.startswith(_KEPT_LOG_PREFIX) and name.endswith(_KEPT_LOG_SUFFIX)
+    )
+
+
+class CleanupRefused(RuntimeError):
+    """The run directory was not cleaned, or not completely (D-167).
+
+    Carries no path: ``str(self)`` is always exactly ``self.code``. The
+    caller records ``batch_cleanup_failed``; the publish itself stands.
+    """
+
+    code = "batch_cleanup_failed"
+
+    def __init__(self) -> None:
+        super().__init__(self.code)
+
+
+def _tree_bytes(path: Path) -> int:
+    """Summed ``lstat`` sizes of ``path`` and everything under it.
+
+    Never follows a symlink: a link counts as the link itself. An entry that
+    cannot be read is left out of the total.
+    """
+
+    total = 0
+    pending = [os.fspath(path)]
+    while pending:
+        current = pending.pop()
+        try:
+            info = os.lstat(current)
+        except OSError:
+            continue
+        total += info.st_size
+        if stat.S_ISDIR(info.st_mode):
+            try:
+                with os.scandir(current) as entries:
+                    pending.extend(entry.path for entry in entries)
+            except OSError:
+                continue
+    return total
+
+
+def clean_run_directory(run_root: Path, order_id: str, run_timestamp: str) -> int:
+    """Delete the unpacked delivery from one published run directory (D-167).
+
+    Removes every top-level entry of ``run_root/order_id/run_timestamp``
+    except ``KEEP_NAMES`` and ``db_load_*.stderr``, and returns the bytes
+    freed (summed ``lstat`` sizes of everything removed, directories
+    included).
+
+    Refuses with ``CleanupRefused`` before deleting anything when the order
+    ID or timestamp is malformed (checked before any filesystem call), or
+    when the order directory or the run directory is a symlink or not a
+    directory. Inside the run directory a symlink is unlinked as a link, so
+    its target is never touched, and each real child directory goes to
+    ``shutil.rmtree``, which is symlink-attack resistant on this platform.
+    Sibling run directories, ``.tmp-*`` directories and ``artifacts/`` are
+    never touched (BATCH-06, D-168, PROHIB-34).
+
+    A deletion error raises ``CleanupRefused`` after whatever was already
+    removed; the caller keeps the order published.
+    """
+
+    if not isinstance(order_id, str) or _ORDER_ID.fullmatch(order_id) is None:
+        raise CleanupRefused()
+    if not isinstance(run_timestamp, str) or _RUN_TS.fullmatch(run_timestamp) is None:
+        raise CleanupRefused()
+
+    try:
+        root = Path(run_root).resolve()
+    except (OSError, RuntimeError):
+        raise CleanupRefused() from None
+    order_directory = root / order_id
+    run_directory = order_directory / run_timestamp
+    if not _real_directory(order_directory) or not _real_directory(run_directory):
+        raise CleanupRefused()
+
+    freed = 0
+    try:
+        with os.scandir(run_directory) as scanned:
+            entries = list(scanned)
+        for entry in entries:
+            if _kept(entry.name):
+                continue
+            info = entry.stat(follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                size = _tree_bytes(Path(entry.path))
+                shutil.rmtree(entry.path)
+            else:
+                size = info.st_size
+                os.unlink(entry.path)
+            freed += size
+    except OSError:
+        raise CleanupRefused() from None
+    return freed
+
+
+# -- D-168: the read-only leftovers walk --------------------------------------
+
+_TEMP_PREFIX = ".tmp-"
+LEFTOVER_KINDS = ("run", "temp")
+
+
+@dataclass(frozen=True)
+class LeftoverRunDirectory:
+    """A run directory still holding more than the proof files, or a
+    ``.tmp-<ts>`` directory a failed extraction left behind (D-168)."""
+
+    order_id: str
+    run_ts: str
+    kind: str
+    byte_count: int
+
+    def __post_init__(self) -> None:
+        _require_order_id(self.order_id)
+        if not isinstance(self.run_ts, str) or _RUN_TS.fullmatch(self.run_ts) is None:
+            raise ValueError("run_ts must be a run-folder timestamp")
+        if self.kind not in LEFTOVER_KINDS:
+            raise ValueError("kind must be run or temp")
+        if (
+            isinstance(self.byte_count, bool)
+            or not isinstance(self.byte_count, int)
+            or self.byte_count < 0
+        ):
+            raise ValueError("byte_count must be a non-negative integer")
+
+
+def _holds_more_than_proof(run_directory: Path) -> bool:
+    try:
+        with os.scandir(run_directory) as entries:
+            return any(not _kept(entry.name) for entry in entries)
+    except OSError:
+        return False
+
+
+def _scan_names(directory: Path) -> list[str]:
+    try:
+        with os.scandir(directory) as entries:
+            return [entry.name for entry in entries]
+    except OSError:
+        return []
+
+
+def leftover_run_directories(run_root: Path) -> tuple[LeftoverRunDirectory, ...]:
+    """Every leftover under ``run_root``, sorted, for the report (D-168).
+
+    One entry per run directory that still holds anything outside the keep
+    list (kind ``run``) and per ``.tmp-<ts>`` directory (kind ``temp``),
+    with the directory's ``lstat``-walked size. Cleaned run directories, the
+    ``.batch.lock`` file and anything that is not an order directory are
+    skipped. Read-only, and never follows a symlink: a symlinked order or run
+    directory is skipped, and a link inside a run counts as the link.
+    """
+
+    root = Path(run_root)
+    found: list[LeftoverRunDirectory] = []
+    for order_id in _scan_names(root):
+        order_directory = root / order_id
+        if _ORDER_ID.fullmatch(order_id) is None or not _real_directory(order_directory):
+            continue
+        for name in _scan_names(order_directory):
+            directory = order_directory / name
+            if _RUN_TS.fullmatch(name) is not None:
+                kind, run_ts = "run", name
+            elif name.startswith(_TEMP_PREFIX) and _RUN_TS.fullmatch(
+                name[len(_TEMP_PREFIX):]
+            ) is not None:
+                kind, run_ts = "temp", name[len(_TEMP_PREFIX):]
+            else:
+                continue
+            if not _real_directory(directory):
+                continue
+            if kind == "run" and not _holds_more_than_proof(directory):
+                continue
+            found.append(
+                LeftoverRunDirectory(
+                    order_id=order_id,
+                    run_ts=run_ts,
+                    kind=kind,
+                    byte_count=_tree_bytes(directory),
+                )
+            )
+    return tuple(sorted(found, key=lambda item: (item.order_id, item.run_ts, item.kind)))

@@ -505,5 +505,311 @@ class RecognitionFailureTest(_DiscoveredRuns, unittest.TestCase):
             self.recognise(owners=self.owners_returning(KeyboardInterrupt()))
 
 
+
+# -- D-167 cleanup and D-168 leftovers ----------------------------------------
+
+RUN_TS = "20261108T225016Z"
+STDERR_LOG = "db_load_vmadd_address_20261108t225016z.stderr"
+PROOF_NAMES = {"manifest.json", "manifest.json.sha256", "summary.json"}
+
+
+def _write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+
+
+def _build_published_run(run_directory: Path) -> None:
+    """A run folder shaped like the measured OK0VUZ run (RESEARCH Pattern 10)."""
+
+    gdb = run_directory / "gda2020_vicgrid" / "VICMAP_ADDRESS.gdb"
+    _write(gdb / "a00000001.gdbtable", b"t" * 5000)
+    _write(gdb / "a00000001.gdbtablx", b"x" * 700)
+    _write(gdb / "a00000009.spx", b"s" * 1234)
+    _write(gdb / "nested" / "deeper" / "timestamps", b"n" * 17)
+    _write(run_directory / "Creative Commons Licence.html", b"<html>licence</html>")
+    _write(
+        run_directory / "VICMAP_ADDRESS_6b1f0c2e-1d1b-4a6e-9a3c-2a8d1d0f2e11.pdf",
+        b"%PDF" + b"p" * 900,
+    )
+    _write(run_directory / "manifest.json", b'{"manifest":true}\n')
+    _write(run_directory / "manifest.json.sha256", b"a" * 64 + b"\n")
+    _write(run_directory / "summary.json", b'{"summary":true}\n')
+    _write(run_directory / STDERR_LOG, b"")
+
+
+def _oracle_bytes(path: Path) -> int:
+    """Independent of the code: ``os.walk`` without following links."""
+
+    total = os.lstat(path).st_size
+    if os.path.islink(path) or not os.path.isdir(path):
+        return total
+    for directory, directories, files in os.walk(path, followlinks=False):
+        for name in directories + files:
+            total += os.lstat(os.path.join(directory, name)).st_size
+    return total
+
+
+class CleanupTest(unittest.TestCase):
+    def setUp(self):
+        self.scratch = Path(tempfile.mkdtemp(prefix="batch-cleanup-"))
+        self.addCleanup(shutil.rmtree, self.scratch, ignore_errors=True)
+        self.run_root = self.scratch / "runs"
+        self.order_root = self.run_root / "OK0VUZ"
+        self.run_directory = self.order_root / RUN_TS
+        _build_published_run(self.run_directory)
+        self.outside = self.scratch / "outside"
+        self.sentinel = self.outside / "sentinel"
+        _write(self.sentinel / "keep-me.txt", b"sentinel bytes")
+
+    def clean(self, order_id="OK0VUZ", run_timestamp=RUN_TS):
+        from vicmap_acquire import batch_local
+
+        return batch_local.clean_run_directory(self.run_root, order_id, run_timestamp)
+
+    def removable_bytes(self) -> int:
+        return sum(
+            _oracle_bytes(self.run_directory / name)
+            for name in os.listdir(self.run_directory)
+            if name not in PROOF_NAMES and not (
+                name.startswith("db_load_") and name.endswith(".stderr")
+            )
+        )
+
+    def assertRefused(self, **kwargs):
+        from vicmap_acquire import batch_local
+
+        before = _tree_state(self.scratch)
+        with self.assertRaises(batch_local.CleanupRefused) as caught:
+            self.clean(**kwargs)
+        self.assertEqual("batch_cleanup_failed", caught.exception.code)
+        self.assertEqual("batch_cleanup_failed", str(caught.exception))
+        self.assertEqual(before, _tree_state(self.scratch))
+
+    def test_published_run_keeps_only_proof_files_and_load_log(self):
+        proof_before = {
+            name: (self.run_directory / name).read_bytes()
+            for name in PROOF_NAMES | {STDERR_LOG}
+        }
+        expected = self.removable_bytes()
+        self.assertGreater(expected, 7000)
+
+        freed = self.clean()
+
+        self.assertEqual(expected, freed)
+        self.assertEqual(PROOF_NAMES | {STDERR_LOG}, set(os.listdir(self.run_directory)))
+        for name, data in proof_before.items():
+            self.assertEqual(data, (self.run_directory / name).read_bytes())
+
+    def test_cleaning_twice_frees_nothing_more(self):
+        self.clean()
+        self.assertEqual(0, self.clean())
+
+    def test_keep_names_are_exactly_the_three_proof_files(self):
+        from vicmap_acquire import batch_local
+
+        self.assertEqual(frozenset(PROOF_NAMES), batch_local.KEEP_NAMES)
+
+    def test_inner_symlink_to_outside_directory_is_unlinked_not_followed(self):
+        os.symlink(self.sentinel, self.run_directory / "evil-dir-link")
+        nested = self.run_directory / "gda2020_vicgrid" / "VICMAP_ADDRESS.gdb"
+        os.symlink(self.sentinel, nested / "nested-evil-link")
+        expected = self.removable_bytes()
+        sentinel_before = _tree_state(self.outside)
+
+        self.assertEqual(expected, self.clean())
+
+        self.assertFalse(os.path.lexists(self.run_directory / "evil-dir-link"))
+        self.assertEqual(sentinel_before, _tree_state(self.outside))
+        self.assertEqual(b"sentinel bytes", (self.sentinel / "keep-me.txt").read_bytes())
+
+    def test_inner_symlink_to_outside_file_is_unlinked_not_followed(self):
+        target = self.sentinel / "keep-me.txt"
+        os.symlink(target, self.run_directory / "evil-file-link")
+        self.clean()
+        self.assertFalse(os.path.lexists(self.run_directory / "evil-file-link"))
+        self.assertEqual(b"sentinel bytes", target.read_bytes())
+
+    def test_run_directory_that_is_a_symlink_is_refused(self):
+        real = self.outside / "real-run"
+        self.run_directory.rename(real)
+        os.symlink(real, self.run_directory)
+        self.assertRefused()
+        self.assertTrue((real / "gda2020_vicgrid").is_dir())
+
+    def test_order_directory_that_is_a_symlink_is_refused(self):
+        real = self.outside / "real-order"
+        self.order_root.rename(real)
+        os.symlink(real, self.order_root)
+        self.assertRefused()
+        self.assertTrue((real / RUN_TS / "gda2020_vicgrid").is_dir())
+
+    def test_run_directory_missing_or_not_a_directory_is_refused(self):
+        self.assertRefused(run_timestamp="20261109T000000Z")
+        _write(self.order_root / "20261110T000000Z", b"a file")
+        self.assertRefused(run_timestamp="20261110T000000Z")
+        self.assertRefused(order_id="NOSUCH1")
+
+    def test_malformed_names_are_refused_before_any_filesystem_call(self):
+        from unittest import mock
+
+        from vicmap_acquire import batch_local
+
+        cases = [
+            ("OK0VUZ", "../x"),
+            ("OK0VUZ", "20261108T225016"),
+            ("OK0VUZ", "20261108T225016Z/.."),
+            ("OK0VUZ", "../" + RUN_TS),
+            ("OK0VUZ", ".tmp-" + RUN_TS),
+            ("OK0VUZ", ""),
+            ("OK0VUZ", None),
+            ("OK0/VUZ", RUN_TS),
+            ("..", RUN_TS),
+            ("../OK0VUZ", RUN_TS),
+            ("OK0VUZ/..", RUN_TS),
+            ("", RUN_TS),
+            (None, RUN_TS),
+        ]
+        before = _tree_state(self.scratch)
+        for order_id, run_timestamp in cases:
+            with self.subTest(order_id=order_id, run_timestamp=run_timestamp):
+                with mock.patch.object(
+                    batch_local.os, "lstat", side_effect=AssertionError("lstat called")
+                ), mock.patch.object(
+                    batch_local.os, "scandir", side_effect=AssertionError("scandir called")
+                ), self.assertRaises(batch_local.CleanupRefused):
+                    self.clean(order_id=order_id, run_timestamp=run_timestamp)
+        self.assertEqual(before, _tree_state(self.scratch))
+
+    def test_siblings_temp_directories_and_artifacts_are_untouched(self):
+        sibling = self.order_root / "20261101T000000Z"
+        _build_published_run(sibling)
+        temp = self.order_root / f".tmp-{RUN_TS}"
+        _write(temp / "partial.gdbtable", b"partial")
+        other_order = self.run_root / "OTHER1" / RUN_TS
+        _build_published_run(other_order)
+        artifacts = self.scratch / "artifacts"
+        _write(artifacts / "Order_OK0VUZ.zip", b"zip bytes")
+        _write(artifacts / "Order_OK0VUZ.zip.provenance.json", b"{}")
+        untouched = [sibling, temp, other_order, artifacts]
+        before = {str(path): _tree_state(path) for path in untouched}
+
+        self.clean()
+
+        self.assertEqual(before, {str(path): _tree_state(path) for path in untouched})
+
+    def test_deletion_error_is_reported_as_cleanup_failure(self):
+        from unittest import mock
+
+        from vicmap_acquire import batch_local
+
+        for name in ("rmtree", "unlink"):
+            with self.subTest(failing=name):
+                target = batch_local.shutil if name == "rmtree" else batch_local.os
+                with mock.patch.object(
+                    target, name, side_effect=PermissionError(13, "denied", "/secret/path")
+                ), self.assertRaises(batch_local.CleanupRefused) as caught:
+                    self.clean()
+                self.assertNotIn("/secret/path", str(caught.exception))
+                self.assertIsNone(caught.exception.__cause__)
+        self.assertTrue((self.run_directory / "manifest.json").exists())
+
+
+class LeftoversTest(unittest.TestCase):
+    def setUp(self):
+        self.scratch = Path(tempfile.mkdtemp(prefix="batch-leftovers-"))
+        self.addCleanup(shutil.rmtree, self.scratch, ignore_errors=True)
+        self.run_root = self.scratch / "runs"
+        outside = self.scratch / "outside"
+        _write(outside / "big" / "payload.bin", b"b" * 50_000)
+
+        aaa = self.run_root / "AAA111"
+        # A cleaned run: proof files and its load log only.
+        self.cleaned = aaa / "20261101T000000Z"
+        for name in PROOF_NAMES | {STDERR_LOG}:
+            _write(self.cleaned / name, b"proof")
+        # An uncleaned failed run: the unpacked tree, no summary.json.
+        self.failed = aaa / "20261102T000000Z"
+        _build_published_run(self.failed)
+        (self.failed / "summary.json").unlink()
+        # A failed extraction's temp directory.
+        self.temp = aaa / ".tmp-20261103T000000Z"
+        _write(self.temp / "half.gdbtable", b"h" * 300)
+        # An empty run directory holds nothing outside the keep list.
+        (aaa / "20261105T000000Z").mkdir()
+        # Shapes that are never leftovers.
+        _write(aaa / "notes.txt", b"note")
+        os.symlink(self.failed, aaa / "20261106T000000Z")
+        _write(aaa / ".tmp-not-a-timestamp" / "x", b"x")
+        _write(aaa / "not-a-run" / "x", b"x")
+
+        # A run with a link to a large outside tree: counts the link only.
+        self.linked = self.run_root / "BBB222" / "20261104T000000Z"
+        _build_published_run(self.linked)
+        os.symlink(outside / "big", self.linked / "big-link")
+
+        _write(self.run_root / ".batch.lock", b"")
+        _write(self.run_root / "stray.txt", b"stray")
+        _write(self.run_root / "not-an-order!" / RUN_TS / "x.bin", b"x")
+        hidden = outside / "CCC333" / RUN_TS
+        _build_published_run(hidden)
+        os.symlink(outside / "CCC333", self.run_root / "CCC333")
+
+    def test_lists_uncleaned_runs_and_temp_directories_with_sizes(self):
+        from vicmap_acquire import batch_local
+
+        before = _tree_state(self.scratch)
+
+        found = batch_local.leftover_run_directories(self.run_root)
+
+        self.assertEqual(
+            (
+                batch_local.LeftoverRunDirectory(
+                    "AAA111", "20261102T000000Z", "run", _oracle_bytes(self.failed)
+                ),
+                batch_local.LeftoverRunDirectory(
+                    "AAA111", "20261103T000000Z", "temp", _oracle_bytes(self.temp)
+                ),
+                batch_local.LeftoverRunDirectory(
+                    "BBB222", "20261104T000000Z", "run", _oracle_bytes(self.linked)
+                ),
+            ),
+            found,
+        )
+        self.assertLess(found[2].byte_count, 50_000)
+        self.assertEqual(before, _tree_state(self.scratch))
+
+    def test_a_cleaned_run_is_no_longer_listed(self):
+        from vicmap_acquire import batch_local
+
+        batch_local.clean_run_directory(self.run_root, "AAA111", "20261102T000000Z")
+        listed = [
+            (item.order_id, item.run_ts, item.kind)
+            for item in batch_local.leftover_run_directories(self.run_root)
+        ]
+        self.assertEqual(
+            [("AAA111", "20261103T000000Z", "temp"), ("BBB222", "20261104T000000Z", "run")],
+            listed,
+        )
+
+    def test_missing_run_root_lists_nothing(self):
+        from vicmap_acquire import batch_local
+
+        self.assertEqual((), batch_local.leftover_run_directories(self.scratch / "absent"))
+
+    def test_walk_is_read_only(self):
+        from unittest import mock
+
+        from vicmap_acquire import batch_local
+
+        refuse = AssertionError("write attempted")
+        with mock.patch.object(batch_local.shutil, "rmtree", side_effect=refuse), \
+                mock.patch.object(batch_local.os, "unlink", side_effect=refuse), \
+                mock.patch.object(os, "rename", side_effect=refuse), \
+                mock.patch.object(os, "mkdir", side_effect=refuse), \
+                mock.patch.object(os, "rmdir", side_effect=refuse):
+            found = batch_local.leftover_run_directories(self.run_root)
+        self.assertEqual(3, len(found))
+
+
 if __name__ == "__main__":
     unittest.main()
