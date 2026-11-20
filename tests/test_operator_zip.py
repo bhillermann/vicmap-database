@@ -22,7 +22,9 @@ import dataclasses
 import errno
 import fnmatch
 import hashlib
+import inspect
 import os
+import stat
 import subprocess
 import tempfile
 import threading
@@ -1735,6 +1737,224 @@ class VerifiedMoveFailureTest(_DropHarness):
         self.assertLess(kinds.index("sidecar"), kinds.index("unlink-drop"))
         self.assertEqual(("link", ZIP_NAME), calls[kinds.index("link")])
         self.assertFalse(os.path.lexists(self.drop_path))
+
+
+def _listing(root: Path) -> dict[str, tuple]:
+    """{relative path: (kind, size, mtime_ns, sha256 or link target)} via lstat."""
+
+    listing: dict[str, tuple] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            path = Path(dirpath, name)
+            info = os.lstat(path)
+            if stat.S_ISLNK(info.st_mode):
+                detail = os.readlink(path)
+            elif stat.S_ISREG(info.st_mode):
+                detail = _sha256_bytes(path.read_bytes())
+            else:
+                detail = "dir"
+            listing[path.relative_to(root).as_posix()] = (
+                stat.S_IFMT(info.st_mode),
+                info.st_size,
+                info.st_mtime_ns,
+                detail,
+            )
+    return listing
+
+
+class PlanDropFolderTest(_DropHarness):
+    """D-157: the dry run's read-only view equals what the real run would do."""
+
+    def _mixed_inventory(self) -> InventoryResult:
+        merged = _merged_result(ORDER_ID, "TRC002")
+        expired, downloadable = merged.orders
+        downloadable = dataclasses.replace(downloadable, status=OrderStatus.DOWNLOADABLE)
+        return dataclasses.replace(merged, orders=(expired, downloadable))
+
+    def _populate(self, drop_dir: Path) -> None:
+        fixture = FIXTURE_ARCHIVE.read_bytes()
+        (drop_dir / ZIP_NAME).write_bytes(fixture)  # expired: accepted
+        (drop_dir / "Order_TRC002.zip").write_bytes(fixture)  # downloadable: refused
+        (drop_dir / "Order_TRC001 (1).zip").write_bytes(fixture)  # junk name: ignored
+        (drop_dir / "Order_TRC003.zip").write_bytes(b"plain text, not a zip\n")
+        _write_zip(drop_dir / "Order_TRC004.zip", [("zeros.bin", bytes(1024 * 1024))])
+        (drop_dir / "Order_TRC005.zip").symlink_to(FIXTURE_ARCHIVE)  # ignored
+        (drop_dir / "Order_TRC006.zip").mkdir()  # a directory: ignored
+
+    def _comparable(self, result) -> tuple:
+        if isinstance(result, operator_zip.ZipIgnored):
+            return ("ignored", result.reason, result.name)
+        if isinstance(result, ZipRefused):
+            return ("refused", result.reason, result.order_id)
+        if isinstance(result, ZipIngested):
+            return (
+                "accepted",
+                result.order_id,
+                result.sha256,
+                result.byte_count,
+                result.message_fingerprint,
+            )
+        self.assertIsInstance(result, operator_zip.PlannedDropZip)
+        return (
+            "accepted",
+            result.order_id,
+            result.sha256,
+            result.byte_count,
+            result.message_fingerprint,
+        )
+
+    def test_plan_matches_the_real_run_and_touches_nothing(self):
+        inventory = self._mixed_inventory()
+        self._populate(self.drop_dir)
+        # An older pair for the accepted order: the real run archives it.
+        (self.artifacts / ZIP_NAME).write_bytes(OLD_ZIP_BYTES)
+        (self.artifacts / SIDECAR_NAME).write_bytes(OLD_SIDECAR_BYTES)
+        drop_before = _listing(self.drop_dir)
+        artifacts_before = _listing(self.artifacts)
+
+        forbidden = {}
+        for name in ("unlink", "rename", "replace", "link", "mkdir", "rmdir", "remove"):
+            forbidden[name] = mock.patch.object(
+                os, name, side_effect=AssertionError(f"os.{name} called")
+            )
+        forbidden["mkstemp"] = mock.patch.object(
+            tempfile, "mkstemp", side_effect=AssertionError("mkstemp called")
+        )
+        for patcher in forbidden.values():
+            patcher.start()
+        try:
+            plan = operator_zip.plan_drop_folder(
+                self.drop_dir, inventory=inventory, policy=self.policy
+            )
+        finally:
+            for patcher in forbidden.values():
+                patcher.stop()
+
+        self.assertEqual(drop_before, _listing(self.drop_dir))
+        self.assertEqual(artifacts_before, _listing(self.artifacts))
+        self.assertEqual([], [p.name for p in self.artifacts.glob("superseded-*")])
+
+        # The accepted entry's identity, by an independent measurement.
+        planned = [r for r in plan.results if isinstance(r, operator_zip.PlannedDropZip)]
+        self.assertEqual(1, len(planned))
+        accepted_path = self.drop_dir / ZIP_NAME
+        self.assertEqual(
+            operator_zip.PlannedDropZip(
+                order_id=ORDER_ID,
+                sha256=_sha256_bytes(accepted_path.read_bytes()),
+                byte_count=os.stat(accepted_path).st_size,
+                message_fingerprint=hashlib.sha256(b"graph-id-TRC001").hexdigest()[:16],
+            ),
+            planned[0],
+        )
+
+        # The real run on a byte-identical copy of the folder, same scan.
+        twin_root = self.root / "twin"
+        twin_root.mkdir()
+        twin_policy = _policy(twin_root)
+        twin_policy.artifacts_dir.mkdir()
+        (twin_policy.artifacts_dir / ZIP_NAME).write_bytes(OLD_ZIP_BYTES)
+        (twin_policy.artifacts_dir / SIDECAR_NAME).write_bytes(OLD_SIDECAR_BYTES)
+        twin_drop = twin_root / "drop"
+        twin_drop.mkdir()
+        self._populate(twin_drop)
+        scans = []
+        outcome = operator_zip.process_drop_folder(
+            twin_drop,
+            inventory_source=lambda: scans.append(1) or inventory,
+            policy=twin_policy,
+            clock=_fixed_clock(),
+        )
+        self.assertEqual(1, len(scans))
+
+        self.assertEqual(
+            [self._comparable(r) for r in outcome.results],
+            [self._comparable(r) for r in plan.results],
+        )
+        self.assertEqual(
+            [
+                ("refused", ReasonCode.ZIP_ORDER_DOWNLOADABLE, "TRC002"),
+                ("refused", ReasonCode.ZIP_NOT_A_ZIP, "TRC003"),
+                ("refused", ReasonCode.ZIP_EXCEEDS_CEILINGS, "TRC004"),
+            ],
+            [self._comparable(r) for r in plan.results if isinstance(r, ZipRefused)],
+        )
+        self.assertEqual(
+            (1, 3, 3), (plan.accepted_count, plan.refused_count, plan.ignored_count)
+        )
+        self.assertEqual(
+            (outcome.accepted_count, outcome.refused_count, outcome.ignored_count),
+            (plan.accepted_count, plan.refused_count, plan.ignored_count),
+        )
+
+    def test_planner_takes_a_scan_result_never_a_scan(self):
+        self.assertEqual(
+            ["drop_dir", "inventory", "policy"],
+            list(inspect.signature(operator_zip.plan_drop_folder).parameters),
+        )
+        self._drop(ZIP_NAME)
+        plan = operator_zip.plan_drop_folder(
+            self.drop_dir, inventory=self.inventory, policy=self.policy
+        )
+        self.assertEqual(0, self.scans)
+        self.assertEqual(1, plan.accepted_count)
+        self.assertTrue((self.drop_dir / ZIP_NAME).is_file())
+        self.assertEqual({}, _snapshot(self.artifacts))
+
+    def test_an_empty_drop_folder_plans_nothing(self):
+        plan = operator_zip.plan_drop_folder(
+            self.drop_dir, inventory=self.inventory, policy=self.policy
+        )
+        self.assertEqual((), plan.results)
+        self.assertEqual((0, 0, 0), (plan.accepted_count, plan.refused_count, plan.ignored_count))
+
+    def _assert_same_run_failure(self, drop_dir: Path) -> None:
+        with self.assertRaises(operator_zip.OperatorZipRunFailure) as real:
+            self._process(drop_dir)
+        with self.assertRaises(operator_zip.OperatorZipRunFailure) as planned:
+            operator_zip.plan_drop_folder(
+                drop_dir, inventory=self.inventory, policy=self.policy
+            )
+        self.assertIs(real.exception.reason, planned.exception.reason)
+        self.assertEqual(0, self.scans)
+
+    def test_bad_drop_dirs_fail_the_same_way(self):
+        regular = self.root / "regular"
+        regular.write_bytes(b"x")
+        real = self.root / "real-drop"
+        real.mkdir()
+        link = self.root / "linked-drop"
+        link.symlink_to(real, target_is_directory=True)
+        cases = {
+            "artifacts": self.artifacts,
+            "parent_of_artifacts": self.root,
+            "relative": Path("relative-drop"),
+            "absent": self.root / "absent",
+            "regular_file": regular,
+            "symlink": link,
+        }
+        for label, drop_dir in cases.items():
+            with self.subTest(case=label):
+                self._assert_same_run_failure(drop_dir)
+
+    def test_an_unlistable_drop_dir_fails_the_same_way(self):
+        with mock.patch(
+            "vicmap_acquire.operator_zip.os.scandir",
+            side_effect=PermissionError("injected"),
+        ):
+            self._assert_same_run_failure(self.drop_dir)
+
+    def test_an_unwritable_drop_dir_fails_the_same_way(self):
+        real_access = os.access
+        drop_dir = self.drop_dir
+
+        def access(path, mode, *args, **kwargs):
+            if Path(path) == drop_dir and mode & os.W_OK:
+                return False
+            return real_access(path, mode, *args, **kwargs)
+
+        with mock.patch("vicmap_acquire.operator_zip.os.access", side_effect=access):
+            self._assert_same_run_failure(self.drop_dir)
 
 
 if __name__ == "__main__":

@@ -1019,3 +1019,117 @@ def _ingest_drop_file(
             removed = False
         result = dataclasses.replace(result, drop_file_removed=removed)
     return result
+
+
+# ------------------------------------------------------------ dry run (D-157)
+
+
+@dataclass(frozen=True)
+class PlannedDropZip:
+    """D-157: a dropped zip a real run would accept, measured but not moved."""
+
+    order_id: str
+    sha256: str
+    byte_count: int
+    message_fingerprint: str
+
+
+@dataclass(frozen=True)
+class DropFolderPlan:
+    """``plan_drop_folder``'s results, in entry-name order, plus the counts."""
+
+    results: tuple
+
+    @property
+    def accepted_count(self) -> int:
+        return sum(isinstance(result, PlannedDropZip) for result in self.results)
+
+    @property
+    def refused_count(self) -> int:
+        return sum(isinstance(result, ZipRefused) for result in self.results)
+
+    @property
+    def ignored_count(self) -> int:
+        return sum(isinstance(result, ZipIgnored) for result in self.results)
+
+
+_PLAN_CHUNK_BYTES = 1024 * 1024
+
+
+def _plan_drop_file(
+    path: Path, inventory: InventoryResult, policy: ZipIntakePolicy
+) -> PlannedDropZip | ZipRefused:
+    """``_ingest_drop_file``'s preflight and decision, then a hash; no writes."""
+
+    opened = _preflight(path, policy)
+    if isinstance(opened, ZipRefused):
+        return opened
+    try:
+        existing_zip, existing_sidecar = _existing_flags(policy, opened.order_id)
+        decision = decide(
+            inventory.orders,
+            filename=path.name,
+            requested_order_id=None,
+            existing_zip=existing_zip,
+            existing_sidecar=existing_sidecar,
+        )
+        if isinstance(decision, ZipRefuse):
+            return ZipRefused(decision.reason, decision.order_id)
+        digest = hashlib.sha256()
+        byte_count = 0
+        try:
+            opened.stream.seek(0)
+            while True:
+                chunk = opened.stream.read(_PLAN_CHUNK_BYTES)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                byte_count += len(chunk)
+        except OSError:
+            return ZipRefused(ReasonCode.ZIP_SOURCE_INVALID, decision.order_id)
+        return PlannedDropZip(
+            order_id=decision.order_id,
+            sha256=digest.hexdigest(),
+            byte_count=byte_count,
+            message_fingerprint=fingerprint(
+                decision.ready_message.graph_message_id, policy.fingerprint_hex_chars
+            ),
+        )
+    finally:
+        opened.close()
+
+
+def plan_drop_folder(
+    drop_dir: Path, *, inventory: InventoryResult, policy: ZipIntakePolicy
+) -> DropFolderPlan:
+    """D-157: what ``process_drop_folder`` would do, without doing any of it.
+
+    The same drop-dir checks, the same entries in name order, the same
+    ignore rules, preflight and decision against the scan the caller
+    already holds (it never calls a scan). A file that would be accepted
+    is hashed through its already-open handle. It copies, moves, deletes
+    and creates nothing, in the drop folder or in ``artifacts/``. A file
+    ``process_drop_folder`` would accept can still be refused there by a
+    later copy, stability or archive check; the plan cannot foresee those.
+    """
+
+    _check_drop_dir(drop_dir, policy)
+    try:
+        with os.scandir(drop_dir) as listing:
+            entries = sorted(listing, key=lambda entry: entry.name)
+    except OSError:
+        raise OperatorZipRunFailure(ReasonCode.ZIP_DROP_DIR_UNREADABLE) from None
+
+    results: list[object] = []
+    for entry in entries:
+        ignored = _classify(entry)
+        if ignored is not None:
+            results.append(ignored)
+            continue
+        try:
+            results.append(_plan_drop_file(drop_dir / entry.name, inventory, policy))
+        except Exception:
+            results.append(
+                ZipRefused(ReasonCode.INTERNAL_FAILURE, parse_zip_filename(entry.name))
+            )
+    return DropFolderPlan(tuple(results))
