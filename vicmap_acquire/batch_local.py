@@ -400,3 +400,52 @@ def leftover_run_directories(run_root: Path) -> tuple[LeftoverRunDirectory, ...]
                 )
             )
     return tuple(sorted(found, key=lambda item: (item.order_id, item.run_ts, item.kind)))
+
+
+# -- D-165, D-166: free-space checks -------------------------------------------
+
+
+def _positive_integer(value: object, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive integer")
+    return value
+
+
+def _nearest_existing(path: Path) -> Path:
+    """``path`` itself or its nearest ancestor that exists (lstat)."""
+
+    current = Path(os.path.abspath(path))
+    while not os.path.lexists(current) and current.parent != current:
+        current = current.parent
+    return current
+
+
+def free_bytes(path: Path, *, disk_usage=shutil.disk_usage) -> int:
+    """Free bytes on the filesystem that holds ``path``, or would hold it.
+
+    A path that does not exist yet (``artifacts/`` or ``runs/`` before the
+    first run) is measured at its nearest existing ancestor.
+    """
+
+    return disk_usage(_nearest_existing(Path(path))).free
+
+
+def download_space_ok(path: Path, max_bytes: int, *, disk_usage=shutil.disk_usage) -> bool:
+    """D-166 check 1: before a download, free space where the zip lands must
+    be at least ``[download] max_bytes``. Equal passes."""
+
+    required = _positive_integer(max_bytes, "max_bytes")
+    return free_bytes(path, disk_usage=disk_usage) >= required
+
+
+def unpack_space_ok(
+    run_root: Path, byte_count: int, multiple: int, *, disk_usage=shutil.disk_usage
+) -> bool:
+    """D-165/D-166 check 2: before unpacking, free space on the filesystem
+    holding ``runs/`` must be at least ``multiple`` times the zip's real size
+    (OK0VUZ unpacked to 4.18 times its zip). Equal passes."""
+
+    required = _positive_integer(byte_count, "byte_count") * _positive_integer(
+        multiple, "multiple"
+    )
+    return free_bytes(run_root, disk_usage=disk_usage) >= required

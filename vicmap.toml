@@ -80,3 +80,13 @@ report_dir = "reports"
 # zip_drop_dir_not_configured until it is added. D-136: each successfully
 # ingested file is removed from the folder once its artifact and provenance
 # sidecar are committed; anything refused or ignored is left in place.
+
+# D-165: before unpacking a zip, the batch needs free space on the filesystem
+# holding runs/ of at least free_space_multiple times the zip's real size.
+# OK0VUZ measured 4.18 times (a 234 MB zip unpacked to 977 MB), so 5 leaves
+# about 17 percent headroom; the [extraction] ceilings still bound a lying
+# archive. D-166: before a download the batch also needs [download] max_bytes
+# free where the zip lands. An order without enough space is skipped with a
+# recorded reason and keeps its zip.
+[batch]
+free_space_multiple = 5

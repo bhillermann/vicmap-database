@@ -811,5 +811,120 @@ class LeftoversTest(unittest.TestCase):
         self.assertEqual(3, len(found))
 
 
+
+# -- D-165, D-166 free-space checks -------------------------------------------
+
+
+class _FakeUsage:
+    """An injected ``disk_usage``: fixed ``free``, records the paths asked."""
+
+    def __init__(self, free: int):
+        self.free = free
+        self.paths: list[Path] = []
+
+    def __call__(self, path):
+        import collections
+
+        self.paths.append(Path(path))
+        return collections.namedtuple("usage", "total used free")(10**15, 0, self.free)
+
+
+class DiskCheckTest(unittest.TestCase):
+    MAX_BYTES = 10_737_418_240
+    ZIP_BYTES = 233_740_027
+    MULTIPLE = 5
+
+    def setUp(self):
+        self.scratch = Path(tempfile.mkdtemp(prefix="batch-disk-"))
+        self.addCleanup(shutil.rmtree, self.scratch, ignore_errors=True)
+        self.artifacts = self.scratch / "artifacts"
+        self.artifacts.mkdir()
+        self.run_root = self.scratch / "runs"
+        self.run_root.mkdir()
+
+    def test_download_check_boundary_is_inclusive(self):
+        from vicmap_acquire import batch_local
+
+        for free, expected in (
+            (self.MAX_BYTES - 1, False),
+            (self.MAX_BYTES, True),
+            (self.MAX_BYTES + 1, True),
+        ):
+            with self.subTest(free=free):
+                usage = _FakeUsage(free)
+                self.assertIs(
+                    expected,
+                    batch_local.download_space_ok(
+                        self.artifacts, self.MAX_BYTES, disk_usage=usage
+                    ),
+                )
+                self.assertEqual([self.artifacts], usage.paths)
+
+    def test_unpack_check_uses_multiple_times_real_size_inclusive(self):
+        from vicmap_acquire import batch_local
+
+        required = self.ZIP_BYTES * self.MULTIPLE
+        self.assertEqual(1_168_700_135, required)
+        for free, expected in (
+            (required - 1, False),
+            (required, True),
+            (required + 1, True),
+            (self.ZIP_BYTES * 4, False),
+        ):
+            with self.subTest(free=free):
+                usage = _FakeUsage(free)
+                self.assertIs(
+                    expected,
+                    batch_local.unpack_space_ok(
+                        self.run_root, self.ZIP_BYTES, self.MULTIPLE, disk_usage=usage
+                    ),
+                )
+                self.assertEqual([self.run_root], usage.paths)
+
+    def test_missing_path_is_measured_at_nearest_existing_ancestor(self):
+        from vicmap_acquire import batch_local
+
+        not_yet = self.scratch / "later" / "runs"
+        usage = _FakeUsage(10**12)
+        self.assertTrue(batch_local.unpack_space_ok(not_yet, 10, 5, disk_usage=usage))
+        self.assertEqual([self.scratch], usage.paths)
+
+        usage = _FakeUsage(10**12)
+        self.assertEqual(10**12, batch_local.free_bytes(not_yet, disk_usage=usage))
+        self.assertEqual([self.scratch], usage.paths)
+
+    def test_dangling_symlink_counts_as_existing(self):
+        from vicmap_acquire import batch_local
+
+        link = self.scratch / "dangling"
+        os.symlink(self.scratch / "nowhere", link)
+        usage = _FakeUsage(1)
+        batch_local.free_bytes(link / "child", disk_usage=usage)
+        self.assertEqual([link], usage.paths)
+
+    def test_real_disk_usage_is_the_default(self):
+        from vicmap_acquire import batch_local
+
+        self.assertEqual(
+            shutil.disk_usage(self.run_root).free > 0,
+            batch_local.free_bytes(self.run_root) > 0,
+        )
+        self.assertTrue(batch_local.download_space_ok(self.artifacts, 1))
+
+    def test_non_positive_or_bool_sizes_are_caller_errors(self):
+        from vicmap_acquire import batch_local
+
+        usage = _FakeUsage(10**15)
+        for bad in (0, -1, True, False, 1.5, "5", None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    batch_local.download_space_ok(self.artifacts, bad, disk_usage=usage)
+                with self.assertRaises(ValueError):
+                    batch_local.unpack_space_ok(self.run_root, bad, 5, disk_usage=usage)
+                with self.assertRaises(ValueError):
+                    batch_local.unpack_space_ok(self.run_root, 10, bad, disk_usage=usage)
+        self.assertEqual([], usage.paths)
+
+
 if __name__ == "__main__":
     unittest.main()

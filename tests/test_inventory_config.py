@@ -499,10 +499,116 @@ class OperatorZipsConfigTest(_ConfigCase):
             self.assertTrue(line.startswith("#"), line)
         self.assertNotIn("[operator_zips]", SHIPPED)
         self.assertEqual(
-            ["database", "discovery", "download", "extraction", "inventory", "mailbox"],
+            ["batch", "database", "discovery", "download", "extraction", "inventory", "mailbox"],
             sorted(tomllib.loads(SHIPPED)),
         )
         self.assertNotIn("drop_dir =", SHIPPED)
+
+
+
+_BATCH_LINE = "free_space_multiple = 5"
+
+
+def _without_batch_block(text: str) -> str:
+    """``text`` minus the shipped ``[batch]`` table (it is the last one)."""
+
+    if text.count("[batch]") != 1 or text.count(_BATCH_LINE) != 1:
+        raise AssertionError("[batch] must occur exactly once")
+    stripped = text.replace("[batch]\n" + _BATCH_LINE + "\n", "")
+    if "[batch]" in stripped:
+        raise AssertionError("[batch] must be the last table, holding one key")
+    return stripped
+
+
+class BatchConfigTest(_ConfigCase):
+    """D-165: the [batch] section, tolerated by every loader."""
+
+    _ALL_LOADERS = (*_V01_LOADERS, read_mailbox.load_inventory_config)
+
+    def test_shipped_file_loads_free_space_multiple_five(self):
+        self.assertEqual(
+            shared_config.BatchConfig(free_space_multiple=5),
+            shared_config.load_batch_config(REPO_ROOT / "vicmap.toml"),
+        )
+        self.assertEqual({"free_space_multiple": 5}, tomllib.loads(SHIPPED)["batch"])
+
+    def test_every_existing_loader_is_unchanged_with_and_without_the_section(self):
+        with_path = self.root / "with.toml"
+        with_path.write_text(SHIPPED, encoding="utf-8")
+        without_path = self.root / "without.toml"
+        without_path.write_text(_without_batch_block(SHIPPED), encoding="utf-8")
+        self.assertNotIn("batch", tomllib.loads(without_path.read_text(encoding="utf-8")))
+
+        for loader in self._ALL_LOADERS:
+            with self.subTest(loader=loader.__name__):
+                self.assertEqual(loader(with_path), loader(without_path))
+
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        drop = Path(outside.name).resolve() / "drop"
+        drop.mkdir()
+        zip_configs = []
+        for path in (with_path, without_path):
+            path.write_text(
+                path.read_text(encoding="utf-8").rstrip("\n")
+                + f'\n\n[operator_zips]\ndrop_dir = "{drop}"\n',
+                encoding="utf-8",
+            )
+            discovery = read_mailbox.load_discovery_config(path)
+            inventory = read_mailbox.load_inventory_config(path)
+            zip_configs.append(
+                shared_config.load_operator_zip_config(
+                    path,
+                    artifacts_dir=discovery.artifacts_dir,
+                    run_root=discovery.run_root,
+                    report_root=inventory.report_root,
+                )
+            )
+        self.assertEqual(zip_configs[0], zip_configs[1])
+
+    def test_missing_section_is_config_invalid(self):
+        self.assertConfigInvalid(shared_config.load_batch_config, _without_batch_block(SHIPPED))
+
+    def test_bad_shapes_are_config_invalid(self):
+        base = _without_batch_block(SHIPPED).rstrip("\n")
+        cases = {
+            "extra key": "\n\n[batch]\nfree_space_multiple = 5\nextra = 1\n",
+            "missing key": "\n\n[batch]\n",
+            "bool": "\n\n[batch]\nfree_space_multiple = true\n",
+            "float": "\n\n[batch]\nfree_space_multiple = 5.0\n",
+            "string": '\n\n[batch]\nfree_space_multiple = "5"\n',
+            "zero": "\n\n[batch]\nfree_space_multiple = 0\n",
+            "too large": "\n\n[batch]\nfree_space_multiple = 101\n",
+            "negative": "\n\n[batch]\nfree_space_multiple = -5\n",
+            "array": "\n\n[batch]\nfree_space_multiple = [5]\n",
+        }
+        for label, tail in cases.items():
+            with self.subTest(case=label):
+                self.assertConfigInvalid(shared_config.load_batch_config, base + tail)
+        with self.subTest(case="not a table"):
+            self.assertConfigInvalid(
+                shared_config.load_batch_config, "batch = 5\n" + base + "\n"
+            )
+
+    def test_bounds_are_inclusive(self):
+        base = _without_batch_block(SHIPPED).rstrip("\n")
+        for value in (1, 100):
+            with self.subTest(value=value):
+                path = self.write(base + f"\n\n[batch]\nfree_space_multiple = {value}\n")
+                self.assertEqual(
+                    shared_config.BatchConfig(free_space_multiple=value),
+                    shared_config.load_batch_config(path),
+                )
+
+    def test_unknown_top_level_section_is_still_rejected_by_every_loader(self):
+        text = SHIPPED + "\n[extra]\nkey = 1\n"
+        for loader in (*self._ALL_LOADERS, shared_config.load_batch_config):
+            with self.subTest(loader=loader.__name__):
+                self.assertConfigInvalid(loader, text)
+
+    def test_a_broken_shared_section_still_fails_the_batch_loader(self):
+        text = _replace_once(SHIPPED, _LOOKBACK_LINE, 'lookback_days = "15"')
+        self.assertConfigInvalid(shared_config.load_batch_config, text)
 
 
 if __name__ == "__main__":

@@ -54,8 +54,11 @@ _HOSTNAME = re.compile(
 )
 _INVENTORY_KEYS = {"expiry_margin_seconds", "link_retention_days", "report_dir"}
 # D-152: sections load_config tolerates but never reads; each has its own loader.
-_OPTIONAL_SECTIONS = frozenset({"inventory", "operator_zips"})
+_OPTIONAL_SECTIONS = frozenset({"inventory", "operator_zips", "batch"})
 _OPERATOR_ZIP_KEYS = frozenset({"drop_dir"})
+# D-165: the batch's unpack check; 1..100 is a typo guard (OK0VUZ measured 4.18).
+_BATCH_KEYS = frozenset({"free_space_multiple"})
+_FREE_SPACE_MULTIPLE_BOUNDS = (1, 100)
 # D-107: link_retention_days is bounded 1..90. The upper bound is a typo guard,
 # not a claim about the vendor's real retention (measured in Phase 9).
 _LINK_RETENTION_DAYS_BOUNDS = (1, 90)
@@ -384,9 +387,10 @@ def load_config(path: Path) -> AcquisitionConfig:
     ``extraction``, ``discovery``, ``database`` -- must be present so one
     ``vicmap.toml`` is the project's whole non-secret policy; a file missing
     the Phase 2 or Phase 3 sections fails closed rather than half-loading.
-    Two optional sections are tolerated here but never read by this
+    Three optional sections are tolerated here but never read by this
     function: ``inventory``, read only by ``load_inventory_config`` (D-99),
-    and ``operator_zips``, read only by ``load_operator_zip_config`` (D-152).
+    ``operator_zips``, read only by ``load_operator_zip_config`` (D-152), and
+    ``batch``, read only by ``load_batch_config`` (D-165).
     """
 
     try:
@@ -631,6 +635,45 @@ def load_operator_zip_config(
             report_root=report_root,
         )
         return config
+    except AcquisitionFailure:
+        raise
+    except (
+        OSError,
+        UnicodeError,
+        tomllib.TOMLDecodeError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
+        raise AcquisitionFailure("config_invalid") from None
+
+
+@dataclass(frozen=True)
+class BatchConfig:
+    """D-165: the batch's own settings."""
+
+    free_space_multiple: int
+
+
+def load_batch_config(path: Path) -> BatchConfig:
+    """Load the ``[batch]`` section the batch run reads (D-165, D-166).
+
+    Calls ``load_config`` first so the shared contract still applies. The
+    section is required here, with exactly ``free_space_multiple``: a bounded
+    integer (1 to 100) that the unpack check multiplies by the zip's real
+    size. Every shape fault is ``config_invalid``.
+    """
+
+    load_config(path)
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        section = raw["batch"]
+        if not isinstance(section, dict) or set(section) != _BATCH_KEYS:
+            raise AcquisitionFailure("config_invalid")
+        multiple = _bounded_integer(
+            section["free_space_multiple"], *_FREE_SPACE_MULTIPLE_BOUNDS
+        )
+        return BatchConfig(free_space_multiple=multiple)
     except AcquisitionFailure:
         raise
     except (
