@@ -4,18 +4,18 @@ milestone: v0.2
 milestone_name: Load All Layers
 current_phase: 9 — Batch Orchestrator
 current_phase_name: Batch Orchestrator
-current_plan: 3
+current_plan: 4
 status: executing
-stopped_at: Completed 09-02-PLAN.md
-last_updated: "2026-11-20T09:31:49.905Z"
+stopped_at: Completed 09-03-PLAN.md
+last_updated: "2026-11-20T09:55:08.652Z"
 last_activity: 2026-11-20
-last_activity_desc: Completed 09-02 (acknowledgement pre-pass and batch differential oracle)
-state_head: 6f6be7e1e0133beb0893549ae305472ee2fbe515
+last_activity_desc: Completed 09-03 (kernel-released run lock and shared stage/publish sequences)
+state_head: 1a08fd361c51f462d4cd7c2da3130222ee955f0d
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 29
-  completed_plans: 20
+  completed_plans: 21
   percent: 20
 ---
 
@@ -48,20 +48,20 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 ## Current Position
 
 Phase: 9 (Batch Orchestrator) — EXECUTING
-Current Plan: 3
+Current Plan: 4
 Total Plans in Phase: 11
-Status: Executing (2/11 plans complete; Wave 2 in progress)
-Last activity: 2026-11-20 — Completed 09-02 (apply_acknowledgements, independent oracle, 14 measured mutants)
+Status: Executing (3/11 plans complete; Wave 2 in progress)
+Last activity: 2026-11-20 — Completed 09-03 (runlock.py, D-172 lock in three CLIs, stage_run_directory/publish_run_directory, 29/30 mutants caught)
 
-Progress: [██░░░░░░░░] 2/11 Phase 9 plans; phases 1/5 ([██░░░░░░░░] 20%)
+Progress: [███░░░░░░░] 3/11 Phase 9 plans; phases 1/5 ([██░░░░░░░░] 20%)
 
 ## Session
 
-**Last session:** 2026-11-20T09:31:49.774Z
-**Stopped at:** Completed 09-02-PLAN.md
+**Last session:** 2026-11-20T09:55:08.526Z
+**Stopped at:** Completed 09-03-PLAN.md
 **Resume file:** None
 
-Next: execute 09-03 (Wave 2: stdlib file lock and extracted stage/publish run-directory steps)
+Next: execute 09-04 (Wave 2: batch_runs/run_orders ledger, advisory lock, ownership preflight; BLOCKING D-179 operator provisioning)
 
 ## Performance Metrics
 
@@ -121,6 +121,7 @@ Next: execute 09-03 (Wave 2: stdlib file lock and extracted stage/publish run-di
 | Phase 08 P05 | 4h45m | 2 tasks | 1 files |
 | Phase 09 P01 | 48h 51m (wall clock, overstated) | 3 tasks | 10 files |
 | Phase 09 P02 | 15min | 2 tasks | 3 files |
+| Phase 09 P03 | 21min | 2 tasks | 8 files |
 
 ## Decisions
 
@@ -255,6 +256,8 @@ Next: execute 09-03 (Wave 2: stdlib file lock and extracted stage/publish run-di
 - [Phase 09]: 09-01: run_baseline.py without --inventory-only still refuses (batch_processing_not_implemented) unless a batch_runtime_factory is injected; 09-08 supplies the production runtime
 - [Phase 09]: 09-02: apply_acknowledgements clears an IN-01 hold only when every flagged note's exact full-length fingerprint is acknowledged; anything unmatched or malformed is batch_review_ack_unmatched
 - [Phase 09]: 09-02: the batch oracle models D-155's stricter fallback hold from the decision text; decide_action agreed with no code change and all 14 mutants were caught
+- [Phase 09]: 09-03: runs/.batch.lock is a kernel-released flock (O_NOFOLLOW, 0o600, stdlib only); no stale-lock cleanup exists or may be added; ingest_zip, stage_order and publish_order refuse with batch_lock_held after config load and before any password, scan, file or database action
+- [Phase 09]: 09-03: 09-08 must call stage_order.stage_run_directory and publish_order.publish_run_directory with its own run directory, never a CLI main or _most_recent_run_directory
 
 ### Pending Todos
 
