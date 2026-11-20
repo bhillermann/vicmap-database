@@ -18,15 +18,16 @@ row that is not provably clean is held for review (fail closed).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Iterable
+from typing import Iterable, Mapping
 
 from vicmap_acquire import evidence
 from vicmap_acquire.inventory import (
     InventoryNote,
+    InventoryResult,
     MessageNote,
     OrderInventory,
     OrderStatus,
@@ -449,3 +450,78 @@ def run_result(
     if exit_code(statuses, drop_folder_failed=drop_folder_failed):
         return "completed_with_failures"
     return "completed"
+
+
+def _is_flagged_note(note: object) -> bool:
+    """True only for a real MessageNote carrying the IN-01 InventoryNote."""
+
+    return _note_value(note) is InventoryNote.NEWER_UNAUTHENTICATED_MESSAGE
+
+
+def apply_acknowledgements(
+    result: InventoryResult,
+    acknowledgements: Iterable[tuple[str, str]],
+    *,
+    fingerprint_hex_chars: int,
+) -> tuple[InventoryResult, Mapping[str, tuple[str, ...]]]:
+    """D-156 / IN-01: the ``--accept-review ORDER:FP`` pre-pass.
+
+    A row's ``newer_unauthenticated_message`` notes are removed only when
+    every one of them is acknowledged by its exact message fingerprint, so a
+    different newer message needs its own acknowledgement. Matching is whole
+    string equality at exactly ``fingerprint_hex_chars`` characters; a prefix
+    never matches. An acknowledgement that matches nothing (an order not in
+    the scan, or no flagged message with that fingerprint) stops the run:
+    a stale flag must not silently pass.
+
+    Only notes are removed. Status, selection, link expiry, fallback and
+    anomalies are untouched: the acknowledgement clears a hold, it never
+    selects or trusts the unauthenticated message (PROHIB-36).
+
+    Returns the new result and, per acknowledged order, its matched
+    fingerprints sorted.
+    """
+
+    fingerprint_hex_chars = evidence._require_fingerprint_length(fingerprint_hex_chars)
+    unmatched = RunFailure(evidence.ReasonCode.BATCH_REVIEW_ACK_UNMATCHED)
+
+    wanted: dict[str, set[str]] = {}
+    for acknowledgement in acknowledgements:
+        if type(acknowledgement) is not tuple or len(acknowledgement) != 2:
+            raise unmatched
+        order_id, flagged = acknowledgement
+        if type(order_id) is not str or not _is_hex(
+            flagged, fingerprint_hex_chars, fingerprint_hex_chars
+        ):
+            raise unmatched
+        wanted.setdefault(order_id, set()).add(flagged)
+    if not wanted:
+        return result, {}
+
+    positions: dict[str, list[int]] = {}
+    for index, row in enumerate(result.orders):
+        positions.setdefault(row.order_id, []).append(index)
+
+    orders = list(result.orders)
+    matched: dict[str, tuple[str, ...]] = {}
+    for order_id, fingerprints in wanted.items():
+        found = positions.get(order_id, [])
+        if len(found) != 1:
+            raise unmatched
+        (index,) = found
+        row = orders[index]
+        notes = row.notes if isinstance(row.notes, tuple) else ()
+        present = {
+            evidence.fingerprint(note.message.graph_message_id, fingerprint_hex_chars)
+            for note in notes
+            if _is_flagged_note(note)
+        }
+        if not fingerprints <= present:
+            raise unmatched
+        matched[order_id] = tuple(sorted(fingerprints))
+        if present <= fingerprints:
+            # Every flagged message is acknowledged: drop exactly those notes.
+            orders[index] = replace(
+                row, notes=tuple(note for note in notes if not _is_flagged_note(note))
+            )
+    return replace(result, orders=tuple(orders)), matched

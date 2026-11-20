@@ -9,6 +9,7 @@ differential oracle; these anchors pin one hand-made row per table row.
 from __future__ import annotations
 
 import ast
+import hashlib
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -16,6 +17,7 @@ from pathlib import Path
 from vicmap_acquire import batch_plan, evidence
 from vicmap_acquire.inventory import (
     InventoryNote,
+    InventoryResult,
     MessageNote,
     MessageRef,
     OrderInventory,
@@ -596,6 +598,7 @@ class OrderingTest(unittest.TestCase):
                 "__future__.annotations",
                 "dataclasses",
                 "dataclasses.dataclass",
+                "dataclasses.replace",
                 "datetime",
                 "datetime.datetime",
                 "enum",
@@ -604,10 +607,12 @@ class OrderingTest(unittest.TestCase):
                 "pathlib.Path",
                 "typing",
                 "typing.Iterable",
+                "typing.Mapping",
                 "vicmap_acquire",
                 "vicmap_acquire.evidence",
                 "vicmap_acquire.inventory",
                 "vicmap_acquire.inventory.InventoryNote",
+                "vicmap_acquire.inventory.InventoryResult",
                 "vicmap_acquire.inventory.MessageNote",
                 "vicmap_acquire.inventory.OrderInventory",
                 "vicmap_acquire.inventory.OrderStatus",
@@ -616,6 +621,180 @@ class OrderingTest(unittest.TestCase):
         )
         for word in ("psycopg", "sqlalchemy", "asyncpg", "pg8000"):
             self.assertNotIn(word, source)
+
+
+def _sha_fp(graph_id: str, length: int = 16) -> str:
+    """The D-156 message fingerprint, written out with hashlib (not evidence)."""
+
+    return hashlib.sha256(graph_id.encode("utf-8")).hexdigest()[:length]
+
+
+def _result(*rows: OrderInventory) -> InventoryResult:
+    return InventoryResult(
+        reference_time=RECEIVED,
+        expiry_margin=timedelta(hours=2),
+        link_retention=timedelta(days=14),
+        messages_scanned=7,
+        orders=tuple(rows),
+        informational=(),
+        allowlisted_unrecognised_subject=0,
+    )
+
+
+class AcknowledgementTest(unittest.TestCase):
+    """D-156 / IN-01: ``--accept-review ORDER:FP`` clears a hold only for that
+    exact flagged message, and a stale or partial flag is a run failure."""
+
+    def setUp(self):
+        self.newer = _note(InventoryNote.NEWER_UNAUTHENTICATED_MESSAGE, "graph-id-newer-1")
+        self.newer_2 = _note(InventoryNote.NEWER_UNAUTHENTICATED_MESSAGE, "graph-id-newer-2")
+        self.earlier = _note(InventoryNote.EARLIER_ORDER_ISSUE, "graph-id-earlier")
+        self.held = _row("HLD001", notes=(self.earlier, self.newer))
+        self.other = _row("OTH001")
+        self.result = _result(self.held, self.other)
+
+    def _ack(self, acknowledgements, result=None, length=16):
+        return batch_plan.apply_acknowledgements(
+            self.result if result is None else result,
+            acknowledgements,
+            fingerprint_hex_chars=length,
+        )
+
+    def _assert_unmatched(self, acknowledgements, result=None, length=16):
+        with self.assertRaises(batch_plan.RunFailure) as caught:
+            self._ack(acknowledgements, result, length)
+        self.assertEqual("batch_review_ack_unmatched", caught.exception.reason.value)
+
+    def test_the_exact_fingerprint_strips_only_that_note(self):
+        stripped, matched = self._ack([("HLD001", _sha_fp("graph-id-newer-1"))])
+
+        self.assertEqual({"HLD001": (_sha_fp("graph-id-newer-1"),)}, dict(matched))
+        row = stripped.orders[0]
+        self.assertEqual((self.earlier,), row.notes)
+        # Everything else on the row and in the result is unchanged (PROHIB-36).
+        for name in (
+            "order_id",
+            "status",
+            "selected_message",
+            "link_expires_at",
+            "fallback_used",
+            "anomalies",
+            "ready_count",
+            "confirmation_count",
+            "order_issue_count",
+            "evidence_message",
+        ):
+            self.assertEqual(getattr(self.held, name), getattr(row, name), name)
+        self.assertIs(self.other, stripped.orders[1])
+        for name in (
+            "reference_time",
+            "expiry_margin",
+            "link_retention",
+            "messages_scanned",
+            "informational",
+            "allowlisted_unrecognised_subject",
+        ):
+            self.assertEqual(getattr(self.result, name), getattr(stripped, name), name)
+        # The input is never mutated.
+        self.assertEqual((self.earlier, self.newer), self.held.notes)
+
+    def test_the_cleared_row_then_downloads_and_the_selection_is_unchanged(self):
+        stripped, _ = self._ack([("HLD001", _sha_fp("graph-id-newer-1"))])
+        self.assertEqual(
+            ("hold_for_review", "needs_review_newer_unauthenticated"), _decide(self.held)
+        )
+        self.assertEqual(("download", None), _decide(stripped.orders[0]))
+        self.assertEqual("graph-id-HLD001", stripped.orders[0].selected_message.graph_message_id)
+
+    def test_an_order_not_in_the_scan_is_unmatched(self):
+        self._assert_unmatched([("NOPE01", _sha_fp("graph-id-newer-1"))])
+
+    def test_a_fingerprint_matching_no_note_is_unmatched(self):
+        self._assert_unmatched([("HLD001", _sha_fp("graph-id-somewhere-else"))])
+        # The selected message's fingerprint is not a flagged message.
+        self._assert_unmatched([("HLD001", _sha_fp("graph-id-HLD001"))])
+        # Another order's flagged message does not clear this one.
+        self._assert_unmatched([("OTH001", _sha_fp("graph-id-newer-1"))])
+
+    def test_a_prefix_or_a_longer_fingerprint_never_matches(self):
+        full = _sha_fp("graph-id-newer-1", 64)
+        for length in (8, 12, 15, 17, 20, 64):
+            with self.subTest(length=length):
+                self._assert_unmatched([("HLD001", full[:length])])
+        # The same prefix is the fingerprint when the configured length agrees.
+        stripped, _ = self._ack([("HLD001", full[:12])], length=12)
+        self.assertEqual((self.earlier,), stripped.orders[0].notes)
+
+    def test_a_fingerprint_that_is_not_lowercase_hex_is_unmatched(self):
+        exact = _sha_fp("graph-id-newer-1")
+        for bad in (exact.upper(), " " + exact[1:], exact[:-1] + "g", exact[:-1] + "\n", ""):
+            with self.subTest(bad=bad):
+                self._assert_unmatched([("HLD001", bad)])
+
+    def test_each_newer_message_needs_its_own_acknowledgement(self):
+        row = _row("HLD002", notes=(self.newer, self.earlier, self.newer_2))
+        result = _result(row)
+
+        stripped, matched = self._ack([("HLD002", _sha_fp("graph-id-newer-1"))], result)
+        self.assertEqual({"HLD002": (_sha_fp("graph-id-newer-1"),)}, dict(matched))
+        self.assertEqual(row.notes, stripped.orders[0].notes)
+        self.assertEqual(
+            ("hold_for_review", "needs_review_newer_unauthenticated"),
+            _decide(stripped.orders[0]),
+        )
+
+        both = [
+            ("HLD002", _sha_fp("graph-id-newer-2")),
+            ("HLD002", _sha_fp("graph-id-newer-1")),
+        ]
+        stripped, matched = self._ack(both, result)
+        self.assertEqual(
+            {"HLD002": tuple(sorted([_sha_fp("graph-id-newer-1"), _sha_fp("graph-id-newer-2")]))},
+            dict(matched),
+        )
+        self.assertEqual((self.earlier,), stripped.orders[0].notes)
+        self.assertEqual(("download", None), _decide(stripped.orders[0]))
+
+    def test_no_acknowledgements_returns_the_result_unchanged(self):
+        stripped, matched = self._ack([])
+        self.assertEqual({}, dict(matched))
+        self.assertIs(self.held, stripped.orders[0])
+        self.assertIs(self.other, stripped.orders[1])
+        self.assertEqual(self.result, stripped)
+
+    def test_the_same_acknowledgement_twice_is_accepted_once(self):
+        exact = _sha_fp("graph-id-newer-1")
+        stripped, matched = self._ack([("HLD001", exact), ("HLD001", exact)])
+        self.assertEqual({"HLD001": (exact,)}, dict(matched))
+        self.assertEqual((self.earlier,), stripped.orders[0].notes)
+
+    def test_a_row_with_no_newer_unauthenticated_note_is_unmatched(self):
+        # The row's earlier_order_issue note is not a flagged message.
+        self._assert_unmatched([("HLD001", _sha_fp("graph-id-earlier"))])
+        self._assert_unmatched([("OTH001", _sha_fp("graph-id-OTH001"))])
+
+    def test_a_lookalike_note_is_never_acknowledged(self):
+        lookalike = MessageNote(
+            "newer_unauthenticated_message", _message("graph-id-lookalike")
+        )
+        row = _row("LOOK01", notes=(lookalike,))
+        self._assert_unmatched([("LOOK01", _sha_fp("graph-id-lookalike"))], _result(row))
+
+    def test_an_order_listed_twice_in_the_scan_is_unmatched(self):
+        twice = _result(self.held, _row("HLD001", notes=(self.newer,)))
+        self._assert_unmatched([("HLD001", _sha_fp("graph-id-newer-1"))], twice)
+
+    def test_malformed_acknowledgements_are_unmatched(self):
+        exact = _sha_fp("graph-id-newer-1")
+        for bad in (("HLD001",), ("HLD001", exact, "x"), (None, exact), ("HLD001", None), "HLD001"):
+            with self.subTest(bad=bad):
+                self._assert_unmatched([bad])
+
+    def test_the_fingerprint_length_is_validated(self):
+        for length in (7, 65, True, "16"):
+            with self.subTest(length=length):
+                with self.assertRaises(ValueError):
+                    self._ack([], length=length)
 
 
 if __name__ == "__main__":
