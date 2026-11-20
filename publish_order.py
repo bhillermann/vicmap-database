@@ -42,6 +42,12 @@ no order owns (``pub_target_unowned``: adopt it first with
 table or partition (``pub_target_not_a_table``). An ownership refusal's failure line
 names the target table and both orders: ``order_id`` is this run's order and
 ``owner_order_id`` the owner (D-125).
+
+D-172 amends it again: after the config loads it takes the batch's run-root
+file lock, before reading either password or opening any connection, and
+refuses with one ``batch_lock_held`` line while a batch run holds it. The
+publication call sequence lives in ``publish_run_directory`` so the batch
+shares this exact order.
 """
 
 from __future__ import annotations
@@ -67,6 +73,7 @@ from vicmap_acquire.manifest import (
     manifest_digest,
     read_manifest,
 )
+from vicmap_acquire.runlock import RunLockHeld, RunLockUnavailable, acquire_run_lock
 
 
 _REASON_BY_CODE = {reason.value: reason for reason in ReasonCode}
@@ -98,6 +105,84 @@ def _most_recent_run_directory(run_root: Path, order_id: str) -> Path:
     return candidates[-1]
 
 
+def publish_run_directory(
+    run_directory: Path,
+    *,
+    order_id: str,
+    artifact_path: Path,
+    policy: publish.PublishPolicy,
+    loader_password: str,
+    reader_password: str | None,
+    fingerprint_hex_chars: int,
+    event_sink,
+) -> dict:
+    """Publish one staged run directory and write its summary; return it.
+
+    The one publication call sequence, shared by ``main`` and the batch:
+    gate and promote (or resume), the reader proof, the independent
+    validation re-read, then the summary. Every name is called through this
+    module's own bindings so tests patching ``publish.*`` still apply.
+    """
+
+    manifest = read_manifest(run_directory)
+    digest = manifest_digest(run_directory)
+    run_timestamp = run_directory.name
+    target_tables = tuple(layer.target_table for layer in manifest.layers)
+
+    # D-68/D-83/D-86: the gate runs as promote_or_resume's own first
+    # action; a hard-stopped gate never reaches any DDL (T-04-06). The
+    # classify-then-branch step that follows either commits a fresh
+    # promotion durably right here, independent of everything that
+    # follows, or resumes from an already-committed one without opening
+    # a promotion connection at all.
+    publication_result = publish.promote_or_resume(
+        manifest, policy, loader_password, run_timestamp, digest
+    )
+
+    # D-84: a resumed run is visible on the JSON Lines stream, before the
+    # reader proof and validation re-read that follow run exactly as they
+    # do for a fresh promotion (D-85/D-89) -- resuming changes nothing
+    # about the rest of this pipeline.
+    if publication_result.promotion == publish.PROMOTION_RESUMED:
+        event_sink(
+            ProgressEvent.publication_resumed(
+                published_tables=publication_result.published_tables,
+                published_at=publication_result.published_at,
+            )
+        )
+
+    # D-74/PUB-04/PUB-05: a real, independently-authenticated reader
+    # login -- never SET ROLE from the loader connection.
+    reader_verification = publish.verify_reader_access(
+        policy,
+        reader_password=reader_password,
+        published_tables=publication_result.published_tables,
+    )
+
+    # D-76: re-read the durable vicmap_audit rows independently for the
+    # summary -- never the gate's own in-memory pass/fail result.
+    validation_rows = publish.read_layer_validations(
+        policy,
+        loader_password,
+        run_timestamp=run_timestamp,
+        manifest_digest=digest,
+        target_tables=target_tables,
+    )
+
+    summary = publish.assemble_summary(
+        order_id=order_id,
+        artifact_path=artifact_path,
+        manifest=manifest,
+        manifest_digest=digest,
+        validation_rows=validation_rows,
+        publication_result=publication_result,
+        reader_verification=reader_verification,
+        fingerprint_hex_chars=fingerprint_hex_chars,
+    )
+    publish.write_summary(run_directory, summary)
+    return summary
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Publish one Vicmap order's validated staging layers"
@@ -123,99 +208,69 @@ def main(argv: list[str] | None = None) -> int:
             raise read_mailbox.AcquisitionFailure("config_invalid")
         order_id = run_config.allowed_order_ids[0]
 
-        # D-58: the loader's own secret -- VICMAP_DB_PASSWORD, read only from
-        # the environment, exactly as stage_order.py's preflight requires.
-        loader_password = os.environ.get(staging.PASSWORD_ENV_VAR)
-        if not loader_password:
-            raise read_mailbox.AcquisitionFailure("config_invalid")
+        # D-172: refuse while a batch run holds the lock, before reading
+        # either password or opening any connection; held until main returns.
+        with acquire_run_lock(run_config.run_root):
+            # D-58: the loader's own secret -- VICMAP_DB_PASSWORD, read only from
+            # the environment, exactly as stage_order.py's preflight requires.
+            loader_password = os.environ.get(staging.PASSWORD_ENV_VAR)
+            if not loader_password:
+                raise read_mailbox.AcquisitionFailure("config_invalid")
 
-        # D-74: the reader's own secret -- VICMAP_READER_PASSWORD, read only
-        # from the environment. An unset value is deliberately not checked
-        # here: publish.verify_reader_access fails closed with the correct
-        # READER_ROLE_UNAVAILABLE reason on its own, after promotion (which
-        # has already durably committed) has run.
-        reader_password = os.environ.get(publish.READER_PASSWORD_ENV_VAR)
+            # D-74: the reader's own secret -- VICMAP_READER_PASSWORD, read only
+            # from the environment. An unset value is deliberately not checked
+            # here: publish.verify_reader_access fails closed with the correct
+            # READER_ROLE_UNAVAILABLE reason on its own, after promotion (which
+            # has already durably committed) has run.
+            reader_password = os.environ.get(publish.READER_PASSWORD_ENV_VAR)
 
-        policy = publish.PublishPolicy(
-            host=run_config.host,
-            port=run_config.port,
-            dbname=run_config.dbname,
-            user=run_config.user,
-            staging_schema=run_config.staging_schema,
-            publish_schema=run_config.publish_schema,
-            target_srid=run_config.target_srid,
-            reader_user=run_config.reader_user,
-            connect_timeout_seconds=run_config.connect_timeout_seconds,
-            statement_timeout_seconds=run_config.statement_timeout_seconds,
-            lock_timeout_seconds=run_config.lock_timeout_seconds,
-        )
-
-        run_directory = _most_recent_run_directory(run_config.run_root, order_id)
-        manifest = read_manifest(run_directory)
-        digest = manifest_digest(run_directory)
-        run_timestamp = run_directory.name
-        target_tables = tuple(layer.target_table for layer in manifest.layers)
-
-        # D-68/D-83/D-86: the gate runs as promote_or_resume's own first
-        # action; a hard-stopped gate never reaches any DDL (T-04-06). The
-        # classify-then-branch step that follows either commits a fresh
-        # promotion durably right here, independent of everything that
-        # follows, or resumes from an already-committed one without opening
-        # a promotion connection at all.
-        publication_result = publish.promote_or_resume(
-            manifest, policy, loader_password, run_timestamp, digest
-        )
-
-        # D-84: a resumed run is visible on the JSON Lines stream, before the
-        # reader proof and validation re-read that follow run exactly as they
-        # do for a fresh promotion (D-85/D-89) -- resuming changes nothing
-        # about the rest of this pipeline.
-        if publication_result.promotion == publish.PROMOTION_RESUMED:
-            render_event(
-                ProgressEvent.publication_resumed(
-                    published_tables=publication_result.published_tables,
-                    published_at=publication_result.published_at,
-                )
+            policy = publish.PublishPolicy(
+                host=run_config.host,
+                port=run_config.port,
+                dbname=run_config.dbname,
+                user=run_config.user,
+                staging_schema=run_config.staging_schema,
+                publish_schema=run_config.publish_schema,
+                target_srid=run_config.target_srid,
+                reader_user=run_config.reader_user,
+                connect_timeout_seconds=run_config.connect_timeout_seconds,
+                statement_timeout_seconds=run_config.statement_timeout_seconds,
+                lock_timeout_seconds=run_config.lock_timeout_seconds,
             )
 
-        # D-74/PUB-04/PUB-05: a real, independently-authenticated reader
-        # login -- never SET ROLE from the loader connection.
-        reader_verification = publish.verify_reader_access(
-            policy,
-            reader_password=reader_password,
-            published_tables=publication_result.published_tables,
-        )
+            run_directory = _most_recent_run_directory(run_config.run_root, order_id)
+            artifact_path = discovery_config.artifacts_dir / f"Order_{order_id}.zip"
+            summary = publish_run_directory(
+                run_directory,
+                order_id=order_id,
+                artifact_path=artifact_path,
+                policy=policy,
+                loader_password=loader_password,
+                reader_password=reader_password,
+                fingerprint_hex_chars=run_config.fingerprint_hex_chars,
+                event_sink=render_event,
+            )
 
-        # D-76: re-read the durable vicmap_audit rows independently for the
-        # summary -- never the gate's own in-memory pass/fail result.
-        validation_rows = publish.read_layer_validations(
-            policy,
-            loader_password,
-            run_timestamp=run_timestamp,
-            manifest_digest=digest,
-            target_tables=target_tables,
-        )
-
-        artifact_path = discovery_config.artifacts_dir / f"Order_{order_id}.zip"
-        summary = publish.assemble_summary(
-            order_id=order_id,
-            artifact_path=artifact_path,
-            manifest=manifest,
-            manifest_digest=digest,
-            validation_rows=validation_rows,
-            publication_result=publication_result,
-            reader_verification=reader_verification,
-            fingerprint_hex_chars=run_config.fingerprint_hex_chars,
-        )
-        publish.write_summary(run_directory, summary)
-
-        # D-75: the durable summary.json file is the deliverable; this is
-        # its everything-is-an-event mirror, the one success event this CLI
-        # renders.
-        render_event(publish.summary_to_publication_event(summary))
+            # D-75: the durable summary.json file is the deliverable; this is
+            # its everything-is-an-event mirror, the one success event this CLI
+            # renders.
+            render_event(publish.summary_to_publication_event(summary))
     except read_mailbox.AcquisitionFailure as error:
         try:
             render_failure(SafeFailure(error.failure.reason, order_id=order_id))
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:
+            pass
+        return 1
+    except (RunLockHeld, RunLockUnavailable) as error:
+        reason = (
+            ReasonCode.BATCH_LOCK_HELD
+            if isinstance(error, RunLockHeld)
+            else ReasonCode.BATCH_LOCK_UNAVAILABLE
+        )
+        try:
+            render_failure(SafeFailure(reason, order_id=order_id))
         except (KeyboardInterrupt, SystemExit):
             raise
         except Exception:

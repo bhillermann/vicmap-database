@@ -16,9 +16,14 @@ live-database checks skip, never fail.
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import io
 import json
 import os
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -34,6 +39,7 @@ from vicmap_acquire import staging
 from vicmap_acquire.discovery import FieldProfile, LayerProfile
 from vicmap_acquire.evidence import ProgressEvent, ReasonCode, SafeFailure, SuccessEvent
 from vicmap_acquire.manifest import ImportManifest, ManifestLayer
+from vicmap_acquire.runlock import RunLockHeld, acquire_run_lock
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -2960,6 +2966,409 @@ class StageOrderAuditBackfillTest(unittest.TestCase):
             exit_code = stage_order.main(["--config", str(self.config_path)])
 
         self.assertEqual(1, exit_code)
+
+
+
+def _two_layer_manifest(run_directory: Path) -> ImportManifest:
+    layers = tuple(
+        ManifestLayer(
+            profile=_profile_with_fields(
+                dataset_relative_path="VMADD.gdb",
+                dataset_stem="VMADD",
+                layer_name=layer_name,
+                feature_count=1,
+            ),
+            target_table=target_table,
+        )
+        for layer_name, target_table in (
+            ("ADDRESS", "vmadd_address"),
+            ("PARCEL", "vmadd_parcel"),
+        )
+    )
+    return ImportManifest(
+        schema_version=1,
+        order_id="OK0VUZ",
+        run_timestamp=run_directory.name,
+        run_directory=str(run_directory),
+        artifact_sha256="a" * 64,
+        artifact_byte_count=1,
+        message_fingerprint="f" * 16,
+        layers=layers,
+        companions=(),
+    )
+
+
+def _layer_validation(staging_table: str) -> staging.LayerValidation:
+    return staging.LayerValidation(
+        staging_table=staging_table,
+        spatial=True,
+        row_count=1,
+        geometry_type="POINT",
+        srid=7899,
+        repaired_count=0,
+        extent=(0.0, 0.0, 1.0, 1.0),
+    )
+
+
+class StageRunDirectoryTest(unittest.TestCase):
+    """No database. ``stage_order.stage_run_directory`` is the one staging
+    call sequence main used to run inline, shared with the batch."""
+
+    def setUp(self):
+        self.scratch_dir = Path(tempfile.mkdtemp(prefix="stage-run-directory-"))
+        self.addCleanup(shutil.rmtree, self.scratch_dir, ignore_errors=True)
+        self.config_path = _write_policy(str(self.scratch_dir))
+        self.run_directory = self.scratch_dir / "runs" / "OK0VUZ" / "20260918T030000Z"
+        self.run_directory.mkdir(parents=True)
+        self.policy = _staging_policy()
+
+    def test_the_sequence_runs_in_main_order_and_returns_the_validations(self):
+        manifest = _two_layer_manifest(self.run_directory)
+        validations = (
+            _layer_validation("vmadd_address_20260918t030000z"),
+            _layer_validation("vmadd_parcel_20260918t030000z"),
+        )
+        calls: list[tuple] = []
+
+        def fake_read_manifest(run_directory):
+            calls.append(("read_manifest", run_directory))
+            return manifest
+
+        def fake_run_staging(manifest_arg, policy, **kwargs):
+            calls.append(("run_staging", manifest_arg, policy, kwargs))
+            return validations
+
+        def fake_manifest_digest(run_directory):
+            calls.append(("manifest_digest", run_directory))
+            return "d" * 64
+
+        def fake_record_validation(policy, password, **kwargs):
+            calls.append(("record_validation", policy, password, kwargs))
+
+        def sink(event):
+            raise AssertionError("the fakes emit no event")
+
+        with patch.object(stage_order, "read_manifest", fake_read_manifest), patch.object(
+            stage_order.staging, "run_staging", fake_run_staging
+        ), patch.object(
+            stage_order, "manifest_digest", fake_manifest_digest
+        ), patch.object(
+            stage_order.staging, "record_validation", fake_record_validation
+        ):
+            returned = stage_order.stage_run_directory(
+                self.run_directory, policy=self.policy, password="pw", event_sink=sink
+            )
+
+        self.assertIs(validations, returned)
+        self.assertEqual(
+            [
+                "read_manifest",
+                "run_staging",
+                "manifest_digest",
+                "record_validation",
+                "record_validation",
+            ],
+            [call[0] for call in calls],
+        )
+        self.assertEqual(("read_manifest", self.run_directory), calls[0])
+        _, staged_manifest, staged_policy, staged_kwargs = calls[1]
+        self.assertIs(manifest, staged_manifest)
+        self.assertIs(self.policy, staged_policy)
+        self.assertEqual(
+            {
+                "password": "pw",
+                "run_timestamp": "20260918T030000Z",
+                "diagnostics_dir": self.run_directory,
+                "event_sink": sink,
+            },
+            staged_kwargs,
+        )
+        self.assertEqual(("manifest_digest", self.run_directory), calls[2])
+        for call, layer, validation in zip(calls[3:], manifest.layers, validations):
+            _, policy, password, kwargs = call
+            self.assertIs(self.policy, policy)
+            self.assertEqual("pw", password)
+            self.assertEqual(
+                {
+                    "run_timestamp": "20260918T030000Z",
+                    "manifest_digest": "d" * 64,
+                    "target_table": layer.target_table,
+                    "validation": validation,
+                },
+                kwargs,
+            )
+
+    def test_a_failed_run_staging_records_nothing(self):
+        recorded = []
+        with patch.object(
+            stage_order, "read_manifest", return_value=_two_layer_manifest(self.run_directory)
+        ), patch.object(
+            stage_order.staging, "run_staging", side_effect=staging.LoadFailed()
+        ), patch.object(
+            stage_order, "manifest_digest", side_effect=AssertionError("not reached")
+        ), patch.object(
+            stage_order.staging, "record_validation", side_effect=recorded.append
+        ):
+            with self.assertRaises(staging.LoadFailed):
+                stage_order.stage_run_directory(
+                    self.run_directory,
+                    policy=self.policy,
+                    password="pw",
+                    event_sink=lambda event: None,
+                )
+        self.assertEqual([], recorded)
+
+    def _main(self, argv, stage_run_directory):
+        identity = staging.DatabaseIdentity(
+            host="127.0.0.1",
+            port=5432,
+            dbname="vicmap",
+            role="vicmap_loader",
+            server_version="PostgreSQL",
+            postgis_version="POSTGIS",
+        )
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, {staging.PASSWORD_ENV_VAR: "pw"}), patch.object(
+            stage_order, "stage_run_directory", stage_run_directory
+        ), patch.object(
+            staging, "read_database_identity", return_value=identity
+        ), patch.object(
+            staging, "preflight_staging_privileges", return_value=None
+        ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = stage_order.main(["--config", str(self.config_path), *argv])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_main_calls_it_once_with_the_most_recent_run_directory(self):
+        older = self.run_directory.parent / "20260101T000000Z"
+        older.mkdir()
+        calls = []
+
+        def fake_stage_run_directory(run_directory, **kwargs):
+            calls.append((run_directory, kwargs))
+            return ()
+
+        code, _stdout, stderr = self._main([], fake_stage_run_directory)
+
+        self.assertEqual(0, code, stderr)
+        self.assertEqual(1, len(calls))
+        run_directory, kwargs = calls[0]
+        self.assertEqual(self.run_directory, run_directory)
+        self.assertEqual({"policy", "password", "event_sink"}, set(kwargs))
+        self.assertEqual("pw", kwargs["password"])
+        self.assertIsInstance(kwargs["policy"], staging.StagingPolicy)
+        self.assertEqual(self.scratch_dir / "runs", self.run_directory.parent.parent)
+
+    def test_preflight_only_returns_before_it(self):
+        def fake_stage_run_directory(run_directory, **kwargs):
+            raise AssertionError("--preflight-only must not stage")
+
+        code, stdout, stderr = self._main(["--preflight-only"], fake_stage_run_directory)
+
+        self.assertEqual(0, code, stderr)
+        self.assertEqual("", stderr)
+        self.assertEqual(
+            ["database_identity"], [json.loads(line)["event"] for line in stdout.splitlines()]
+        )
+
+
+# D-171/D-172: a local copy of tests/test_runlock.py's holder (no test module
+# imports another). The holder takes the batch's file lock in its own process.
+_LOCK_HOLDER_SCRIPT = (
+    "import sys, time\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "from pathlib import Path\n"
+    "from vicmap_acquire.runlock import acquire_run_lock\n"
+    "lock = acquire_run_lock(Path(sys.argv[2]))\n"
+    "print('held', flush=True)\n"
+    "time.sleep(600)\n"
+)
+
+
+def _hold_run_lock(test: unittest.TestCase, run_root: Path) -> subprocess.Popen:
+    """Start a child that holds ``run_root``'s lock; killed at test cleanup."""
+
+    process = subprocess.Popen(
+        [sys.executable, "-c", _LOCK_HOLDER_SCRIPT, str(REPO_ROOT), str(run_root)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    def kill():
+        if process.poll() is None:
+            process.send_signal(signal.SIGKILL)
+        process.wait(timeout=30)
+        process.stdout.close()
+        process.stderr.close()
+
+    test.addCleanup(kill)
+    ready, _, _ = select.select([process.stdout], [], [], 30)
+    line = process.stdout.readline() if ready else ""
+    if line.strip() != "held":
+        raise AssertionError(f"the lock holder never reported held: {line!r}")
+    return process
+
+
+def _tree(root: Path) -> dict[str, tuple[str, str]]:
+    """{relative path: (kind, sha256 or link target)} under root, never following."""
+
+    entries: dict[str, tuple[str, str]] = {}
+    for path in sorted(root.rglob("*")):
+        name = str(path.relative_to(root))
+        if path.is_symlink():
+            entries[name] = ("symlink", str(path.readlink()))
+        elif path.is_dir():
+            entries[name] = ("directory", "")
+        else:
+            entries[name] = ("file", hashlib.sha256(path.read_bytes()).hexdigest())
+    return entries
+
+
+def _database_must_not_be_called(*_args, **_kwargs):
+    raise AssertionError("no database function may be called while the lock is held")
+
+
+class CliLockTest(unittest.TestCase):
+    """No database. D-172: while a batch holds runs/.batch.lock,
+    ``stage_order.main`` exits 1 with one ``batch_lock_held`` line, before
+    reading the password, touching run directories or any database call."""
+
+    def setUp(self):
+        self.scratch_dir = Path(tempfile.mkdtemp(prefix="stage-order-lock-"))
+        self.addCleanup(shutil.rmtree, self.scratch_dir, ignore_errors=True)
+        self.config_path = _write_policy(str(self.scratch_dir))
+        self.run_root = self.scratch_dir / "runs"
+        self.run_directory = self.run_root / "OK0VUZ" / "20260918T030000Z"
+        self.run_directory.mkdir(parents=True)
+        (self.run_directory / "manifest.json").write_text("{}\n", encoding="utf-8")
+
+    def _main(self, env, argv=()):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, env))
+            if staging.PASSWORD_ENV_VAR not in env:
+                os.environ.pop(staging.PASSWORD_ENV_VAR, None)
+            for name in (
+                "read_database_identity",
+                "preflight_staging_privileges",
+                "run_staging",
+                "record_validation",
+            ):
+                stack.enter_context(
+                    patch.object(staging, name, side_effect=_database_must_not_be_called)
+                )
+            stack.enter_context(
+                patch.object(
+                    stage_order,
+                    "_most_recent_run_directory",
+                    side_effect=AssertionError("no run directory may be read"),
+                )
+            )
+            stack.enter_context(contextlib.redirect_stdout(stdout))
+            stack.enter_context(contextlib.redirect_stderr(stderr))
+            code = stage_order.main(["--config", str(self.config_path), *argv])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_a_held_lock_refuses_with_one_line_and_touches_nothing(self):
+        _hold_run_lock(self, self.run_root)
+        cases = (
+            ("stage", {staging.PASSWORD_ENV_VAR: "pw"}, ()),
+            ("preflight_only", {staging.PASSWORD_ENV_VAR: "pw"}, ("--preflight-only",)),
+            # The lock comes before the password is read.
+            ("no_password", {}, ()),
+        )
+        for name, env, argv in cases:
+            with self.subTest(case=name):
+                before = _tree(self.scratch_dir)
+
+                code, stdout, stderr = self._main(env, argv)
+
+                self.assertEqual(1, code)
+                self.assertEqual("", stdout)
+                self.assertEqual(1, len(stderr.splitlines()), stderr)
+                self.assertEqual(
+                    {
+                        "event": "failure",
+                        "stage": "batch",
+                        "reason": "batch_lock_held",
+                        "hint": "wait_for_the_running_batch_to_finish_then_rerun",
+                        "order_id": "OK0VUZ",
+                    },
+                    json.loads(stderr),
+                )
+                self.assertEqual(before, _tree(self.scratch_dir))
+
+    def test_an_unopenable_lock_file_is_batch_lock_unavailable(self):
+        os.symlink(self.scratch_dir / "elsewhere", self.run_root / ".batch.lock")
+
+        code, stdout, stderr = self._main({staging.PASSWORD_ENV_VAR: "pw"})
+
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        failure = json.loads(stderr)
+        self.assertEqual("batch_lock_unavailable", failure["reason"])
+        self.assertEqual("OK0VUZ", failure["order_id"])
+        self.assertFalse((self.scratch_dir / "elsewhere").exists())
+
+    def test_the_lock_is_held_through_the_last_call_and_released_after(self):
+        observed = []
+
+        def record_validation(*_args, **_kwargs):
+            try:
+                acquire_run_lock(self.run_root).close()
+                observed.append("free")
+            except RunLockHeld:
+                observed.append("held")
+
+        identity = staging.DatabaseIdentity(
+            host="127.0.0.1",
+            port=5432,
+            dbname="vicmap",
+            role="vicmap_loader",
+            server_version="PostgreSQL",
+            postgis_version="POSTGIS",
+        )
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, {staging.PASSWORD_ENV_VAR: "pw"}), patch.object(
+            stage_order, "read_manifest", return_value=_two_layer_manifest(self.run_directory)
+        ), patch.object(
+            stage_order, "manifest_digest", return_value="d" * 64
+        ), patch.object(
+            staging, "read_database_identity", return_value=identity
+        ), patch.object(
+            staging, "preflight_staging_privileges", return_value=None
+        ), patch.object(
+            staging,
+            "run_staging",
+            return_value=(_layer_validation("a"), _layer_validation("b")),
+        ), patch.object(
+            staging, "record_validation", side_effect=record_validation
+        ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = stage_order.main(["--config", str(self.config_path)])
+
+        self.assertEqual(0, code, stderr.getvalue())
+        self.assertEqual(["held", "held"], observed)
+        acquire_run_lock(self.run_root).close()
+
+    def test_the_lock_is_taken_after_the_config_and_before_the_password(self):
+        events = []
+
+        def recording_acquire(run_root):
+            events.append(("lock", run_root))
+            return contextlib.nullcontext()
+
+        real_get = os.environ.get
+
+        def recording_get(key, default=None):
+            if key == staging.PASSWORD_ENV_VAR:
+                events.append(("password", None))
+            return real_get(key, default)
+
+        with patch.object(stage_order, "acquire_run_lock", side_effect=recording_acquire), \
+                patch.object(stage_order.os.environ, "get", side_effect=recording_get):
+            self._main({}, ())
+
+        self.assertEqual([("lock", self.run_root), ("password", None)], events)
 
 
 if __name__ == "__main__":

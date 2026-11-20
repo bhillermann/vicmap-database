@@ -14,9 +14,14 @@ renders exactly one ``publication_summary`` success event.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
+import select
+import signal
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -27,6 +32,7 @@ import publish_order
 import read_mailbox
 from vicmap_acquire import publish, staging
 from vicmap_acquire.manifest import ManifestUnreadable
+from vicmap_acquire.runlock import RunLockHeld, acquire_run_lock
 
 
 _ORDER_ID = "ORD123"
@@ -245,7 +251,11 @@ def _run_main_capturing_output(**env_overrides) -> tuple[int, str, str]:
         del env[key]
     stdout = io.StringIO()
     stderr = io.StringIO()
-    with patch.dict(os.environ, env, clear=False):
+    # D-172: main takes the batch's file lock on run_root, which here is the
+    # non-existent /fake/runs; CliLockTest proves the real lock separately.
+    with patch.dict(os.environ, env, clear=False), patch.object(
+        publish_order, "acquire_run_lock", lambda run_root: contextlib.nullcontext()
+    ):
         for key in unset:
             os.environ.pop(key, None)
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
@@ -754,6 +764,411 @@ class ExitContractShapeTest(unittest.TestCase):
             with _patched_pipeline(**override):
                 exit_code, _stdout, _stderr = _run_main_capturing_output()
             self.assertEqual(1, exit_code)
+
+
+
+class PublishRunDirectoryTest(unittest.TestCase):
+    """No database. ``publish_order.publish_run_directory`` is the one
+    publication call sequence main used to run inline, shared with the batch."""
+
+    def _policy(self) -> publish.PublishPolicy:
+        config = _database_config()
+        return publish.PublishPolicy(
+            host=config.host,
+            port=config.port,
+            dbname=config.dbname,
+            user=config.user,
+            staging_schema=config.staging_schema,
+            publish_schema=config.publish_schema,
+            target_srid=config.target_srid,
+            reader_user=config.reader_user,
+            connect_timeout_seconds=config.connect_timeout_seconds,
+            statement_timeout_seconds=config.statement_timeout_seconds,
+            lock_timeout_seconds=config.lock_timeout_seconds,
+        )
+
+    def _run(self, promotion):
+        calls: list[tuple] = []
+        manifest = _FakeManifest(target_tables=("vmadd_address", "vmadd_parcel"))
+        result = _promotion_result(promotion=promotion)
+        verification = _reader_verification()
+        rows = _validation_records()
+        summary = _fixed_summary()
+        policy = self._policy()
+        artifact_path = Path("/fake/artifacts") / f"Order_{_ORDER_ID}.zip"
+
+        def record(name, value):
+            def fake(*args, **kwargs):
+                calls.append((name, args, kwargs))
+                return value
+
+            return fake
+
+        def sink(event):
+            calls.append(("event", (event,), {}))
+
+        with patch.object(publish_order, "read_manifest", record("read_manifest", manifest)), \
+                patch.object(publish_order, "manifest_digest", record("manifest_digest", "c" * 64)), \
+                patch.object(publish, "promote_or_resume", record("promote_or_resume", result)), \
+                patch.object(
+                    publish, "verify_reader_access", record("verify_reader_access", verification)
+                ), \
+                patch.object(
+                    publish, "read_layer_validations", record("read_layer_validations", rows)
+                ), \
+                patch.object(publish, "assemble_summary", record("assemble_summary", summary)), \
+                patch.object(publish, "write_summary", record("write_summary", None)), \
+                patch.object(
+                    publish,
+                    "summary_to_publication_event",
+                    side_effect=AssertionError("main renders the summary event"),
+                ):
+            returned = publish_order.publish_run_directory(
+                _RUN_DIRECTORY,
+                order_id=_ORDER_ID,
+                artifact_path=artifact_path,
+                policy=policy,
+                loader_password=_LOADER_PASSWORD,
+                reader_password=_READER_PASSWORD,
+                # Not the config's 16, so a hard-coded width cannot pass.
+                fingerprint_hex_chars=12,
+                event_sink=sink,
+            )
+        return returned, calls, dict(
+            manifest=manifest,
+            result=result,
+            verification=verification,
+            rows=rows,
+            summary=summary,
+            policy=policy,
+            artifact_path=artifact_path,
+        )
+
+    def test_a_resumed_run_calls_the_sequence_in_order_and_returns_the_summary(self):
+        returned, calls, made = self._run(publish.PROMOTION_RESUMED)
+
+        self.assertIs(made["summary"], returned)
+        self.assertEqual(
+            [
+                "read_manifest",
+                "manifest_digest",
+                "promote_or_resume",
+                "event",
+                "verify_reader_access",
+                "read_layer_validations",
+                "assemble_summary",
+                "write_summary",
+            ],
+            [call[0] for call in calls],
+        )
+        by_name = {name: (args, kwargs) for name, args, kwargs in calls}
+        self.assertEqual(((_RUN_DIRECTORY,), {}), by_name["read_manifest"])
+        self.assertEqual(((_RUN_DIRECTORY,), {}), by_name["manifest_digest"])
+        self.assertEqual(
+            (
+                (
+                    made["manifest"],
+                    made["policy"],
+                    _LOADER_PASSWORD,
+                    _RUN_DIRECTORY.name,
+                    "c" * 64,
+                ),
+                {},
+            ),
+            by_name["promote_or_resume"],
+        )
+        event = by_name["event"][0][0]
+        self.assertIsInstance(event, publish_order.ProgressEvent)
+        self.assertEqual("publication_resumed", event["event"])
+        self.assertEqual(["vmadd_address"], list(event["published_tables"]))
+        self.assertEqual(
+            ((made["policy"],), {
+                "reader_password": _READER_PASSWORD,
+                "published_tables": made["result"].published_tables,
+            }),
+            by_name["verify_reader_access"],
+        )
+        self.assertEqual(
+            ((made["policy"], _LOADER_PASSWORD), {
+                "run_timestamp": _RUN_DIRECTORY.name,
+                "manifest_digest": "c" * 64,
+                "target_tables": ("vmadd_address", "vmadd_parcel"),
+            }),
+            by_name["read_layer_validations"],
+        )
+        self.assertEqual(
+            ((), {
+                "order_id": _ORDER_ID,
+                "artifact_path": made["artifact_path"],
+                "manifest": made["manifest"],
+                "manifest_digest": "c" * 64,
+                "validation_rows": made["rows"],
+                "publication_result": made["result"],
+                "reader_verification": made["verification"],
+                "fingerprint_hex_chars": 12,
+            }),
+            by_name["assemble_summary"],
+        )
+        self.assertEqual(((_RUN_DIRECTORY, made["summary"]), {}), by_name["write_summary"])
+
+    def test_a_performed_run_emits_no_event(self):
+        returned, calls, made = self._run(publish.PROMOTION_PERFORMED)
+
+        self.assertIs(made["summary"], returned)
+        self.assertNotIn("event", [call[0] for call in calls])
+        self.assertEqual(7, len(calls))
+
+    def test_main_renders_the_summary_event_of_the_returned_dict(self):
+        calls = []
+        summary = _fixed_summary()
+
+        def fake_publish_run_directory(run_directory, **kwargs):
+            calls.append((run_directory, kwargs))
+            return summary
+
+        rendered = []
+
+        def summary_to_event(value):
+            rendered.append(value)
+            return publish.SuccessEvent.publication_summary(
+                order_id=value["order_id"],
+                message_fingerprint=value["message_fingerprint"],
+                artifact_sha256=value["artifact_sha256"],
+                manifest_sha256=value["manifest_sha256"],
+                layer_count=value["layer_count"],
+                published_tables=tuple(value["published_tables"]),
+                reader_tables_discovered=value["reader"]["tables_discovered_count"],
+                reader_spatial_query_row_count=value["reader"]["spatial_query_row_count"],
+                reader_write_denied=value["reader"]["write_denied"],
+            )
+
+        with _patched_pipeline(
+            promote_or_resume=lambda *a, **k: (_ for _ in ()).throw(
+                AssertionError("main must not publish inline")
+            ),
+            summary_to_publication_event=summary_to_event,
+        ), patch.object(publish_order, "publish_run_directory", fake_publish_run_directory):
+            exit_code, stdout, stderr = _run_main_capturing_output()
+
+        self.assertEqual(0, exit_code, stderr)
+        self.assertEqual(1, len(calls))
+        run_directory, kwargs = calls[0]
+        self.assertEqual(_RUN_DIRECTORY, run_directory)
+        self.assertEqual(_ORDER_ID, kwargs["order_id"])
+        self.assertEqual(Path("/fake/artifacts") / f"Order_{_ORDER_ID}.zip", kwargs["artifact_path"])
+        self.assertEqual(_LOADER_PASSWORD, kwargs["loader_password"])
+        self.assertEqual(_READER_PASSWORD, kwargs["reader_password"])
+        self.assertEqual(16, kwargs["fingerprint_hex_chars"])
+        self.assertIsInstance(kwargs["policy"], publish.PublishPolicy)
+        self.assertTrue(callable(kwargs["event_sink"]))
+        self.assertEqual([summary], rendered)
+        self.assertIs(summary, rendered[0])
+        self.assertEqual("publication_summary", json.loads(stdout)["event"])
+
+    def test_main_still_tolerates_a_missing_reader_password(self):
+        calls = []
+
+        def fake_publish_run_directory(run_directory, **kwargs):
+            calls.append(kwargs["reader_password"])
+            return _fixed_summary()
+
+        with _patched_pipeline(), patch.object(
+            publish_order, "publish_run_directory", fake_publish_run_directory
+        ):
+            exit_code, _stdout, stderr = _run_main_capturing_output(
+                **{publish.READER_PASSWORD_ENV_VAR: None}
+            )
+
+        self.assertEqual(0, exit_code, stderr)
+        self.assertEqual([None], calls)
+
+
+# D-171/D-172: a local copy of tests/test_runlock.py's holder (no test module
+# imports another). The holder takes the batch's file lock in its own process.
+_LOCK_HOLDER_SCRIPT = (
+    "import sys, time\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "from pathlib import Path\n"
+    "from vicmap_acquire.runlock import acquire_run_lock\n"
+    "lock = acquire_run_lock(Path(sys.argv[2]))\n"
+    "print('held', flush=True)\n"
+    "time.sleep(600)\n"
+)
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _hold_run_lock(test: unittest.TestCase, run_root: Path) -> subprocess.Popen:
+    """Start a child that holds ``run_root``'s lock; killed at test cleanup."""
+
+    process = subprocess.Popen(
+        [sys.executable, "-c", _LOCK_HOLDER_SCRIPT, str(_PROJECT_ROOT), str(run_root)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    def kill():
+        if process.poll() is None:
+            process.send_signal(signal.SIGKILL)
+        process.wait(timeout=30)
+        process.stdout.close()
+        process.stderr.close()
+
+    test.addCleanup(kill)
+    ready, _, _ = select.select([process.stdout], [], [], 30)
+    line = process.stdout.readline() if ready else ""
+    if line.strip() != "held":
+        raise AssertionError(f"the lock holder never reported held: {line!r}")
+    return process
+
+
+def _tree(root: Path) -> dict[str, tuple[str, str]]:
+    """{relative path: (kind, sha256 or link target)} under root, never following."""
+
+    entries: dict[str, tuple[str, str]] = {}
+    for path in sorted(root.rglob("*")):
+        name = str(path.relative_to(root))
+        if path.is_symlink():
+            entries[name] = ("symlink", str(path.readlink()))
+        elif path.is_dir():
+            entries[name] = ("directory", "")
+        else:
+            entries[name] = ("file", hashlib.sha256(path.read_bytes()).hexdigest())
+    return entries
+
+
+def _database_must_not_be_called(*_args, **_kwargs):
+    raise AssertionError("no database function may be called while the lock is held")
+
+
+class CliLockTest(unittest.TestCase):
+    """No database. D-172: while a batch holds runs/.batch.lock,
+    ``publish_order.main`` exits 1 with one ``batch_lock_held`` line, before
+    reading either password, touching run directories or any database call.
+    Only this class uses a real temporary run root instead of /fake/runs."""
+
+    def setUp(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.root = Path(holder.name)
+        self.run_root = self.root / "runs"
+        self.artifacts = self.root / "artifacts"
+        self.run_directory = self.run_root / _ORDER_ID / "20260918t041500z"
+        self.run_directory.mkdir(parents=True)
+        (self.run_directory / "manifest.json").write_text("{}\n", encoding="utf-8")
+        self.artifacts.mkdir()
+        (self.artifacts / f"Order_{_ORDER_ID}.zip").write_bytes(b"zip")
+
+    def _main(self, env):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(
+                _patched_pipeline(
+                    load_discovery_config=lambda path: _discovery_config(
+                        run_root=self.run_root, artifacts_dir=self.artifacts
+                    ),
+                    load_database_config=lambda path: _database_config(run_root=self.run_root),
+                    most_recent_run_directory=_database_must_not_be_called,
+                    read_manifest=_database_must_not_be_called,
+                    manifest_digest=_database_must_not_be_called,
+                    promote_or_resume=_database_must_not_be_called,
+                    verify_reader_access=_database_must_not_be_called,
+                    read_layer_validations=_database_must_not_be_called,
+                    assemble_summary=_database_must_not_be_called,
+                    write_summary=_database_must_not_be_called,
+                    summary_to_publication_event=_database_must_not_be_called,
+                )
+            )
+            stack.enter_context(patch.dict(os.environ, env))
+            for key in (staging.PASSWORD_ENV_VAR, publish.READER_PASSWORD_ENV_VAR):
+                if key not in env:
+                    os.environ.pop(key, None)
+            stack.enter_context(contextlib.redirect_stdout(stdout))
+            stack.enter_context(contextlib.redirect_stderr(stderr))
+            code = publish_order.main(["--config", str(self.root / "vicmap.toml")])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_a_held_lock_refuses_with_one_line_and_touches_nothing(self):
+        _hold_run_lock(self, self.run_root)
+        both = {
+            staging.PASSWORD_ENV_VAR: _LOADER_PASSWORD,
+            publish.READER_PASSWORD_ENV_VAR: _READER_PASSWORD,
+        }
+        # The lock comes before either password is read.
+        for name, env in (("passwords_set", both), ("no_passwords", {})):
+            with self.subTest(case=name):
+                before = _tree(self.root)
+
+                code, stdout, stderr = self._main(env)
+
+                self.assertEqual(1, code)
+                self.assertEqual("", stdout)
+                self.assertEqual(1, len(stderr.splitlines()), stderr)
+                self.assertEqual(
+                    {
+                        "event": "failure",
+                        "stage": "batch",
+                        "reason": "batch_lock_held",
+                        "hint": "wait_for_the_running_batch_to_finish_then_rerun",
+                        "order_id": _ORDER_ID,
+                    },
+                    json.loads(stderr),
+                )
+                self.assertEqual(before, _tree(self.root))
+                _forbidden_text_absent(self, stdout, stderr)
+
+    def test_an_unopenable_lock_file_is_batch_lock_unavailable(self):
+        os.symlink(self.root / "elsewhere", self.run_root / ".batch.lock")
+
+        code, stdout, stderr = self._main({staging.PASSWORD_ENV_VAR: _LOADER_PASSWORD})
+
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        failure = json.loads(stderr)
+        self.assertEqual("batch_lock_unavailable", failure["reason"])
+        self.assertEqual(_ORDER_ID, failure["order_id"])
+        self.assertFalse((self.root / "elsewhere").exists())
+
+    def test_the_lock_is_held_until_the_summary_event_and_released_after(self):
+        observed = []
+
+        def summary_to_event(summary):
+            try:
+                acquire_run_lock(self.run_root).close()
+                observed.append("free")
+            except RunLockHeld:
+                observed.append("held")
+            return publish.SuccessEvent.publication_summary(
+                order_id=summary["order_id"],
+                message_fingerprint=summary["message_fingerprint"],
+                artifact_sha256=summary["artifact_sha256"],
+                manifest_sha256=summary["manifest_sha256"],
+                layer_count=summary["layer_count"],
+                published_tables=tuple(summary["published_tables"]),
+                reader_tables_discovered=summary["reader"]["tables_discovered_count"],
+                reader_spatial_query_row_count=summary["reader"]["spatial_query_row_count"],
+                reader_write_denied=summary["reader"]["write_denied"],
+            )
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with _patched_pipeline(
+            load_discovery_config=lambda path: _discovery_config(run_root=self.run_root),
+            load_database_config=lambda path: _database_config(run_root=self.run_root),
+            most_recent_run_directory=lambda run_root, order_id: self.run_directory,
+            write_summary=lambda run_directory, summary: None,
+            summary_to_publication_event=summary_to_event,
+        ), patch.dict(
+            os.environ,
+            {
+                staging.PASSWORD_ENV_VAR: _LOADER_PASSWORD,
+                publish.READER_PASSWORD_ENV_VAR: _READER_PASSWORD,
+            },
+        ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = publish_order.main(["--config", str(self.root / "vicmap.toml")])
+
+        self.assertEqual(0, code, stderr.getvalue())
+        self.assertEqual(["held"], observed)
+        acquire_run_lock(self.run_root).close()
 
 
 if __name__ == "__main__":
