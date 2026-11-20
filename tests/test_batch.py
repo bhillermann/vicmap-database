@@ -478,5 +478,506 @@ class BatchTracerTest(_BatchCase):
                     self.assertNotIn(forbidden, text)
 
 
+
+class BatchSkeletonTest(_BatchCase):
+    """Dry run, --order, recognise, read failures, interrupts and edges
+    (D-157, D-159, D-162, D-164, D-177)."""
+
+    def _place_zip(self, order_id: str, *, fingerprint: str | None = None) -> str:
+        """A zip and email sidecar already on disk; returns its sha256."""
+
+        self.artifacts.mkdir(exist_ok=True)
+        path = self.artifacts / f"Order_{order_id}.zip"
+        shutil.copyfile(FIXTURE, path)
+        data = path.read_bytes()
+        sha256 = hashlib.sha256(data).hexdigest()
+        download.write_provenance_sidecar(
+            path,
+            order_id=order_id,
+            message_fingerprint=fingerprint or _fingerprint(order_id),
+            sha256=sha256,
+            byte_count=len(data),
+        )
+        return sha256
+
+    def _no_steps_after_scan(self):
+        return {
+            "acquire",
+            "record_intake",
+            "ensure_unpack_space",
+            "discover",
+            "preflight_ownership",
+            "stage",
+            "publish",
+            "record_published",
+            "record_recognised",
+            "verify_recognised",
+            "cleanup",
+        }
+
+    # -- dry run (D-157, D-177) -----------------------------------------
+
+    def test_dry_run_reports_the_plan_and_touches_nothing(self):
+        self._place_zip("TRC001")  # matching delivery: published and recognition are read
+        graph = _FakeGraph(
+            [
+                _message("TRC001", TRC001_RECEIVED),
+                _message("AAA111", TRC001_RECEIVED - timedelta(days=1)),
+                _message("EXP001", datetime(2026, 8, 19, 0, 5, tzinfo=timezone.utc)),
+            ]
+        )
+        artifacts_before = sorted(p.name for p in self.artifacts.iterdir())
+
+        code, stdout, stderr = self._run(graph, "--dry-run")
+
+        self.assertEqual(0, code, stderr)
+        self.assertEqual("", stderr)
+        events = self._lines(stdout)
+        self.assertEqual(
+            [
+                {"event": "batch_order_planned", "order_id": "AAA111", "planned_action": "download"},
+                {
+                    "event": "batch_order_planned",
+                    "order_id": "TRC001",
+                    "planned_action": "use_zip_on_disk",
+                },
+                {
+                    "event": "batch_order_planned",
+                    "order_id": "EXP001",
+                    "planned_action": "wait_for_zip",
+                    "reason": "awaiting_operator_zip",
+                },
+            ],
+            events[:-1],
+        )
+        self.assertEqual(
+            {
+                "event": "batch_plan_written",
+                "report_directory": report_directory_name(RUN_TIME),
+                "report_file": "batch.json",
+                "order_count": 3,
+                "actionable_count": 2,
+            },
+            events[-1],
+        )
+        self.assertEqual(
+            ["batch.json", "inventory.json"],
+            sorted(p.name for p in self._report_dir().iterdir()),
+        )
+        report = self._batch_report()
+        self.assertEqual("dry_run", report["mode"])
+        self.assertEqual(
+            {"AAA111": "not_run", "EXP001": "not_run", "TRC001": "not_run"},
+            {row["order_id"]: row["load_status"] for row in report["orders"]},
+        )
+        names = set(self._step_names())
+        self.assertLessEqual({"locks", "preflight", "scan", "published", "recognition"}, names)
+        self.assertEqual(("preflight", True), [c for c in self.calls if c[0] == "preflight"][0])
+        for forbidden in self._no_steps_after_scan() | {
+            "begin_run",
+            "record_order_result",
+            "finish_run",
+            "check_alive",
+        }:
+            with self.subTest(step=forbidden):
+                self.assertNotIn(forbidden, names)
+        self.assertEqual(artifacts_before, sorted(p.name for p in self.artifacts.iterdir()))
+        self.assertFalse((self.root / "runs").exists())
+
+    def test_a_dry_run_read_failure_exits_1_with_no_report(self):
+        self._place_zip("TRC001")
+
+        def failing(order_id, sha):
+            raise batch_plan.StepFailure(ReasonCode.DB_AUDIT_READ_FAILED)
+
+        self.published_answer = failing
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+        code, stdout, stderr = self._run(graph, "--dry-run")
+
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        (failure,) = self._lines(stderr)
+        self.assertEqual("db_audit_read_failed", failure["reason"])
+        self.assertEqual("TRC001", failure["order_id"])
+        self.assertFalse((self.root / "reports").exists())
+
+    # -- --order (D-157) --------------------------------------------------
+
+    def test_order_filter_processes_and_records_only_the_named_order(self):
+        graph = _FakeGraph(
+            [
+                _message("TRC001", TRC001_RECEIVED),
+                _message("AAA111", TRC001_RECEIVED - timedelta(days=1)),
+            ]
+        )
+
+        code, stdout, stderr = self._run(graph, "--order", "TRC001")
+
+        self.assertEqual(0, code, stderr)
+        self.assertEqual(["TRC001"], [c[1] for c in self.calls if c[0] == "acquire"])
+        self.assertEqual(["TRC001"], [o.order_id for o in self.ledger.order_results])
+        statuses = {row["order_id"]: row["load_status"] for row in self._batch_report()["orders"]}
+        self.assertEqual({"AAA111": "not_selected", "TRC001": "published"}, statuses)
+        finished = self._lines(stdout)[-1]
+        self.assertEqual(1, finished["order_count"])
+
+    def test_an_order_not_in_the_inbox_stops_the_run_before_any_step(self):
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+        code, stdout, stderr = self._run(graph, "--order", "ZZZ999")
+
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        (failure,) = self._lines(stderr)
+        self.assertEqual("batch_order_not_in_inbox", failure["reason"])
+        self.assertEqual("configuration", failure["stage"])
+        self.assertFalse((self.root / "reports").exists())
+        names = set(self._step_names())
+        self.assertFalse(names & (self._no_steps_after_scan() | {"record_order_result"}))
+        self.assertEqual(("finish_run", "run_failed"), self.calls[-1])
+
+    # -- recognise and skip (D-159, D-160) -------------------------------
+
+    def test_a_recognisable_order_is_recognised_without_a_load(self):
+        self._place_zip("TRC001")
+        proof = batch_plan.RecognitionProof("20261108T225016Z", "c" * 64, ("vmadd_address",))
+        self.recognition_answer = lambda order_id, local: proof
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+        code, stdout, stderr = self._run(graph)
+
+        self.assertEqual(0, code, stderr)
+        names = self._step_names()
+        self.assertLess(names.index("verify_recognised"), names.index("record_recognised"))
+        for step in ("acquire", "discover", "stage", "publish", "cleanup"):
+            self.assertNotIn(step, names)
+        (outcome,) = self.ledger.order_results
+        self.assertEqual("recognised", outcome.status.value)
+        self.assertEqual("published_by_earlier_run", outcome.reason.value)
+        self.assertEqual("20261108T225016Z", outcome.run_ts)
+        self.assertIsNotNone(outcome.artifact_sha256)
+        (row,) = self._batch_report()["orders"]
+        self.assertEqual("recognise_published", row["planned_action"])
+        self.assertEqual("recognised", row["load_status"])
+        self.assertEqual(["vmadd_address"], row["target_tables"])
+
+    def test_an_already_published_order_is_skipped_with_no_step(self):
+        sha = self._place_zip("TRC001")
+        self.published_answer = lambda order_id, digest: digest == sha
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+        code, stdout, stderr = self._run(graph)
+
+        self.assertEqual(0, code, stderr)
+        names = set(self._step_names())
+        self.assertFalse(names & (self._no_steps_after_scan() | {"recognition"}))
+        (outcome,) = self.ledger.order_results
+        self.assertEqual("skipped_published", outcome.status.value)
+        self.assertEqual(sha, outcome.artifact_sha256)
+
+    def test_a_published_read_failure_fails_only_that_order(self):
+        self._place_zip("AAA111")
+
+        def failing(order_id, sha):
+            raise batch_plan.StepFailure(ReasonCode.DB_AUDIT_READ_FAILED)
+
+        self.published_answer = failing
+        graph = _FakeGraph(
+            [
+                _message("TRC001", TRC001_RECEIVED),
+                _message("AAA111", TRC001_RECEIVED - timedelta(days=1)),
+            ]
+        )
+
+        code, stdout, stderr = self._run(graph)
+
+        self.assertEqual(1, code)
+        (failure,) = self._lines(stderr)
+        self.assertEqual(("db_audit_read_failed", "AAA111"), (failure["reason"], failure["order_id"]))
+        statuses = {o.order_id: o.status.value for o in self.ledger.order_results}
+        self.assertEqual({"AAA111": "failed", "TRC001": "published"}, statuses)
+        self.assertEqual(["TRC001"], [c[1] for c in self.calls if c[0] == "acquire"])
+
+    # -- run-level failures and interrupts -------------------------------
+
+    def test_a_held_lock_exits_1_before_the_scan(self):
+        self.lock_error = batch_plan.RunFailure(ReasonCode.BATCH_LOCK_HELD)
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+        code, stdout, stderr = self._run(graph)
+
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        (failure,) = self._lines(stderr)
+        self.assertEqual(
+            {
+                "event": "failure",
+                "stage": "batch",
+                "reason": "batch_lock_held",
+                "hint": "wait_for_the_running_batch_to_finish_then_rerun",
+            },
+            failure,
+        )
+        self.assertEqual(["locks"], self._step_names())
+        self.assertEqual(0, graph.factory_calls)
+        self.assertFalse((self.root / "reports").exists())
+
+    def test_a_lost_lock_stops_the_loop_and_records_run_failed(self):
+        graph = _FakeGraph(
+            [
+                _message("TRC001", TRC001_RECEIVED),
+                _message("AAA111", TRC001_RECEIVED - timedelta(days=1)),
+            ]
+        )
+        alive = iter([None])
+
+        def check_alive():
+            self.calls.append(("check_alive",))
+            if next(alive, "lost") == "lost":
+                raise batch_plan.RunFailure(ReasonCode.BATCH_LOCK_LOST)
+
+        factory = self.runtime_factory
+
+        def runtime_factory(*args, **kwargs):
+            import dataclasses
+
+            return dataclasses.replace(factory(*args, **kwargs), check_alive=check_alive)
+
+        self.runtime_factory = runtime_factory
+        code, stdout, stderr = self._run(graph)
+
+        self.assertEqual(1, code)
+        (failure,) = self._lines(stderr)
+        self.assertEqual("batch_lock_lost", failure["reason"])
+        self.assertEqual(["AAA111"], [c[1] for c in self.calls if c[0] == "acquire"])
+        self.assertEqual(["AAA111"], [o.order_id for o in self.ledger.order_results])
+        self.assertEqual(("finish_run", "run_failed"), self.calls[-1])
+        self.assertFalse((self.root / "reports").exists())
+
+    def test_an_interrupt_records_interrupted_and_propagates(self):
+        self.stage_failures["TRC001"] = KeyboardInterrupt()
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+        with self.assertRaises(KeyboardInterrupt):
+            self._run(graph)
+
+        self.assertEqual(("finish_run", "interrupted"), self.calls[-1])
+        self.assertNotIn("record_order_result", self._step_names())
+        # D-25: the zip and the run directory are kept.
+        self.assertTrue((self.artifacts / "Order_TRC001.zip").is_file())
+        self.assertTrue((self.root / "runs" / "TRC001" / "20261118T000000Z").is_dir())
+
+    def test_a_cleanup_failure_after_publish_keeps_the_order_published(self):
+        self.cleanup_error = OSError("busy")
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+        code, stdout, stderr = self._run(graph)
+
+        self.assertEqual(0, code)
+        (failure,) = self._lines(stderr)
+        self.assertEqual(
+            ("batch_cleanup_failed", "TRC001"), (failure["reason"], failure["order_id"])
+        )
+        (outcome,) = self.ledger.order_results
+        self.assertEqual("published", outcome.status.value)
+        self.assertEqual("batch_cleanup_failed", outcome.reason.value)
+        finished = self._lines(stdout)[-1]
+        self.assertEqual(("completed", 1, 0), (finished["result"], finished["published_count"], finished["failed_count"]))
+
+    def test_a_coded_library_failure_maps_to_its_reason_with_its_table(self):
+        class OwnedElsewhere(RuntimeError):
+            code = "pub_target_owned_by_other_order"
+            target_table = "vmadd_address"
+            owner_order_id = "BBB222"
+
+        self.stage_failures["TRC001"] = OwnedElsewhere()
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+        code, stdout, stderr = self._run(graph)
+
+        self.assertEqual(1, code)
+        (failure,) = self._lines(stderr)
+        self.assertEqual(
+            {
+                "event": "failure",
+                "stage": "db_publish",
+                "reason": "pub_target_owned_by_other_order",
+                "hint": "resolve_target_table_ownership_before_publishing",
+                "order_id": "TRC001",
+                "target_table": "vmadd_address",
+                "owner_order_id": "BBB222",
+            },
+            failure,
+        )
+        (outcome,) = self.ledger.order_results
+        self.assertEqual(("vmadd_address", "BBB222"), (outcome.target_table, outcome.owner_order_id))
+        self.assertIsNotNone(outcome.artifact_sha256)  # record_intake had returned
+
+    def test_a_ledger_failure_on_the_order_result_forces_exit_1(self):
+        self.ledger.fail_order_result_for = {"TRC001"}
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+        code, stdout, stderr = self._run(graph)
+
+        self.assertEqual(1, code)
+        (failure,) = self._lines(stderr)
+        self.assertEqual(("db_audit_record_failed", "TRC001"), (failure["reason"], failure["order_id"]))
+        self.assertEqual("completed_with_failures", self._lines(stdout)[-1]["result"])
+
+    def test_a_real_discovery_failure_renders_exactly_one_failure_line(self):
+        # The acquired "zip" is not an archive; its sidecar hash matches, so
+        # the REAL run_discovery fails at extraction. Its own failure line is
+        # not forwarded: the order renders one line, with its order ID.
+        def bad_acquire(row, local, decision):
+            self.calls.append(("acquire", row.order_id))
+            self.artifacts.mkdir(exist_ok=True)
+            path = self.artifacts / f"Order_{row.order_id}.zip"
+            path.write_bytes(b"not a zip archive")
+            data = path.read_bytes()
+            sha256 = hashlib.sha256(data).hexdigest()
+            download.write_provenance_sidecar(
+                path,
+                order_id=row.order_id,
+                message_fingerprint=_fingerprint(row.order_id),
+                sha256=sha256,
+                byte_count=len(data),
+            )
+            return batch_plan.AcquiredZip(
+                path, sha256, len(data), _fingerprint(row.order_id), "email_download"
+            )
+
+        self._acquire = bad_acquire
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+        code, stdout, stderr = self._run(graph)
+
+        self.assertEqual(1, code)
+        (failure,) = self._lines(stderr)
+        self.assertEqual("TRC001", failure["order_id"])
+        self.assertIn(failure["stage"], {"extraction", "artifact_verify"})
+        (outcome,) = self.ledger.order_results
+        self.assertEqual(("failed", failure["reason"]), (outcome.status.value, outcome.reason.value))
+        self.assertNotIn("stage", [c[0] for c in self.calls])
+
+    # -- edges ------------------------------------------------------------
+
+    def test_an_empty_inbox_writes_an_empty_report_and_exits_0(self):
+        graph = _FakeGraph([])
+
+        code, stdout, stderr = self._run(graph)
+
+        self.assertEqual(0, code, stderr)
+        self.assertEqual("", stderr)
+        report = self._batch_report()
+        self.assertEqual([], report["orders"])
+        self.assertEqual(0, report["totals"]["orders"])
+        self.assertEqual(
+            {
+                "event": "batch_run_finished",
+                "report_directory": report_directory_name(RUN_TIME),
+                "report_file": "batch.json",
+                "result": "completed",
+                "order_count": 0,
+                "published_count": 0,
+                "recognised_count": 0,
+                "skipped_published_count": 0,
+                "failed_count": 0,
+                "skipped_disk_space_count": 0,
+                "waiting_for_zip_count": 0,
+                "held_for_review_count": 0,
+                "not_processed_count": 0,
+            },
+            self._lines(stdout)[-1],
+        )
+        self.assertEqual(
+            ["begin_run", "finish_run"],
+            [c[0] for c in self.calls if c[0] in {"begin_run", "finish_run"}],
+        )
+        self.assertEqual(("finish_run", "completed"), self.calls[-1])
+
+    def test_orders_in_the_same_clock_second_get_increasing_run_timestamps(self):
+        # Equal expiry (same received time): processed in order-ID order.
+        graph = _FakeGraph(
+            [
+                _message("TRC001", TRC001_RECEIVED),
+                _message("AAA111", TRC001_RECEIVED),
+            ]
+        )
+
+        code, stdout, stderr = self._run(graph)
+
+        self.assertEqual(0, code, stderr)
+        self.assertEqual(["AAA111", "TRC001"], [c[1] for c in self.calls if c[0] == "acquire"])
+        stamps = [discovered.run_timestamp for _, discovered in self.discover_calls]
+        self.assertEqual(["20261118T000000Z", "20261118T000001Z"], stamps)
+        self.assertTrue((self.root / "runs" / "AAA111" / "20261118T000000Z").is_dir())
+        self.assertTrue((self.root / "runs" / "TRC001" / "20261118T000001Z").is_dir())
+
+    def test_the_run_timestamp_never_goes_backwards(self):
+        run_config = read_mailbox.load_discovery_config(self.config_path)
+        readings = iter(
+            [
+                RUN_TIME + timedelta(seconds=5),
+                RUN_TIME,  # the clock stepped back
+                RUN_TIME + timedelta(seconds=6, microseconds=500),
+            ]
+        )
+        seen = []
+
+        def fake_discovery(config, *, event_sink):
+            seen.append(config.run_timestamp)
+            raise batch_plan.StepFailure(ReasonCode.INTERNAL_FAILURE)
+
+        step = batch.make_discover_step(
+            run_config, clock=lambda: next(readings), event_sink=lambda event: None
+        )
+        acquired = batch_plan.AcquiredZip(FIXTURE, "a" * 64, 1, "0" * 16, "email_download")
+        from unittest import mock
+
+        with mock.patch.object(batch.discover_order, "run_discovery", fake_discovery):
+            for _ in range(3):
+                with self.assertRaises(batch_plan.StepFailure):
+                    step("TRC001", acquired)
+        self.assertEqual(
+            ["20261118T000005Z", "20261118T000006Z", "20261118T000007Z"], seen
+        )
+
+    def test_read_local_zip_states(self):
+        self.artifacts.mkdir()
+        n = 16
+        self.assertEqual(
+            batch_plan.LocalZipState.NONE,
+            batch.read_local_zip(self.artifacts, "TRC001", fingerprint_hex_chars=n).state,
+        )
+        (self.artifacts / "Order_TRC001.zip").write_bytes(b"zip")
+        self.assertEqual(
+            batch_plan.LocalZipState.BAD,
+            batch.read_local_zip(self.artifacts, "TRC001", fingerprint_hex_chars=n).state,
+        )
+        sha = self._place_zip("AAA111")
+        local = batch.read_local_zip(self.artifacts, "AAA111", fingerprint_hex_chars=n)
+        self.assertEqual(
+            (batch_plan.LocalZipState.OK, sha, _fingerprint("AAA111"), "email_download"),
+            (local.state, local.sha256, local.message_fingerprint, local.source),
+        )
+        # A fingerprint of another configured length can never match: BAD.
+        self.assertEqual(
+            batch_plan.LocalZipState.BAD,
+            batch.read_local_zip(self.artifacts, "AAA111", fingerprint_hex_chars=8).state,
+        )
+        # Only a sidecar: BAD. A symlinked zip: BAD.
+        (self.artifacts / "Order_AAA111.zip").unlink()
+        self.assertEqual(
+            batch_plan.LocalZipState.BAD,
+            batch.read_local_zip(self.artifacts, "AAA111", fingerprint_hex_chars=n).state,
+        )
+        (self.artifacts / "Order_AAA111.zip").symlink_to(FIXTURE)
+        self.assertEqual(
+            batch_plan.LocalZipState.BAD,
+            batch.read_local_zip(self.artifacts, "AAA111", fingerprint_hex_chars=n).state,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
