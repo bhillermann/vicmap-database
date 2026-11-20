@@ -768,5 +768,41 @@ class DownloadFailureMappingTest(unittest.TestCase):
         self._assert_untouched_before_download()
 
 
+
+class ResolveTargetRefusalTest(unittest.TestCase):
+    """resolve_download_target is public: its own refusals carry no URL and no chain."""
+
+    CASES = {
+        "origin": (_ready_mime(auth_results=AUTH_RESULTS_DKIM_FAIL), ReasonCode.ORIGIN_UNAUTHENTICATED),
+        "zero_links": (_ready_mime(()), ReasonCode.CANDIDATE_AMBIGUOUS),
+        "two_links": (_ready_mime((_url(), _url())), ReasonCode.CANDIDATE_AMBIGUOUS),
+        "other_order": (_ready_mime((_url("OTHER1"),)), ReasonCode.ORDER_ID_MISMATCH),
+        "other_host": (
+            _ready_mime((_url(prefix="https://downloads.example.com/x/"),)),
+            ReasonCode.DOWNLOAD_URL_REJECTED,
+        ),
+        "outside_prefix": (
+            _ready_mime((_url(prefix="https://s3.ap-southeast-2.amazonaws.com/other/"),)),
+            ReasonCode.DOWNLOAD_URL_REJECTED,
+        ),
+        "empty_mime": (b"", ReasonCode.GRAPH_SCAN_FAILED),
+    }
+
+    def test_each_refusal_is_closed_and_unchained(self):
+        for label, (mime, reason) in self.CASES.items():
+            with self.subTest(case=label):
+                harness = _Harness(self, older_pair=False)
+                harness.graph.mime_by_id[GRAPH_ID] = mime
+                with self.assertRaises(StepFailure) as caught:
+                    harness.resolve(_row())
+                error = caught.exception
+                self.assertIs(reason, error.reason)
+                self.assertEqual(reason.value, error.download_result)
+                self.assertIsNone(error.__cause__)
+                self.assertTrue(error.__suppress_context__)
+                for text in (str(error), repr(error), repr(error.args)):
+                    self.assertNotIn("https://", text)
+                    self.assertNotIn("amazonaws", text)
+
 if __name__ == "__main__":
     unittest.main()
