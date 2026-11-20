@@ -457,6 +457,18 @@ def _archive_existing(artifacts_dir: Path, order_id: str, supplied_at: datetime)
     return True
 
 
+def archive_existing_pair(artifacts_dir: Path, order_id: str, at: datetime) -> bool:
+    """D-137's ``_archive_existing``, public for its second caller, D-161's download."""
+
+    return _archive_existing(artifacts_dir, order_id, at)
+
+
+def restore_archived_pair(artifacts_dir: Path, order_id: str, at: datetime) -> None:
+    """D-137's ``_restore_archived``, public for its second caller, D-161's download."""
+
+    _restore_archived(artifacts_dir, order_id, at)
+
+
 class _OpenSource:
     """A preflighted source: its open descriptor, stream and recorded stats.
 
