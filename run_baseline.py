@@ -1,14 +1,23 @@
-"""Fifth CLI: the read-only whole-Inbox inventory (D-98, D-103).
+"""Fifth CLI: the whole-Inbox inventory and the batch (D-98, D-103).
 
-``run_baseline.py --inventory-only`` scans the entire Inbox once through the
-unchanged ``GraphMailbox``, classifies every trusted order, and writes one
-redacted ``reports/<UTC timestamp>/inventory.json``. It never downloads an
-artifact and never touches a database (INV-06).
+Two modes behind one command:
 
-Without the flag the command refuses with the closed-vocabulary failure
-``batch_processing_not_implemented`` before reading any config or touching the
-filesystem (D-98); Phase 9 adds the processing loop behind the same command.
-The report is written only after the scan has returned, so a Graph failure
+- ``run_baseline.py --inventory-only`` scans the entire Inbox once through
+  the unchanged ``GraphMailbox``, classifies every trusted order, and writes
+  one redacted ``reports/<UTC timestamp>/inventory.json``. It never
+  downloads an artifact and never touches a database (INV-06).
+- Without the flag it is the batch (Phase 9, D-98): ``--dry-run`` reports
+  each order's planned action and changes nothing; ``--order <ID>``
+  (repeatable) limits a real run to the named orders. The batch library,
+  ``vicmap_acquire.batch``, is imported lazily inside ``main`` and only on
+  this path, so the inventory-only process still loads no download,
+  database or process code. The batch runs only with a runtime from
+  ``batch_runtime_factory``; until Plan 09-08 supplies the locked, audited
+  production runtime, a batch invocation without one still refuses with
+  ``batch_processing_not_implemented`` before reading any config or
+  touching the filesystem.
+
+The inventory report is written only after the scan has returned, so a Graph failure
 part-way through leaves no report directory behind (D-102). ``ingest_zip.py``
 reuses ``scan_inventory`` as its fresh evidence and never reads a report from
 disk (D-139). Exit 0 means the
@@ -21,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -46,6 +56,7 @@ from vicmap_acquire.report import (
     assemble_inventory_report,
     write_inventory_report,
 )
+from vicmap_acquire.subjects import _ORDER_ID_PATTERN
 
 
 @dataclass(frozen=True)
@@ -137,15 +148,19 @@ def _render_failure_safely(event: SafeFailure) -> None:
         pass
 
 
+_ORDER_ID = re.compile(_ORDER_ID_PATTERN)
+
+
 def main(
     argv: list[str] | None = None,
     *,
     graph_factory: Callable[..., object] = GraphMailbox,
     clock: Callable[[], datetime] = _utc_now,
     environ: Mapping[str, str] | None = None,
+    batch_runtime_factory: Callable[..., object] | None = None,
 ) -> int:
     parser = argparse.ArgumentParser(
-        description="Inventory every Vicmap DataShare order in the mailbox (read-only)"
+        description="Inventory or process every Vicmap DataShare order in the mailbox"
     )
     parser.add_argument("--config", type=Path, default=Path("vicmap.toml"))
     parser.add_argument(
@@ -153,13 +168,56 @@ def main(
         action="store_true",
         help="Scan the whole Inbox and write a report; download nothing.",
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Batch: report each order's planned action; download and load nothing.",
+    )
+    parser.add_argument(
+        "--order",
+        action="append",
+        metavar="ORDER_ID",
+        help="Batch: process only this order (repeatable); never bypasses eligibility.",
+    )
     args = parser.parse_args(argv)
+    for order_id in args.order or ():
+        if _ORDER_ID.fullmatch(order_id) is None:
+            parser.error("--order must be a six-character order ID")
+    if args.inventory_only and (args.dry_run or args.order):
+        parser.error("--inventory-only cannot be combined with --dry-run or --order")
 
     if not args.inventory_only:
-        # D-98: refuse before any config read, graph construction or
-        # filesystem access. Never silently run inventory.
-        _render_failure_safely(SafeFailure(ReasonCode.BATCH_PROCESSING_NOT_IMPLEMENTED))
-        return 1
+        if batch_runtime_factory is None:
+            # D-98: until the locked, audited production runtime exists
+            # (Plan 09-08), refuse before any config read, graph
+            # construction or filesystem access. Never silently run inventory.
+            _render_failure_safely(
+                SafeFailure(ReasonCode.BATCH_PROCESSING_NOT_IMPLEMENTED)
+            )
+            return 1
+        # Lazy: only the batch path loads the batch library (INV-06).
+        from vicmap_acquire import batch
+
+        scan_environ = os.environ if environ is None else environ
+        try:
+            runtime = batch_runtime_factory(
+                args.config, scan_environ, graph_factory=graph_factory, clock=clock
+            )
+        except AcquisitionFailure as error:
+            _render_failure_safely(error.failure)
+            return 1
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:
+            _render_failure_safely(SafeFailure(ReasonCode.INTERNAL_FAILURE))
+            return 1
+        return batch.run_batch(
+            runtime,
+            batch.BatchOptions(
+                dry_run=args.dry_run, order_filter=tuple(args.order or ())
+            ),
+            clock=clock,
+        )
 
     try:
         config = load_inventory_config(args.config)

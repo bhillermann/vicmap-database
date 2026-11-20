@@ -1163,6 +1163,92 @@ def _imported_modules(path: Path) -> set[str]:
     return modules
 
 
+class BatchCliFlagTest(_CliCase):
+    """09-01: the batch flags (D-157) and the refusal that stays until Plan
+    09-08 supplies the locked, audited production runtime (D-98)."""
+
+    def _exit_code_of_usage_error(self, argv):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as caught:
+                run_baseline.main(
+                    argv,
+                    graph_factory=_raising_factory,
+                    clock=lambda: RUN_TIME,
+                    environ={},
+                    batch_runtime_factory=_raising_factory,
+                )
+        self.assertEqual("", stdout.getvalue())
+        return caught.exception.code
+
+    def test_inventory_only_cannot_be_combined_with_batch_flags(self):
+        for extra in (["--dry-run"], ["--order", "TRC001"]):
+            with self.subTest(extra=extra):
+                self.assertEqual(
+                    2,
+                    self._exit_code_of_usage_error(
+                        ["--config", str(self.config_path), "--inventory-only", *extra]
+                    ),
+                )
+        self.assertEqual([], self._report_dirs())
+
+    def test_order_must_be_a_six_character_order_id(self):
+        for value in ("trc001", "TRC0011", "TRC01", "TRC/01", ""):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    2,
+                    self._exit_code_of_usage_error(
+                        ["--config", str(self.config_path), "--order", value]
+                    ),
+                )
+
+    def test_batch_flags_without_a_runtime_still_refuse_before_the_graph(self):
+        for extra in (["--dry-run"], ["--order", "TRC001"], ["--order", "TRC001", "--dry-run"]):
+            with self.subTest(extra=extra):
+                graph = _FakeGraph(_mixed_inbox())
+                code, stdout, stderr = self._run(
+                    graph.factory, argv=["--config", str(self.config_path), *extra]
+                )
+                self.assertEqual(1, code)
+                self.assertEqual("", stdout)
+                self.assertEqual(
+                    "batch_processing_not_implemented", self._single_line(stderr)["reason"]
+                )
+                self.assertEqual(0, graph.factory_calls)
+                self.assertEqual([], self._report_dirs())
+
+    def test_a_runtime_factory_failure_is_one_closed_failure(self):
+        from vicmap_acquire.config import AcquisitionFailure
+
+        def failing_factory(*_args, **_kwargs):
+            raise AcquisitionFailure("config_invalid")
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = run_baseline.main(
+                ["--config", str(self.config_path), "--dry-run"],
+                graph_factory=_raising_factory,
+                clock=lambda: RUN_TIME,
+                environ={},
+                batch_runtime_factory=failing_factory,
+            )
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout.getvalue())
+        self.assertEqual("config_invalid", self._single_line(stderr.getvalue())["reason"])
+
+    def test_the_batch_library_is_imported_only_inside_main(self):
+        tree = ast.parse(Path(run_baseline.__file__).read_text(encoding="utf-8"))
+        top_level = set()
+        for node in tree.body:
+            if isinstance(node, ast.ImportFrom):
+                top_level.add(node.module)
+                top_level.update(f"{node.module}.{alias.name}" for alias in node.names)
+            elif isinstance(node, ast.Import):
+                top_level.update(alias.name for alias in node.names)
+        self.assertNotIn("vicmap_acquire.batch", top_level)
+        self.assertIn("vicmap_acquire.batch", _imported_modules(Path(run_baseline.__file__)))
+
+
 class InventoryOnlyNoSideEffectsTest(_CliCase):
     """INV-06 / PROHIB-15: no artifact request and no database connection."""
 

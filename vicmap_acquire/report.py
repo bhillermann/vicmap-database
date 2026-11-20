@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -20,6 +22,16 @@ from vicmap_acquire import evidence, inventory
 
 REPORT_FILENAME = "inventory.json"
 REPORT_SCHEMA_VERSION = 1
+# RPT-01b (Phase 9): the batch report, written beside inventory.json in the
+# same report directory so adopt_tables.py still finds its inventory input.
+BATCH_REPORT_FILENAME = "batch.json"
+# load_status values for an order the run did not act on: filtered out by
+# --order (D-157), or a --dry-run row (nothing runs).
+NOT_SELECTED = "not_selected"
+NOT_RUN = "not_run"
+# last_published_delivery for an order the audit proves was never published.
+NONE = "none"
+_BATCH_MODES = frozenset({"batch", "dry_run"})
 
 # RPT-01: fields later phases fill in (Phases 9/10) are an explicit literal
 # now, so the report shape never changes when they arrive.
@@ -369,4 +381,218 @@ def write_inventory_report(
         if isinstance(error, Exception):
             raise InventoryReportWriteFailed() from None
         raise
+    return report_path
+
+
+@dataclass(frozen=True)
+class LastPublishedEntry:
+    """RPT-01b: the newest published delivery of one order (Plan 09-09)."""
+
+    artifact_sha256: str
+    message_fingerprint: str
+    run_ts: str
+    published_at: datetime
+    origin: str
+
+
+@dataclass(frozen=True)
+class BatchOrderEntry:
+    """What one batch run knows about one scanned order.
+
+    ``target_tables`` of ``None`` means not yet known. ``last_published`` is
+    a ``LastPublishedEntry``, ``NONE`` or ``NOT_YET_KNOWN``. The download and
+    review fields are carried for Plan 09-07, which renders them.
+    """
+
+    order_id: str
+    planned_action: str
+    load_status: str
+    reason: str | None = None
+    target_tables: tuple[str, ...] | None = None
+    last_published: object = NOT_YET_KNOWN
+    link_age_seconds: int | None = None
+    download_result: str | None = None
+    review_ack: tuple[str, ...] = ()
+
+
+_RUN_TIMESTAMP_DIGITS = frozenset("0123456789")
+
+
+def _require_run_timestamp(value: object) -> str:
+    """``%Y%m%dT%H%M%SZ``: a run folder's own name."""
+
+    if (
+        not isinstance(value, str)
+        or len(value) != 16
+        or value[8] != "T"
+        or value[15] != "Z"
+        or not all(c in _RUN_TIMESTAMP_DIGITS for c in value[:8] + value[9:15])
+    ):
+        raise ValueError("run_ts is not a run timestamp")
+    return value
+
+
+def _last_published_row(value: object, fingerprint_hex_chars: int) -> object:
+    if isinstance(value, str) and value in (NONE, NOT_YET_KNOWN):
+        return value
+    if not isinstance(value, LastPublishedEntry):
+        raise ValueError("last_published is not a LastPublishedEntry, none or not_yet_known")
+    sha = value.artifact_sha256
+    if not isinstance(sha, str) or evidence._HEX_64.fullmatch(sha) is None:
+        raise ValueError("artifact_sha256 must be 64 lowercase hex characters")
+    return {
+        "artifact_sha256_prefix": sha[:fingerprint_hex_chars],
+        "message_fingerprint": evidence._require_fingerprint(
+            value.message_fingerprint, fingerprint_hex_chars
+        ),
+        "run_ts": _require_run_timestamp(value.run_ts),
+        "published_at": evidence._require_utc_timestamp(value.published_at),
+        "origin": evidence._require_closed(
+            value.origin, evidence._ARTIFACT_ORIGINS, "origin"
+        ),
+    }
+
+
+_LOAD_STATUSES = evidence._BATCH_ORDER_STATUSES | {NOT_SELECTED, NOT_RUN}
+
+
+def _batch_order_row(
+    order: "inventory.OrderInventory",
+    entry: BatchOrderEntry,
+    *,
+    fingerprint_hex_chars: int,
+) -> dict[str, object]:
+    if not isinstance(entry, BatchOrderEntry) or entry.order_id != order.order_id:
+        raise ValueError("batch entry does not belong to this order")
+    row = _order_row(order, fingerprint_hex_chars=fingerprint_hex_chars)
+    if entry.target_tables is None:
+        target_tables: object = NOT_YET_KNOWN
+        layers: object = NOT_YET_KNOWN
+    else:
+        if not isinstance(entry.target_tables, tuple):
+            raise ValueError("target_tables must be a tuple or None")
+        target_tables = sorted(
+            evidence._require_target_table(table) for table in entry.target_tables
+        )
+        layers = evidence._require_count(len(target_tables))
+    row["planned_action"] = evidence._require_closed(
+        entry.planned_action, evidence._BATCH_PLANNED_ACTIONS, "planned_action"
+    )
+    row["load_status"] = evidence._require_closed(
+        entry.load_status, _LOAD_STATUSES, "load_status"
+    )
+    row["reason"] = (
+        evidence.NOT_APPLICABLE
+        if entry.reason is None
+        else evidence._require_batch_reason(entry.reason)
+    )
+    row["target_tables"] = target_tables
+    row["layers"] = layers
+    row["last_published_delivery"] = _last_published_row(
+        entry.last_published, fingerprint_hex_chars
+    )
+    return row
+
+
+def assemble_batch_report(
+    result: "inventory.InventoryResult",
+    *,
+    mode: str,
+    run_id: str,
+    entries: Mapping[str, BatchOrderEntry],
+    fingerprint_hex_chars: int,
+) -> dict[str, object]:
+    """Assemble the redacted batch report (RPT-01b) from one scan and the
+    run's per-order entries.
+
+    It is the inventory report's scan fields and order rows, with each
+    order's four ``not_yet_known`` fields filled from its entry where the
+    run knows them, plus its planned action, load status and reason. Every
+    scanned order needs exactly one entry. Every scalar passes an
+    ``evidence`` validator; a ``ValueError`` aborts assembly, so no partial
+    or unsafe report is ever written (RPT-03).
+    """
+
+    if mode not in _BATCH_MODES or not isinstance(mode, str):
+        raise ValueError("mode must be batch or dry_run")
+    run_id = evidence._require_report_directory(run_id)
+    scanned = {order.order_id for order in result.orders}
+    if set(entries) != scanned or len(scanned) != len(result.orders):
+        raise ValueError("every scanned order needs exactly one batch entry")
+
+    inventory_report = assemble_inventory_report(
+        result, fingerprint_hex_chars=fingerprint_hex_chars
+    )
+    orders = [
+        _batch_order_row(
+            order, entries[order.order_id], fingerprint_hex_chars=fingerprint_hex_chars
+        )
+        for order in sorted(result.orders, key=lambda order: order.order_id)
+    ]
+    totals: dict[str, int] = {"orders": evidence._require_count(len(orders))}
+    for status in sorted(_LOAD_STATUSES):
+        totals[status] = evidence._require_count(
+            sum(1 for row in orders if row["load_status"] == status)
+        )
+
+    return {
+        "report": "batch",
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "mode": mode,
+        "run_id": run_id,
+        "scan_reference_time": inventory_report["scan_reference_time"],
+        "expiry_margin_seconds": inventory_report["expiry_margin_seconds"],
+        "link_retention_days": inventory_report["link_retention_days"],
+        "messages_scanned": inventory_report["messages_scanned"],
+        "totals": totals,
+        "orders": orders,
+        "operator_actions": inventory_report["operator_actions"],
+        "informational": inventory_report["informational"],
+        "collisions": NOT_YET_KNOWN,
+    }
+
+
+def write_batch_report(report_directory: Path, report: dict) -> Path:
+    """Durably write ``report`` as ``batch.json`` in an existing report
+    directory (the one ``write_inventory_report`` just created).
+
+    The same canonical JSON and ASCII refusal as the inventory report, a
+    same-directory temp file, flush and fsync, then ``os.link`` as the one
+    commit point, so an existing ``batch.json`` is never replaced. Any fault
+    raises ``InventoryReportWriteFailed`` after removing this call's own
+    temp file; the directory and its inventory.json are left as they are.
+    """
+
+    report_directory = Path(report_directory)
+    report_path = report_directory / BATCH_REPORT_FILENAME
+    temp_path: Path | None = None
+    try:
+        try:
+            canonical = json.dumps(
+                report, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            )
+            if not canonical.isascii():
+                raise ValueError("report is not pure ASCII")
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=report_directory,
+                prefix=".batch.",
+                suffix=".json.tmp",
+                delete=False,
+            ) as handle:
+                temp_path = Path(handle.name)
+                handle.write(canonical + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.link(temp_path, report_path)
+            _fsync_directory(report_directory)
+        finally:
+            if temp_path is not None:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+    except Exception:
+        raise InventoryReportWriteFailed() from None
     return report_path
