@@ -10,6 +10,7 @@ provisioning step.
 from __future__ import annotations
 
 import ast
+import dataclasses
 import os
 import random
 import re
@@ -1053,6 +1054,341 @@ class LiveAuditRecordTest(_LiveAuditMixin, unittest.TestCase):
         self.assertEqual(order, mine[0].order_id)
         self.assertEqual("publish", mine[0].source)
         self.assertEqual("c" * 64, mine[0].manifest_digest)
+
+
+# ---------------------------------------------------------------------------
+# 09-04: the batch ledger (D-170, D-176, D-163).
+# ---------------------------------------------------------------------------
+
+_RUN_ID = "20261120T103000123456Z"
+_RUN_TS = "20261120T103001Z"
+
+
+def _run_order(**overrides):
+    fields = dict(
+        run_id=_RUN_ID,
+        order_id="ORD1",
+        status="failed",
+        reason="pub_target_owned_by_other_order",
+        artifact_sha256=_SHA,
+        message_fingerprint=_FP,
+        run_ts=_RUN_TS,
+        review_ack=("abcdef12", "0123456789abcdef"),
+        target_table="vmadd_address",
+        owner_order_id="OTHER1",
+        link_age_seconds=3600,
+        download_result="downloaded",
+    )
+    fields.update(overrides)
+    return audit.RunOrderRecord(**fields)
+
+
+class _NoCommitCursor(_InsertSelectCursor):
+    """An ``_InsertSelectCursor`` whose connection would fail the test if
+    anything asked it to commit."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.connection = mock.Mock()
+        self.connection.commit.side_effect = AssertionError("a writer committed")
+
+
+class BatchLedgerWriterTest(unittest.TestCase):
+    """No database. Every scalar is validated before any statement; the INSERT
+    names only its own table; nothing commits."""
+
+    def test_a_started_and_a_finished_row_insert_once_each(self):
+        cursor = _NoCommitCursor()
+        audit.record_batch_run(cursor, run_id=_RUN_ID, phase="started")
+        audit.record_batch_run(
+            cursor,
+            run_id=_RUN_ID,
+            phase="finished",
+            result="completed_with_failures",
+            order_count=3,
+            published_count=1,
+            failed_count=2,
+        )
+        self.assertEqual(2, len(cursor.statements))
+        for text in cursor.statements:
+            self.assertTrue(text.startswith('INSERT INTO "vicmap_audit"."batch_runs"'), text)
+            self.assertIn("RETURNING run_id", text)
+            self.assertNotIn(_RUN_ID, text, "values travel as parameters")
+        self.assertEqual((_RUN_ID, "started", None, None, None, None), cursor.params[0])
+        self.assertEqual(
+            (_RUN_ID, "finished", "completed_with_failures", 3, 1, 2), cursor.params[1]
+        )
+        cursor.connection.commit.assert_not_called()
+
+    def test_every_invalid_batch_run_scalar_raises_before_any_statement(self):
+        finished = dict(
+            phase="finished",
+            result="completed",
+            order_count=0,
+            published_count=0,
+            failed_count=0,
+        )
+        cases = {
+            "report-dir in seconds form": dict(run_id=_RUN_TS, phase="started"),
+            "run_id with suffix": dict(run_id=_RUN_ID + "x", phase="started"),
+            "run_id not str": dict(run_id=None, phase="started"),
+            "unknown phase": dict(run_id=_RUN_ID, phase="begun"),
+            "unknown phase, finished payload": {**finished, "run_id": _RUN_ID, "phase": "done"},
+            "capitalised phase, finished payload": {**finished, "run_id": _RUN_ID, "phase": "Finished"},
+            "started with result": dict(run_id=_RUN_ID, phase="started", result="completed"),
+            "started with a count": dict(run_id=_RUN_ID, phase="started", order_count=0),
+            "finished without result": {**finished, "run_id": _RUN_ID, "result": None},
+            "finished, open result": {**finished, "run_id": _RUN_ID, "result": "ok"},
+            "finished, negative count": {**finished, "run_id": _RUN_ID, "failed_count": -1},
+            "finished, missing count": {**finished, "run_id": _RUN_ID, "published_count": None},
+            "finished, bool count": {**finished, "run_id": _RUN_ID, "order_count": True},
+            "finished, float count": {**finished, "run_id": _RUN_ID, "order_count": 1.0},
+        }
+        for label, kwargs in cases.items():
+            with self.subTest(label):
+                cursor = _NoCommitCursor()
+                with self.assertRaises(ValueError):
+                    audit.record_batch_run(cursor, **kwargs)
+                self.assertEqual([], cursor.statements)
+
+    def test_every_closed_batch_result_is_accepted(self):
+        for result in ("completed", "completed_with_failures", "run_failed", "interrupted"):
+            with self.subTest(result):
+                cursor = _NoCommitCursor()
+                audit.record_batch_run(
+                    cursor,
+                    run_id=_RUN_ID,
+                    phase="finished",
+                    result=result,
+                    order_count=0,
+                    published_count=0,
+                    failed_count=0,
+                )
+                self.assertEqual(result, cursor.params[0][2])
+
+    def test_a_run_order_row_carries_every_field_as_a_parameter(self):
+        cursor = _NoCommitCursor()
+        audit.record_run_order(cursor, _run_order())
+        self.assertEqual(1, len(cursor.statements))
+        text = cursor.statements[0]
+        self.assertTrue(text.startswith('INSERT INTO "vicmap_audit"."run_orders"'), text)
+        self.assertIn("RETURNING run_id", text)
+        for table in ("outcomes", "batch_runs", "artifacts", "order_layers", "orders "):
+            self.assertNotIn(f'"{table.strip()}"', text)
+        self.assertEqual(
+            (
+                _RUN_ID,
+                "ORD1",
+                "failed",
+                "pub_target_owned_by_other_order",
+                _SHA,
+                _FP,
+                _RUN_TS,
+                "abcdef12,0123456789abcdef",
+                "vmadd_address",
+                "OTHER1",
+                3600,
+                "downloaded",
+            ),
+            cursor.params[0],
+        )
+        cursor.connection.commit.assert_not_called()
+
+    def test_optional_fields_become_null_and_an_empty_ack_is_null(self):
+        cursor = _NoCommitCursor()
+        audit.record_run_order(
+            cursor,
+            _run_order(
+                status="waiting_for_zip",
+                reason="awaiting_operator_zip",
+                artifact_sha256=None,
+                message_fingerprint=None,
+                run_ts=None,
+                review_ack=(),
+                target_table=None,
+                owner_order_id=None,
+                link_age_seconds=None,
+                download_result=None,
+            ),
+        )
+        self.assertEqual(
+            (_RUN_ID, "ORD1", "waiting_for_zip", "awaiting_operator_zip")
+            + (None,) * 8,
+            cursor.params[0],
+        )
+
+    def test_every_closed_status_and_both_reason_kinds_are_accepted(self):
+        for status in sorted(evidence._BATCH_ORDER_STATUSES):
+            with self.subTest(status=status):
+                audit.record_run_order(_NoCommitCursor(), _run_order(status=status))
+        for reason in sorted(evidence._BATCH_PLAN_REASONS) + ["batch_lock_lost", None]:
+            with self.subTest(reason=reason):
+                audit.record_run_order(_NoCommitCursor(), _run_order(reason=reason))
+        cursor = _NoCommitCursor()
+        audit.record_run_order(
+            cursor, _run_order(download_result="download_expired_or_missing")
+        )
+        self.assertEqual("download_expired_or_missing", cursor.params[0][11])
+
+    def test_every_invalid_run_order_scalar_raises_before_any_statement(self):
+        cases = {
+            "bad run_id": dict(run_id="20261120T103000Z"),
+            "bad order": dict(order_id="ORD-1"),
+            "open status": dict(status="loaded"),
+            "open reason": dict(reason="something_else"),
+            "63-char sha": dict(artifact_sha256="a" * 63),
+            "uppercase sha": dict(artifact_sha256="A" * 64),
+            "uppercase fingerprint": dict(message_fingerprint="ABCDEF12"),
+            "run_ts in report-directory form": dict(run_ts=_RUN_ID),
+            "empty review_ack element": dict(review_ack=("abcdef12", "")),
+            "uppercase review_ack element": dict(review_ack=("ABCDEF12",)),
+            "review_ack as a list": dict(review_ack=["abcdef12"]),
+            "review_ack as a str": dict(review_ack="abcdef12"),
+            "bad target": dict(target_table="Vmadd"),
+            "bad owner": dict(owner_order_id="x y"),
+            "negative link age": dict(link_age_seconds=-1),
+            "bool link age": dict(link_age_seconds=False),
+            "open download result": dict(download_result="fetched"),
+        }
+        for label, overrides in cases.items():
+            with self.subTest(label):
+                cursor = _NoCommitCursor()
+                with self.assertRaises(ValueError):
+                    audit.record_run_order(cursor, _run_order(**overrides))
+                self.assertEqual([], cursor.statements)
+        cursor = _NoCommitCursor()
+        with self.assertRaises(ValueError):
+            audit.record_run_order(cursor, {"run_id": _RUN_ID})
+        self.assertEqual([], cursor.statements)
+
+    def test_no_returned_row_fails_closed(self):
+        with self.assertRaises(audit.AuditFailure):
+            audit.record_batch_run(
+                _NoCommitCursor(returning=None), run_id=_RUN_ID, phase="started"
+            )
+        with self.assertRaises(audit.AuditFailure):
+            audit.record_run_order(_NoCommitCursor(returning=None), _run_order())
+
+    def test_read_run_orders_filters_by_parameter_and_splits_the_ack(self):
+        recorded = datetime(2026, 11, 20, 21, 30, tzinfo=timezone(timedelta(hours=11)))
+        row = (
+            _RUN_ID, "ORD1", "failed", None, None, None, None,
+            "abcdef12,0123456789abcdef", None, None, None, None, recorded,
+        )
+        empty_ack = row[:7] + (None,) + row[8:]
+        cursor = _NoCommitCursor(rows=[row, empty_ack])
+        records = audit.read_run_orders(cursor, order_id="ORD1", run_id=_RUN_ID)
+        self.assertEqual(("ORD1", "ORD1", _RUN_ID, _RUN_ID), cursor.params[0])
+        text = cursor.statements[0]
+        self.assertTrue(text.startswith("SELECT"), text)
+        self.assertIn('FROM "vicmap_audit"."run_orders"', text)
+        self.assertIn("ORDER BY run_id, order_id", text)
+        self.assertEqual(("abcdef12", "0123456789abcdef"), records[0].review_ack)
+        self.assertEqual((), records[1].review_ack)
+        self.assertEqual(timedelta(0), records[0].recorded_at.utcoffset())
+        self.assertEqual(recorded, records[0].recorded_at)
+
+        cursor = _NoCommitCursor(rows=[])
+        self.assertEqual((), audit.read_run_orders(cursor))
+        self.assertEqual((None, None, None, None), cursor.params[0])
+        for bad in (dict(order_id="ORD-1"), dict(run_id=_RUN_TS)):
+            with self.subTest(bad):
+                cursor = _NoCommitCursor()
+                with self.assertRaises(ValueError):
+                    audit.read_run_orders(cursor, **bad)
+                self.assertEqual([], cursor.statements)
+
+
+class LiveBatchLedgerTest(_LiveAuditMixin, unittest.TestCase):
+    """The tracer's live half: the v2 script text, then a started row, two
+    run_orders rows and a finished row written as ``vicmap_loader`` and read
+    back equal, all inside one rolled-back superuser transaction. It never
+    skips for want of the real tables: the script creates them in the
+    transaction."""
+
+    def test_the_loader_writes_a_run_and_reads_it_back(self):
+        pid = os.getpid()
+        run_id = f"20000101T000000{pid % 1000000:06d}Z"
+        order_a = f"LTBA{pid}"
+        order_b = f"LTBB{pid}"
+        sha = f"{pid:064x}"[-64:]
+        fingerprint = f"{pid:016x}"[-16:]
+        _connection, cursor = self._provisioned_transaction()
+        cursor.execute("SET ROLE vicmap_loader")
+
+        audit.record_batch_run(cursor, run_id=run_id, phase="started")
+        self.assertTrue(
+            audit.record_artifact(
+                cursor,
+                artifact_sha256=sha,
+                order_id=order_a,
+                byte_count=10,
+                origin="email_download",
+                message_fingerprint=fingerprint,
+            )
+        )
+        published = _run_order(
+            run_id=run_id,
+            order_id=order_a,
+            status="published",
+            reason=None,
+            artifact_sha256=sha,
+            message_fingerprint=fingerprint,
+            run_ts="20000101T000000Z",
+            review_ack=(fingerprint,),
+            target_table=f"livetest_bl_{pid}",
+            owner_order_id=None,
+            link_age_seconds=42,
+            download_result="downloaded",
+        )
+        waiting = _run_order(
+            run_id=run_id,
+            order_id=order_b,
+            status="waiting_for_zip",
+            reason="awaiting_operator_zip",
+            artifact_sha256=None,
+            message_fingerprint=None,
+            run_ts=None,
+            review_ack=(),
+            target_table=None,
+            owner_order_id=None,
+            link_age_seconds=None,
+            download_result=None,
+        )
+        audit.record_run_order(cursor, waiting)
+        audit.record_run_order(cursor, published)
+        audit.record_batch_run(
+            cursor,
+            run_id=run_id,
+            phase="finished",
+            result="completed",
+            order_count=2,
+            published_count=1,
+            failed_count=0,
+        )
+
+        read = audit.read_run_orders(cursor, run_id=run_id)
+        self.assertEqual((order_a, order_b), tuple(r.order_id for r in read))
+        for expected, got in zip((published, waiting), read):
+            self.assertEqual(timedelta(0), got.recorded_at.utcoffset())
+            self.assertEqual(expected, dataclasses.replace(got, recorded_at=None))
+        self.assertEqual(
+            (read[1],), audit.read_run_orders(cursor, order_id=order_b, run_id=run_id)
+        )
+        cursor.execute(
+            "SELECT phase, result, order_count, published_count, failed_count "
+            "FROM vicmap_audit.batch_runs WHERE run_id = %s ORDER BY phase DESC",
+            (run_id,),
+        )
+        self.assertEqual(
+            [("started", None, None, None, None), ("finished", "completed", 2, 1, 0)],
+            cursor.fetchall(),
+        )
+
+        cursor.execute("SAVEPOINT repeat")
+        with self.assertRaises(pg_errors.UniqueViolation):
+            audit.record_batch_run(cursor, run_id=run_id, phase="started")
+        cursor.execute("ROLLBACK TO SAVEPOINT repeat")
 
 
 # ---------------------------------------------------------------------------

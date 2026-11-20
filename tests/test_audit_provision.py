@@ -1,4 +1,4 @@
-"""Tests for ``db/provision_vicmap_audit_v2.sql`` (D-114, D-115, D-116, D-131).
+"""Tests for ``db/provision_vicmap_audit_v2.sql`` (D-114..D-116, D-131, D-170, D-176).
 
 The text checks need no database. The live checks execute the repository
 file's own text -- never a copy -- inside a superuser transaction that is
@@ -17,7 +17,22 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT_PATH = REPO_ROOT / "db" / "provision_vicmap_audit_v2.sql"
 
-TABLES = ("orders", "messages", "artifacts", "order_layers", "adoptions", "outcomes")
+TABLES = (
+    "orders",
+    "messages",
+    "artifacts",
+    "order_layers",
+    "adoptions",
+    "outcomes",
+    "batch_runs",
+    "run_orders",
+)
+
+# The column each table's denied-UPDATE probe sets to itself: batch_runs has
+# no order_id, so the probe must be per table (RESEARCH Pattern 6).
+UPDATE_PROBE_COLUMN = {table: "order_id" for table in TABLES}
+UPDATE_PROBE_COLUMN["batch_runs"] = "run_id"
+UPDATE_PROBE_COLUMN["run_orders"] = "run_id"
 
 
 def _script_text() -> str:
@@ -40,14 +55,59 @@ class ProvisionAuditV2ScriptTest(unittest.TestCase):
         self.text = _script_text()
         self.code = _strip_comments(self.text)
 
-    def test_exactly_six_tables_are_created_idempotently(self):
+    def test_exactly_eight_tables_are_created_idempotently(self):
         created = re.findall(
             r"CREATE TABLE IF NOT EXISTS vicmap_audit\.([a-z_]+)\s*\(", self.code
         )
         self.assertEqual(sorted(TABLES), sorted(created))
         self.assertEqual(
-            6, len(re.findall(r"\bCREATE TABLE\b", self.code)), "no bare CREATE TABLE"
+            8, len(re.findall(r"\bCREATE TABLE\b", self.code)), "no bare CREATE TABLE"
         )
+
+    def test_batch_tables_follow_d170_d176(self):
+        batch_runs = self._table_body("batch_runs")
+        self.assertIn("PRIMARY KEY (run_id, phase)", batch_runs)
+        self.assertIn("CHECK (phase IN ('started', 'finished'))", batch_runs)
+        self.assertIn("CHECK ((phase = 'finished') = (result IS NOT NULL))", batch_runs)
+        self.assertIn("CHECK (run_id ~ '^[0-9]{8}T[0-9]{12}Z$')", batch_runs)
+        run_orders = self._table_body("run_orders")
+        self.assertIn("PRIMARY KEY (run_id, order_id)", run_orders)
+        self.assertIn("CHECK (run_id ~ '^[0-9]{8}T[0-9]{12}Z$')", run_orders)
+        sha_line = next(
+            line.strip()
+            for line in run_orders.splitlines()
+            if line.strip().startswith("artifact_sha256 ")
+        )
+        self.assertEqual(
+            "artifact_sha256 text REFERENCES vicmap_audit.artifacts (artifact_sha256),",
+            sha_line,
+        )
+        self.assertNotIn("NOT NULL", sha_line, "nullable: an order can fail first")
+        self.assertIn(
+            "CHECK (run_ts IS NULL OR run_ts ~ '^[0-9]{8}T[0-9]{6}Z$')", run_orders
+        )
+        for column in (
+            "review_ack",
+            "target_table",
+            "owner_order_id",
+            "link_age_seconds",
+            "download_result",
+        ):
+            self.assertRegex(run_orders, rf"\n\s*{column} (text|bigint) CHECK")
+        self.assertIn(
+            "CREATE INDEX IF NOT EXISTS run_orders_order_id_idx "
+            "ON vicmap_audit.run_orders (order_id, run_id);",
+            self.code,
+        )
+
+    def _table_body(self, table):
+        match = re.search(
+            rf"CREATE TABLE IF NOT EXISTS vicmap_audit\.{table} \((.*?)\n\);",
+            self.code,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(match, table)
+        return match.group(1)
 
     def test_grants_are_select_insert_on_each_table_and_usage_on_schema(self):
         grants = [
@@ -164,6 +224,8 @@ class LiveProvisionAuditV2Test(_LiveProvisionMixin, unittest.TestCase):
     def setUp(self):
         self.pid = os.getpid()
         self.text = _script_text()
+        # A run_id no real run can have: the microsecond field carries the pid.
+        self.run_id = f"20000101T000000{self.pid % 1000000:06d}Z"
 
     def _present_before(self, connection) -> bool:
         with connection.cursor() as cursor:
@@ -218,7 +280,21 @@ class LiveProvisionAuditV2Test(_LiveProvisionMixin, unittest.TestCase):
                 "VALUES (%s, %s, '20261105T000000Z', 'loaded')",
                 (order_id, sha),
             ),
+            (
+                "batch_runs",
+                "INSERT INTO vicmap_audit.batch_runs (run_id, phase) "
+                "VALUES (%s, 'started')",
+                (self.run_id,),
+            ),
+            (
+                "run_orders",
+                "INSERT INTO vicmap_audit.run_orders "
+                "(run_id, order_id, status, artifact_sha256) "
+                "VALUES (%s, %s, 'published', %s)",
+                (self.run_id, order_id, sha),
+            ),
         )
+        self.assertEqual(set(TABLES), {name for name, _s, _p in statements})
         for name, statement, params in statements:
             cursor.execute(statement, params)
         return order_id, sha, target
@@ -234,7 +310,11 @@ class LiveProvisionAuditV2Test(_LiveProvisionMixin, unittest.TestCase):
             order_id, _sha, target = self._insert_one_valid_row_per_table(cursor)
             for table in TABLES:
                 for verb, statement in (
-                    ("UPDATE", f"UPDATE vicmap_audit.{table} SET order_id = order_id"),
+                    (
+                        "UPDATE",
+                        f"UPDATE vicmap_audit.{table} SET "
+                        f"{UPDATE_PROBE_COLUMN[table]} = {UPDATE_PROBE_COLUMN[table]}",
+                    ),
                     ("DELETE", f"DELETE FROM vicmap_audit.{table}"),
                     ("TRUNCATE", f"TRUNCATE vicmap_audit.{table}"),
                 ):
@@ -287,6 +367,121 @@ class LiveProvisionAuditV2Test(_LiveProvisionMixin, unittest.TestCase):
                     (f"livetest_prov%{self.pid}",),
                 )
                 self.assertEqual(0, cursor.fetchone()[0])
+        connection.rollback()
+
+    def test_batch_table_constraints_fire_as_the_loader(self):
+        """D-170/D-176: every CHECK, key and foreign key on the two batch
+        tables rejects a bad row, and the nullable columns accept NULL."""
+
+        from psycopg import errors as pg_errors
+
+        pid = self.pid
+        run_id = self.run_id
+        order_id = f"LTC{pid}"
+        sha = f"{pid:064x}"[-64:]
+        absent_sha = "e" * 64
+        connection = self._open_rolled_back_superuser()
+        with connection.cursor() as cursor:
+            self._run_script_twice(cursor)
+            cursor.execute("SET ROLE vicmap_loader")
+            cursor.execute(
+                "INSERT INTO vicmap_audit.artifacts "
+                "(artifact_sha256, order_id, byte_count, origin) "
+                "VALUES (%s, %s, 10, 'email_download')",
+                (sha, order_id),
+            )
+            cursor.execute(
+                "INSERT INTO vicmap_audit.batch_runs (run_id, phase) VALUES (%s, 'started')",
+                (run_id,),
+            )
+            cursor.execute(
+                "INSERT INTO vicmap_audit.batch_runs "
+                "(run_id, phase, result, order_count, published_count, failed_count) "
+                "VALUES (%s, 'finished', 'completed', 2, 1, 1)",
+                (run_id,),
+            )
+            # Every optional run_orders column NULL, artifact included.
+            cursor.execute(
+                "INSERT INTO vicmap_audit.run_orders (run_id, order_id, status) "
+                "VALUES (%s, %s, 'waiting_for_zip')",
+                (run_id, order_id),
+            )
+
+            other_run = f"20000102T000000{pid % 1000000:06d}Z"
+            batch = "INSERT INTO vicmap_audit.batch_runs (run_id, phase, result, order_count) "
+            rejected = (
+                ("batch dup phase", pg_errors.UniqueViolation,
+                 batch + "VALUES (%s, 'started', NULL, NULL)", (run_id,)),
+                ("batch bad phase", pg_errors.CheckViolation,
+                 batch + "VALUES (%s, 'begun', NULL, NULL)", (other_run,)),
+                ("batch finished no result", pg_errors.CheckViolation,
+                 batch + "VALUES (%s, 'finished', NULL, NULL)", (other_run,)),
+                ("batch started with result", pg_errors.CheckViolation,
+                 batch + "VALUES (%s, 'started', 'completed', NULL)", (other_run,)),
+                ("batch result shape", pg_errors.CheckViolation,
+                 batch + "VALUES (%s, 'finished', 'Completed', NULL)", (other_run,)),
+                ("batch negative order_count", pg_errors.CheckViolation,
+                 batch + "VALUES (%s, 'finished', 'completed', -1)", (other_run,)),
+                ("batch negative published_count", pg_errors.CheckViolation,
+                 batch.replace("order_count", "published_count")
+                 + "VALUES (%s, 'finished', 'completed', -1)", (other_run,)),
+                ("batch negative failed_count", pg_errors.CheckViolation,
+                 batch.replace("order_count", "failed_count")
+                 + "VALUES (%s, 'finished', 'completed', -1)", (other_run,)),
+                ("batch run_id shape", pg_errors.CheckViolation,
+                 batch + "VALUES (%s, 'started', NULL, NULL)", ("20000101T000000Z",)),
+            )
+            orders = "INSERT INTO vicmap_audit.run_orders (run_id, order_id, status, {}) VALUES (%s, %s, 'failed', %s)"
+            for column, value, error in (
+                ("artifact_sha256", absent_sha, pg_errors.ForeignKeyViolation),
+                ("reason", "Bad-Reason", pg_errors.CheckViolation),
+                ("message_fingerprint", "ABCDEF12", pg_errors.CheckViolation),
+                ("run_ts", "20000101T000000000000Z", pg_errors.CheckViolation),
+                ("review_ack", "abcdef12,", pg_errors.CheckViolation),
+                ("target_table", "Bad_Table", pg_errors.CheckViolation),
+                ("owner_order_id", "bad-order", pg_errors.CheckViolation),
+                ("link_age_seconds", -1, pg_errors.CheckViolation),
+                ("download_result", "Downloaded", pg_errors.CheckViolation),
+            ):
+                rejected += (
+                    (f"run_orders {column}", error, orders.format(column),
+                     (other_run, order_id, value)),
+                )
+            rejected += (
+                ("run_orders dup key", pg_errors.UniqueViolation,
+                 "INSERT INTO vicmap_audit.run_orders (run_id, order_id, status) "
+                 "VALUES (%s, %s, 'failed')", (run_id, order_id)),
+                ("run_orders status shape", pg_errors.CheckViolation,
+                 "INSERT INTO vicmap_audit.run_orders (run_id, order_id, status) "
+                 "VALUES (%s, %s, 'Failed')", (other_run, order_id)),
+                ("run_orders order shape", pg_errors.CheckViolation,
+                 "INSERT INTO vicmap_audit.run_orders (run_id, order_id, status) "
+                 "VALUES (%s, 'bad-order', 'failed')", (other_run,)),
+                ("run_orders run_id shape", pg_errors.CheckViolation,
+                 "INSERT INTO vicmap_audit.run_orders (run_id, order_id, status) "
+                 "VALUES ('20000101T000000Z', %s, 'failed')", (order_id,)),
+            )
+            for label, error, statement, params in rejected:
+                cursor.execute("SAVEPOINT bad")
+                with self.assertRaises(error, msg=label):
+                    cursor.execute(statement, params)
+                cursor.execute("ROLLBACK TO SAVEPOINT bad")
+
+            # The valid shapes the rejections bracket are accepted.
+            cursor.execute(
+                "INSERT INTO vicmap_audit.run_orders (run_id, order_id, status, reason, "
+                "artifact_sha256, message_fingerprint, run_ts, review_ack, target_table, "
+                "owner_order_id, link_age_seconds, download_result) "
+                "VALUES (%s, %s, 'failed', 'pub_target_owned_by_other_order', %s, "
+                "'abcdef12', '20261105T000000Z', 'abcdef12,0123456789abcdef', "
+                "'livetest_tbl', 'OTHER1', 0, 'downloaded')",
+                (other_run, order_id, sha),
+            )
+            cursor.execute(
+                "SELECT count(*) FROM vicmap_audit.run_orders WHERE order_id = %s",
+                (order_id,),
+            )
+            self.assertEqual(2, cursor.fetchone()[0])
         connection.rollback()
 
     def test_guard_aborts_naming_the_database_when_the_precondition_is_absent(self):

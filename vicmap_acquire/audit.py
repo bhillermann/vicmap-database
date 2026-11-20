@@ -12,7 +12,7 @@ Pitfall 4).
 
 Two rules shape everything here:
 
-* It never runs DDL (D-114). The six ``vicmap_audit`` tables are created by
+* It never runs DDL (D-114). The eight ``vicmap_audit`` tables are created by
   ``db/provision_vicmap_audit_v2.sql``, which a superuser runs by hand; nothing
   in this module creates, alters or grants anything.
 * It issues only ``SELECT`` and ``INSERT`` (D-115). The loader role holds no
@@ -51,12 +51,23 @@ ARTIFACTS_TABLE = "artifacts"
 ORDER_LAYERS_TABLE = "order_layers"
 ADOPTIONS_TABLE = "adoptions"
 OUTCOMES_TABLE = "outcomes"
+# D-170/D-176: the batch's run history and its per-order result rows.
+BATCH_RUNS_TABLE = "batch_runs"
+RUN_ORDERS_TABLE = "run_orders"
 
 _MANIFEST_DIGEST = re.compile(r"[0-9a-f]{64}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _MESSAGE_FINGERPRINT = re.compile(r"[0-9a-f]{8,64}")
 _CLASSIFICATION = re.compile(r"[a-z_]+")
 _STATUS = re.compile(r"[a-z0-9_]+")
+# run_id is the report directory name (evidence._REPORT_DIRECTORY_NAME,
+# microseconds); run_ts is the run folder name (seconds). The two never match
+# each other, so one cannot be passed for the other.
+_RUN_ID = re.compile(r"[0-9]{8}T[0-9]{12}Z")
+_RUN_TS = re.compile(r"[0-9]{8}T[0-9]{6}Z")
+_BATCH_PHASES = ("started", "finished")
+_BATCH_RESULTS = ("completed", "completed_with_failures", "run_failed", "interrupted")
+_DOWNLOADED = "downloaded"
 
 # ZIP-04: an operator-supplied zip is a distinct provenance from an email
 # download, and the artifacts table records which one an archive came from.
@@ -490,6 +501,178 @@ def read_order_layers(cursor) -> tuple[OwnershipRecord, ...]:
             run_ts=row[3],
             manifest_digest=row[4],
             claimed_at=row[5].astimezone(timezone.utc),
+        )
+        for row in cursor.fetchall()
+    )
+
+
+# ---------------------------------------------------------------------------
+# The batch ledger (D-170, D-176, D-163).
+#
+# ``batch_runs`` holds a 'started' and a 'finished' row per run, because the
+# loader cannot UPDATE (D-115). ``run_orders`` holds one row per order per run,
+# whatever happened to it. Same rules as above: the caller's cursor, SELECT and
+# INSERT only, never a commit, and every scalar validated against a closed
+# pattern before any statement is executed.
+# ---------------------------------------------------------------------------
+
+
+def _require_run_id(value) -> str:
+    return _require_pattern(value, _RUN_ID, "run_id")
+
+
+def _require_run_ts(value) -> str:
+    return _require_pattern(value, _RUN_TS, "run_ts")
+
+
+def record_batch_run(
+    cursor,
+    *,
+    run_id: str,
+    phase: str,
+    result: str | None = None,
+    order_count: int | None = None,
+    published_count: int | None = None,
+    failed_count: int | None = None,
+) -> None:
+    """Append one ``batch_runs`` row. A 'started' row carries no result and no
+    counts; a 'finished' row needs a closed result and three non-negative
+    counts (D-176)."""
+
+    run = _require_run_id(run_id)
+    if phase not in _BATCH_PHASES:
+        raise ValueError("phase is not started or finished")
+    counts = (order_count, published_count, failed_count)
+    if phase == "started":
+        if result is not None or any(count is not None for count in counts):
+            raise ValueError("a started row carries no result and no counts")
+    else:
+        if result not in _BATCH_RESULTS:
+            raise ValueError("result is not in its closed set")
+        for count in counts:
+            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                raise ValueError("a finished row needs three non-negative counts")
+    cursor.execute(
+        sql.SQL(
+            "INSERT INTO {table} "
+            "(run_id, phase, result, order_count, published_count, failed_count) "
+            "VALUES (%s, %s, %s, %s, %s, %s) RETURNING run_id"
+        ).format(table=_table(BATCH_RUNS_TABLE)),
+        (run, phase, result, order_count, published_count, failed_count),
+    )
+    if cursor.fetchone() is None:
+        raise AuditFailure()
+
+
+@dataclass(frozen=True)
+class RunOrderRecord:
+    """One ``run_orders`` row: what one batch run did with one order."""
+
+    run_id: str
+    order_id: str
+    status: str
+    reason: str | None
+    artifact_sha256: str | None
+    message_fingerprint: str | None
+    run_ts: str | None
+    review_ack: tuple[str, ...]
+    target_table: str | None
+    owner_order_id: str | None
+    link_age_seconds: int | None
+    download_result: str | None
+    recorded_at: datetime | None = None
+
+
+def _optional(value, check):
+    return None if value is None else check(value)
+
+
+def _require_download_result(value) -> str:
+    if value == _DOWNLOADED:
+        return value
+    return evidence._require_closed(value, evidence._REASON_CODE_VALUES, "download_result")
+
+
+def _require_link_age(value) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("link_age_seconds must be a non-negative integer")
+    return value
+
+
+def _review_ack_text(value) -> str | None:
+    if not isinstance(value, tuple):
+        raise ValueError("review_ack must be a tuple of fingerprints")
+    for element in value:
+        _require_message_fingerprint(element)
+    return ",".join(value) if value else None
+
+
+def record_run_order(cursor, record: RunOrderRecord) -> None:
+    """Append the ``run_orders`` row for one order in one run (D-170)."""
+
+    if not isinstance(record, RunOrderRecord):
+        raise ValueError("record must be a RunOrderRecord")
+    params = (
+        _require_run_id(record.run_id),
+        evidence._require_order_id(record.order_id),
+        evidence._require_closed(record.status, evidence._BATCH_ORDER_STATUSES, "status"),
+        _optional(record.reason, evidence._require_batch_reason),
+        _optional(record.artifact_sha256, _require_sha256),
+        _optional(record.message_fingerprint, _require_message_fingerprint),
+        _optional(record.run_ts, _require_run_ts),
+        _review_ack_text(record.review_ack),
+        _optional(record.target_table, evidence._require_target_table),
+        _optional(record.owner_order_id, evidence._require_order_id),
+        _optional(record.link_age_seconds, _require_link_age),
+        _optional(record.download_result, _require_download_result),
+    )
+    cursor.execute(
+        sql.SQL(
+            "INSERT INTO {table} (run_id, order_id, status, reason, artifact_sha256, "
+            "message_fingerprint, run_ts, review_ack, target_table, owner_order_id, "
+            "link_age_seconds, download_result) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING run_id"
+        ).format(table=_table(RUN_ORDERS_TABLE)),
+        params,
+    )
+    if cursor.fetchone() is None:
+        raise AuditFailure()
+
+
+def read_run_orders(
+    cursor, *, order_id: str | None = None, run_id: str | None = None
+) -> tuple[RunOrderRecord, ...]:
+    """``run_orders`` rows, optionally for one order and/or one run, ordered by
+    (run_id, order_id)."""
+
+    order = _optional(order_id, evidence._require_order_id)
+    run = _optional(run_id, _require_run_id)
+    cursor.execute(
+        sql.SQL(
+            "SELECT run_id, order_id, status, reason, artifact_sha256, "
+            "message_fingerprint, run_ts, review_ack, target_table, owner_order_id, "
+            "link_age_seconds, download_result, recorded_at FROM {table} "
+            "WHERE (%s::text IS NULL OR order_id = %s) "
+            "AND (%s::text IS NULL OR run_id = %s) "
+            "ORDER BY run_id, order_id"
+        ).format(table=_table(RUN_ORDERS_TABLE)),
+        (order, order, run, run),
+    )
+    return tuple(
+        RunOrderRecord(
+            run_id=row[0],
+            order_id=row[1],
+            status=row[2],
+            reason=row[3],
+            artifact_sha256=row[4],
+            message_fingerprint=row[5],
+            run_ts=row[6],
+            review_ack=tuple(row[7].split(",")) if row[7] else (),
+            target_table=row[8],
+            owner_order_id=row[9],
+            link_age_seconds=row[10],
+            download_result=row[11],
+            recorded_at=row[12].astimezone(timezone.utc),
         )
         for row in cursor.fetchall()
     )
