@@ -506,5 +506,267 @@ class ArchiveWrapperTest(unittest.TestCase):
             )
 
 
+class DownloadFailureMappingTest(unittest.TestCase):
+    """Every refusal is a closed, measured failure that keeps the older pair (D-161/D-163)."""
+
+    def setUp(self):
+        self.harness = _Harness(self)
+        self.before = _tree(self.harness.artifacts)
+
+    def _failure(self, *, clock=None) -> StepFailure:
+        with self.assertRaises(StepFailure) as caught:
+            self.harness.acquire(clock=clock)
+        return caught.exception
+
+    def _assert_failure(
+        self,
+        error: StepFailure,
+        reason: ReasonCode,
+        *,
+        status: OrderRunStatus = OrderRunStatus.FAILED,
+    ) -> None:
+        self.assertIs(reason, error.reason)
+        self.assertIs(status, error.status)
+        self.assertEqual(LINK_AGE, error.link_age_seconds)
+        self.assertEqual(reason.value, error.download_result)
+        for text in (str(error), repr(error)):
+            self.assertNotIn("https://", text)
+            self.assertNotIn("amazonaws", text)
+        # No chained exception (which a traceback would print) rides along.
+        self.assertIsNone(error.__cause__)
+        self.assertTrue(error.__context__ is None or error.__suppress_context__)
+
+    def _assert_untouched_before_download(self) -> None:
+        """The older pair is live and unchanged; nothing was archived or fetched."""
+
+        self.assertEqual(self.before, _tree(self.harness.artifacts))
+        self.assertEqual([], self.harness.superseded_dirs())
+        self.assertEqual(0, self.harness.session_factory_calls)
+
+    def _assert_restored(self) -> None:
+        """The older pair is back under its own names; the superseded dir is gone."""
+
+        self.assertEqual(self.before, _tree(self.harness.artifacts))
+        self.assertEqual(self.harness.older_sidecar, self.harness.sidecar_path.read_bytes())
+        self.assertEqual(OLDER_ZIP, self.harness.zip_path.read_bytes())
+        self.assertEqual([], self.harness.superseded_dirs())
+        self.assertEqual([], list(self.harness.artifacts.glob(".vicmap-download-*.part")))
+        self.assertEqual(1, self.harness.session_factory_calls)
+
+    # ------------------------------------------------------------ re-fetch
+
+    def test_graph_authentication_failure(self):
+        self.harness.graph.factory_error = GraphAuthenticationFailed()
+        self._assert_failure(self._failure(), ReasonCode.GRAPH_AUTH_FAILED)
+        self._assert_untouched_before_download()
+        self.assertEqual(0, self.harness.space_calls)
+
+    def test_mailbox_access_failure(self):
+        self.harness.graph.factory_error = MailboxAccessFailed()
+        self._assert_failure(self._failure(), ReasonCode.MAILBOX_ACCESS_FAILED)
+        self._assert_untouched_before_download()
+
+    def test_mime_fetch_failure(self):
+        self.harness.graph.fetch_error = GraphScanFailed()
+        self._assert_failure(self._failure(), ReasonCode.GRAPH_SCAN_FAILED)
+        self._assert_untouched_before_download()
+
+    def test_empty_mime_is_a_scan_failure(self):
+        self.harness.graph.mime_by_id[GRAPH_ID] = b""
+        self._assert_failure(self._failure(), ReasonCode.GRAPH_SCAN_FAILED)
+        self._assert_untouched_before_download()
+
+    def test_non_bytes_mime_is_a_scan_failure(self):
+        self.harness.graph.mime_by_id[GRAPH_ID] = _ready_mime().decode("ascii")
+        self._assert_failure(self._failure(), ReasonCode.GRAPH_SCAN_FAILED)
+        self._assert_untouched_before_download()
+
+    def test_failing_origin_is_refused(self):
+        self.harness.graph.mime_by_id[GRAPH_ID] = _ready_mime(
+            auth_results=AUTH_RESULTS_DKIM_FAIL
+        )
+        self._assert_failure(self._failure(), ReasonCode.ORIGIN_UNAUTHENTICATED)
+        self._assert_untouched_before_download()
+        self.assertEqual(0, self.harness.space_calls)
+
+    def test_zero_links_is_ambiguous(self):
+        self.harness.graph.mime_by_id[GRAPH_ID] = _ready_mime(())
+        self._assert_failure(self._failure(), ReasonCode.CANDIDATE_AMBIGUOUS)
+        self._assert_untouched_before_download()
+
+    def test_two_links_is_ambiguous(self):
+        self.harness.graph.mime_by_id[GRAPH_ID] = _ready_mime((_url(), _url()))
+        self._assert_failure(self._failure(), ReasonCode.CANDIDATE_AMBIGUOUS)
+        self._assert_untouched_before_download()
+
+    def test_link_naming_another_order_is_refused(self):
+        self.harness.graph.mime_by_id[GRAPH_ID] = _ready_mime((_url("OTHER1"),))
+        self._assert_failure(self._failure(), ReasonCode.ORDER_ID_MISMATCH)
+        self._assert_untouched_before_download()
+
+    def test_link_on_another_host_is_rejected(self):
+        self.harness.graph.mime_by_id[GRAPH_ID] = _ready_mime(
+            (_url(prefix="https://downloads.example.com/cl-isd-prd-datashare-s3-delivery/"),)
+        )
+        self._assert_failure(self._failure(), ReasonCode.DOWNLOAD_URL_REJECTED)
+        self._assert_untouched_before_download()
+
+    def test_link_outside_the_prefix_is_rejected(self):
+        self.harness.graph.mime_by_id[GRAPH_ID] = _ready_mime(
+            (_url(prefix="https://s3.ap-southeast-2.amazonaws.com/another-bucket/"),)
+        )
+        self._assert_failure(self._failure(), ReasonCode.DOWNLOAD_URL_REJECTED)
+        self._assert_untouched_before_download()
+
+    # ------------------------------------------------------------ disk check 1
+
+    def test_insufficient_space_skips_before_anything_is_written(self):
+        self.harness.space = False
+        error = self._failure()
+        self._assert_failure(
+            error,
+            ReasonCode.BATCH_INSUFFICIENT_SPACE_FOR_DOWNLOAD,
+            status=OrderRunStatus.SKIPPED_DISK_SPACE,
+        )
+        self._assert_untouched_before_download()
+        self.assertEqual(1, self.harness.space_calls)
+
+    # ------------------------------------------------------------ archive
+
+    def test_archive_failure_downloads_nothing(self):
+        # Another writer already holds this microsecond's superseded name, so
+        # the exclusive mkdir fails (the real ArtifactWriteFailed path).
+        occupied = self.harness.artifacts / SUPERSEDED_NAME
+        occupied.mkdir()
+        self.before = _tree(self.harness.artifacts)
+        self._assert_failure(self._failure(), ReasonCode.ARTIFACT_WRITE_FAILED)
+        self.assertEqual(self.before, _tree(self.harness.artifacts))
+        self.assertEqual(0, self.harness.session_factory_calls)
+
+    # ------------------------------------------------------------ download
+
+    def _assert_download_failure_restores(self, reason: ReasonCode) -> None:
+        archived: list[bool] = []
+
+        def archive(*args):
+            result = operator_zip.archive_existing_pair(*args)
+            archived.append((args, result))
+            return result
+
+        with mock.patch.object(batch_download, "archive_existing_pair", archive):
+            error = self._failure()
+        # The older pair really was moved aside before the download failed.
+        self.assertEqual([((self.harness.artifacts, ORDER, STARTED), True)], archived)
+        self._assert_failure(error, reason)
+        self._assert_restored()
+
+    def test_missing_object_restores_the_older_pair(self):
+        self.harness.session = _FakeSession((_response(b"", status=404),))
+        self._assert_download_failure_restores(ReasonCode.DOWNLOAD_EXPIRED_OR_MISSING)
+
+    def test_timeout_restores_the_older_pair(self):
+        self.harness.session = _FakeSession(request_error=requests.Timeout())
+        self._assert_download_failure_restores(ReasonCode.DOWNLOAD_TIMEOUT)
+
+    def test_oversized_stream_restores_the_older_pair(self):
+        # No Content-Length, so the cap trips while streaming into the .part file.
+        self.harness.policy = _policy(max_bytes=len(self.harness.payload) - 1)
+        self.harness.session = _FakeSession(
+            (
+                _FakeResponse(
+                    200,
+                    headers={"Content-Encoding": "identity"},
+                    chunks=(self.harness.payload,),
+                ),
+            )
+        )
+        self._assert_download_failure_restores(ReasonCode.DOWNLOAD_TOO_LARGE)
+
+    def test_off_policy_redirect_restores_the_older_pair(self):
+        redirect = _FakeResponse(
+            302, headers={"Location": "https://downloads.example.com/Order_TRC001.zip"}
+        )
+        self.harness.session = _FakeSession((redirect,))
+        self._assert_download_failure_restores(ReasonCode.DOWNLOAD_REDIRECT_REJECTED)
+
+    def test_server_error_restores_the_older_pair(self):
+        self.harness.session = _FakeSession((_response(b"", status=500),))
+        self._assert_download_failure_restores(ReasonCode.DOWNLOAD_HTTP_FAILED)
+
+    def test_failed_download_with_no_older_pair_leaves_artifacts_empty(self):
+        self.harness = _Harness(self, older_pair=False)
+        self.harness.session = _FakeSession((_response(b"", status=404),))
+        self._assert_failure(self._failure(), ReasonCode.DOWNLOAD_EXPIRED_OR_MISSING)
+        self.assertEqual({}, _tree(self.harness.artifacts))
+
+    def test_interrupt_after_the_commit_point_never_restores_the_older_sidecar(self):
+        # An interrupt landing after download_artifact linked the new zip must
+        # not put the older sidecar back beside it (a mismatched live pair).
+        real_download = batch_download.download_artifact
+
+        def download_then_interrupt(*args, **kwargs):
+            real_download(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with mock.patch.object(batch_download, "download_artifact", download_then_interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.harness.acquire()
+        self.assertEqual(self.harness.payload, self.harness.zip_path.read_bytes())
+        self.assertFalse(os.path.lexists(self.harness.sidecar_path))
+        superseded = self.harness.superseded_dirs()
+        self.assertEqual([SUPERSEDED_NAME], [p.name for p in superseded])
+        self.assertEqual(
+            self.harness.older_sidecar,
+            (superseded[0] / f"Order_{ORDER}.provenance.json").read_bytes(),
+        )
+
+    def test_interrupt_before_the_commit_point_restores_the_older_pair(self):
+        with mock.patch.object(
+            batch_download, "download_artifact", side_effect=KeyboardInterrupt
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                self.harness.acquire()
+        self.assertEqual(self.before, _tree(self.harness.artifacts))
+
+    def test_link_age_is_never_negative(self):
+        row = _row(received=datetime(2026, 11, 18, 0, 0, 30, tzinfo=timezone.utc))
+        self.harness.session = _FakeSession((_response(b"", status=404),))
+        with self.assertRaises(StepFailure) as caught:
+            self.harness.acquire(row)
+        self.assertEqual(0, caught.exception.link_age_seconds)
+
+    def test_link_age_counts_whole_seconds(self):
+        row = _row(received=datetime(2026, 11, 17, 23, 59, 58, 500000, tzinfo=timezone.utc))
+        acquired = self.harness.acquire(row)
+        self.assertEqual(1, acquired.link_age_seconds)
+
+    # ------------------------------------------------------------ sidecar
+
+    def test_sidecar_failure_keeps_new_zip_and_older_pair_archived(self):
+        with mock.patch.object(
+            batch_download, "write_provenance_sidecar", side_effect=ArtifactWriteFailed()
+        ):
+            error = self._failure()
+        self._assert_failure(error, ReasonCode.ARTIFACT_WRITE_FAILED)
+        self.assertEqual(self.harness.payload, self.harness.zip_path.read_bytes())
+        self.assertFalse(os.path.lexists(self.harness.sidecar_path))
+        superseded = self.harness.superseded_dirs()
+        self.assertEqual([SUPERSEDED_NAME], [p.name for p in superseded])
+        self.assertEqual(OLDER_ZIP, (superseded[0] / f"Order_{ORDER}.zip").read_bytes())
+        self.assertEqual(
+            self.harness.older_sidecar,
+            (superseded[0] / f"Order_{ORDER}.provenance.json").read_bytes(),
+        )
+
+    # ------------------------------------------------------------ clock
+
+    def test_naive_clock_raises_before_any_graph_call(self):
+        with self.assertRaises(ValueError):
+            self.harness.acquire(clock=lambda: datetime(2026, 11, 18, 0, 0))
+        self.assertEqual([], self.harness.graph.factory_calls)
+        self.assertEqual(0, self.harness.space_calls)
+        self._assert_untouched_before_download()
+
+
 if __name__ == "__main__":
     unittest.main()
