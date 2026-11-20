@@ -4,18 +4,18 @@ milestone: v0.2
 milestone_name: Load All Layers
 current_phase: 9 — Batch Orchestrator
 current_phase_name: Batch Orchestrator
-current_plan: 4
+current_plan: 6
 status: executing
-stopped_at: Completed 09-03-PLAN.md
-last_updated: "2026-11-20T09:55:08.652Z"
+stopped_at: Completed 09-05-PLAN.md
+last_updated: "2026-11-20T10:18:43.816Z"
 last_activity: 2026-11-20
-last_activity_desc: Completed 09-03 (kernel-released run lock and shared stage/publish sequences)
-state_head: 1a08fd361c51f462d4cd7c2da3130222ee955f0d
+last_activity_desc: Completed 09-05 (batch download step and read-only drop-folder planner)
+state_head: a212ff5185a64b73f52e6374148c29479d86735d
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 29
-  completed_plans: 21
+  completed_plans: 22
   percent: 20
 ---
 
@@ -48,20 +48,20 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 ## Current Position
 
 Phase: 9 (Batch Orchestrator) — EXECUTING
-Current Plan: 4
+Current Plan: 6 (09-04 runs after 09-06: it ends with an operator checkpoint)
 Total Plans in Phase: 11
-Status: Executing (3/11 plans complete; Wave 2 in progress)
-Last activity: 2026-11-20 — Completed 09-03 (runlock.py, D-172 lock in three CLIs, stage_run_directory/publish_run_directory, 29/30 mutants caught)
+Status: Executing (4/11 plans complete: 09-01, 09-02, 09-03, 09-05; Wave 2 in progress)
+Last activity: 2026-11-20 — Completed 09-05 (batch_download.acquire_by_download, D-161 archive-then-download with restore, link age, plan_drop_folder; 29/29 mutants caught, 1592 tests OK)
 
-Progress: [███░░░░░░░] 3/11 Phase 9 plans; phases 1/5 ([██░░░░░░░░] 20%)
+Progress: [████░░░░░░] 4/11 Phase 9 plans; phases 1/5 ([██░░░░░░░░] 20%)
 
 ## Session
 
-**Last session:** 2026-11-20T09:55:08.526Z
-**Stopped at:** Completed 09-03-PLAN.md
+**Last session:** 2026-11-20T10:18:43.692Z
+**Stopped at:** Completed 09-05-PLAN.md
 **Resume file:** None
 
-Next: execute 09-04 (Wave 2: batch_runs/run_orders ledger, advisory lock, ownership preflight; BLOCKING D-179 operator provisioning)
+Next: execute 09-06 (Wave 2: recognition predicate, cleanup, disk checks), then 09-04 (batch_runs/run_orders ledger, advisory lock, ownership preflight; BLOCKING D-179 operator provisioning)
 
 ## Performance Metrics
 
@@ -122,6 +122,7 @@ Next: execute 09-04 (Wave 2: batch_runs/run_orders ledger, advisory lock, owners
 | Phase 09 P01 | 48h 51m (wall clock, overstated) | 3 tasks | 10 files |
 | Phase 09 P02 | 15min | 2 tasks | 3 files |
 | Phase 09 P03 | 21min | 2 tasks | 8 files |
+| Phase 09 P05 | 22min | 3 tasks | 4 files |
 
 ## Decisions
 
@@ -258,6 +259,9 @@ Next: execute 09-04 (Wave 2: batch_runs/run_orders ledger, advisory lock, owners
 - [Phase 09]: 09-02: the batch oracle models D-155's stricter fallback hold from the decision text; decide_action agreed with no code change and all 14 mutants were caught
 - [Phase 09]: 09-03: runs/.batch.lock is a kernel-released flock (O_NOFOLLOW, 0o600, stdlib only); no stale-lock cleanup exists or may be added; ingest_zip, stage_order and publish_order refuse with batch_lock_held after config load and before any password, scan, file or database action
 - [Phase 09]: 09-03: 09-08 must call stage_order.stage_run_directory and publish_order.publish_run_directory with its own run directory, never a CLI main or _most_recent_run_directory
+- [Phase 09]: 09-05: acquire_by_download restores the archived older pair on any exception from download_artifact, but only while Order_<ID>.zip does not exist, so an older sidecar is never restored beside a new zip
+- [Phase 09]: 09-05: a sidecar write failure after a successful download does not restore; the new zip stays live without a sidecar and the next run re-downloads (IN-05 shape)
+- [Phase 09]: 09-05: plan_drop_folder reuses _check_drop_dir/_classify/_preflight/decide and is proven equal to process_drop_folder entry by entry on a byte-identical twin folder
 
 ### Pending Todos
 

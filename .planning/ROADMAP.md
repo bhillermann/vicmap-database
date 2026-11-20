@@ -132,7 +132,7 @@ Plans:
   4. Before an order starts, insufficient free disk space (against a configured multiple of its archive size) skips the order with a recorded reason; after an order publishes successfully, its extracted run directory is removed while the checksummed zip and provenance are retained
   5. Operator can inspect durable Postgres audit records for messages, orders, artifacts, layers, and load outcomes after a run, and re-running the batch skips any order whose (order ID, artifact SHA-256) is already published while retrying orders that previously failed or were awaiting a zip
 
-**Plans**: 3/11 plans executed
+**Plans**: 4/11 plans executed
 
 Plans:
 **Wave 1**
@@ -142,7 +142,7 @@ Plans:
 - [x] 09-02-PLAN.md — `apply_acknowledgements` (D-156) and an independent differential oracle with measured mutants for decide/order/filter/exit/acknowledge
 - [x] 09-03-PLAN.md — Stdlib file lock `runlock.py`; D-172 lock in `ingest_zip.py`, `stage_order.py`, `publish_order.py`; extracted `stage_run_directory` and `publish_run_directory`
 - [ ] 09-04-PLAN.md — `batch_runs` and `run_orders` DDL, append-only ledger writers and readers, advisory lock, read-only ownership preflight; BLOCKING D-179 operator provisioning
-- [ ] 09-05-PLAN.md — Download step: re-fetch and re-verify, disk check 1, D-161 archive then download, link age; read-only `plan_drop_folder`
+- [x] 09-05-PLAN.md — Download step: re-fetch and re-verify, disk check 1, D-161 archive then download, link age; read-only `plan_drop_folder`
 - [ ] 09-06-PLAN.md — Recognition predicate (D-160), symlink-safe cleanup, leftovers walk, disk checks, shipped `[batch] free_space_multiple = 5`
 
 **Wave 3** *(blocked on Wave 2 completion)*
