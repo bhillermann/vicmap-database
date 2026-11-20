@@ -923,7 +923,7 @@ class DropFolderCliTest(unittest.TestCase):
         self.assertEqual("zip_drop_file_not_removed", failures[0]["reason"])
         self.assertEqual("zip_intake", failures[0]["stage"])
         self.assertEqual(
-            "remove_the_file_by_hand_or_make_the_drop_folder_writable",
+            "check_the_drop_folder_is_writable_and_the_file_unchanged_then_rerun",
             failures[0]["hint"],
         )
         self.assertEqual("TRC001", failures[0]["order_id"])

@@ -325,6 +325,16 @@ class EvidenceContractTest(unittest.TestCase):
             "zip_drop_dir_unreadable": "zip_intake",
             "zip_drop_dir_not_writable": "zip_intake",
             "zip_drop_file_not_removed": "zip_intake",
+            "batch_lock_held": "batch",
+            "batch_lock_unavailable": "batch",
+            "batch_lock_lost": "batch",
+            "batch_order_not_in_inbox": "configuration",
+            "batch_review_ack_unmatched": "configuration",
+            "batch_report_write_failed": "batch",
+            "batch_insufficient_space_for_download": "batch",
+            "batch_insufficient_space_for_unpack": "batch",
+            "batch_artifact_order_conflict": "db_audit",
+            "batch_cleanup_failed": "batch",
         }
         self.assertEqual(expected, evidence.reason_stage_vocabulary())
         self.assertEqual(set(expected.values()), {stage.value for stage in evidence.Stage})
@@ -1844,9 +1854,9 @@ class Phase051VocabularyTest(unittest.TestCase):
             "publication_summary", evidence.Stage.PUBLICATION_SUMMARY.value
         )
 
-    def test_totals_are_23_stages_and_82_reasons(self):
-        self.assertEqual(23, len(list(evidence.Stage)))
-        self.assertEqual(82, len(list(evidence.ReasonCode)))
+    def test_totals_are_24_stages_and_92_reasons(self):
+        self.assertEqual(24, len(list(evidence.Stage)))
+        self.assertEqual(92, len(list(evidence.ReasonCode)))
 
     def test_each_new_reason_renders_exactly_event_stage_reason_hint(self):
         for reason in (
@@ -1932,9 +1942,9 @@ class Phase07VocabularyTest(unittest.TestCase):
                     self._rendered(evidence.SafeFailure(evidence.ReasonCode(reason))),
                 )
 
-    def test_totals_are_23_stages_and_82_reasons(self):
-        self.assertEqual(23, len(list(evidence.Stage)))
-        self.assertEqual(82, len(list(evidence.ReasonCode)))
+    def test_totals_are_24_stages_and_92_reasons(self):
+        self.assertEqual(24, len(list(evidence.Stage)))
+        self.assertEqual(92, len(list(evidence.ReasonCode)))
 
     def test_safe_failure_names_the_table_and_its_owner(self):
         payload = self._rendered(
@@ -2094,9 +2104,9 @@ class Phase06VocabularyTest(unittest.TestCase):
             stream.getvalue(),
         )
 
-    def test_totals_are_23_stages_and_82_reasons(self):
-        self.assertEqual(23, len(list(evidence.Stage)))
-        self.assertEqual(82, len(list(evidence.ReasonCode)))
+    def test_totals_are_24_stages_and_92_reasons(self):
+        self.assertEqual(24, len(list(evidence.Stage)))
+        self.assertEqual(92, len(list(evidence.ReasonCode)))
 
     def test_success_event_renders_exactly_the_documented_keys(self):
         stream = io.StringIO()
@@ -2544,7 +2554,7 @@ class Phase08VocabularyTest(unittest.TestCase):
         ),
         "zip_drop_file_not_removed": (
             "zip_intake",
-            "remove_the_file_by_hand_or_make_the_drop_folder_writable",
+            "check_the_drop_folder_is_writable_and_the_file_unchanged_then_rerun",
         ),
     }
 
@@ -2582,9 +2592,9 @@ class Phase08VocabularyTest(unittest.TestCase):
                     self._rendered(evidence.SafeFailure(evidence.ReasonCode(reason))),
                 )
 
-    def test_totals_are_23_stages_and_82_reasons(self):
-        self.assertEqual(23, len(list(evidence.Stage)))
-        self.assertEqual(82, len(list(evidence.ReasonCode)))
+    def test_totals_are_24_stages_and_92_reasons(self):
+        self.assertEqual(24, len(list(evidence.Stage)))
+        self.assertEqual(92, len(list(evidence.ReasonCode)))
 
     def test_success_event_values_are_never_stage_values(self):
         stages = {stage.value for stage in evidence.Stage}
@@ -2776,6 +2786,514 @@ class OperatorZipEventTest(unittest.TestCase):
                 with self.subTest(field=field, bad=bad):
                     with self.assertRaises(ValueError):
                         evidence.SuccessEvent.zip_drop_folder_processed(**kwargs)
+
+
+class Phase09VocabularyTest(unittest.TestCase):
+    """09-01: the batch orchestrator vocabulary (D-157, D-164, D-170, D-171,
+    D-173, D-178). Mirrors Phase08VocabularyTest's shape; every expectation
+    is a literal taken from the CONTEXT text, never from the module."""
+
+    NEW_REASONS = {
+        "batch_lock_held": (
+            "batch",
+            "wait_for_the_running_batch_to_finish_then_rerun",
+        ),
+        "batch_lock_unavailable": (
+            "batch",
+            "check_the_runs_directory_is_a_writable_directory",
+        ),
+        "batch_lock_lost": ("batch", "check_the_database_connection_then_rerun"),
+        "batch_order_not_in_inbox": (
+            "configuration",
+            "check_the_order_id_against_the_latest_report",
+        ),
+        "batch_review_ack_unmatched": (
+            "configuration",
+            "copy_the_order_and_fingerprint_from_the_latest_report",
+        ),
+        "batch_report_write_failed": (
+            "batch",
+            "check_the_reports_directory_is_writable_then_rerun",
+        ),
+        "batch_insufficient_space_for_download": (
+            "batch",
+            "free_disk_space_for_artifacts_then_rerun",
+        ),
+        "batch_insufficient_space_for_unpack": (
+            "batch",
+            "free_disk_space_for_runs_then_rerun",
+        ),
+        "batch_artifact_order_conflict": (
+            "db_audit",
+            "check_which_order_the_zip_belongs_to",
+        ),
+        "batch_cleanup_failed": (
+            "batch",
+            "delete_the_unpacked_delivery_left_in_the_run_folder",
+        ),
+    }
+
+    NEW_EVENTS = (
+        "batch_order_planned",
+        "batch_order_recorded",
+        "batch_plan_written",
+        "batch_run_finished",
+        "audit_order_shown",
+        "audit_table_shown",
+    )
+
+    def _rendered(self, event):
+        stream = io.StringIO()
+        evidence.render_failure(event, stream=stream)
+        return json.loads(stream.getvalue())
+
+    def test_there_are_exactly_ten_new_reasons(self):
+        self.assertEqual(10, len(self.NEW_REASONS))
+
+    def test_phase_9_reason_codes_extend_the_closed_vocabulary(self):
+        vocabulary = evidence.reason_stage_vocabulary()
+        for reason, (stage, _hint) in self.NEW_REASONS.items():
+            with self.subTest(reason=reason):
+                self.assertEqual(stage, vocabulary.get(reason))
+
+    def test_batch_stage_value(self):
+        self.assertEqual("batch", evidence.Stage.BATCH.value)
+
+    def test_every_stage_is_reachable_and_the_vocabulary_is_total(self):
+        used_stages = {stage.value for stage, _ in evidence._FAILURE_POLICY.values()}
+        self.assertEqual({stage.value for stage in evidence.Stage}, used_stages)
+        self.assertEqual(set(evidence.ReasonCode), set(evidence._FAILURE_POLICY))
+
+    def test_each_new_reason_renders_exactly_event_stage_reason_hint(self):
+        for reason, (stage, hint) in self.NEW_REASONS.items():
+            with self.subTest(reason=reason):
+                self.assertRegex(hint, r"^[a-z0-9_]+$")
+                self.assertEqual(
+                    {"event": "failure", "hint": hint, "reason": reason, "stage": stage},
+                    self._rendered(evidence.SafeFailure(evidence.ReasonCode(reason))),
+                )
+
+    def test_totals_are_24_stages_and_92_reasons(self):
+        self.assertEqual(24, len(list(evidence.Stage)))
+        self.assertEqual(92, len(list(evidence.ReasonCode)))
+
+    def test_success_event_values_are_never_stage_values(self):
+        stages = {stage.value for stage in evidence.Stage}
+        for value in self.NEW_EVENTS:
+            with self.subTest(value=value):
+                self.assertNotIn(value, stages)
+
+    def test_the_processing_refusal_reason_is_kept(self):
+        # RESEARCH Pitfall 1: Plan 09-08 removes only its CLI use.
+        self.assertEqual(
+            {
+                "event": "failure",
+                "hint": "rerun_with_inventory_only",
+                "reason": "batch_processing_not_implemented",
+                "stage": "configuration",
+            },
+            self._rendered(
+                evidence.SafeFailure(evidence.ReasonCode.BATCH_PROCESSING_NOT_IMPLEMENTED)
+            ),
+        )
+
+    def test_the_drop_file_hint_fits_both_causes(self):
+        # D-178 (review IN-06): never tell the operator to delete by hand a
+        # file that may hold content they re-saved during the run.
+        hint = self._rendered(
+            evidence.SafeFailure(evidence.ReasonCode.ZIP_DROP_FILE_NOT_REMOVED)
+        )["hint"]
+        self.assertEqual(
+            "check_the_drop_folder_is_writable_and_the_file_unchanged_then_rerun", hint
+        )
+        self.assertNotIn("remove", hint)
+        self.assertNotIn("by_hand", hint)
+
+    def test_closed_sets_are_the_documented_literals(self):
+        self.assertEqual(
+            frozenset(
+                {
+                    "download",
+                    "use_supplied_zip",
+                    "use_zip_on_disk",
+                    "skip_already_published",
+                    "recognise_published",
+                    "hold_for_review",
+                    "wait_for_zip",
+                    "not_processed",
+                }
+            ),
+            evidence._BATCH_PLANNED_ACTIONS,
+        )
+        self.assertEqual(
+            frozenset(
+                {
+                    "published",
+                    "recognised",
+                    "skipped_published",
+                    "failed",
+                    "skipped_disk_space",
+                    "waiting_for_zip",
+                    "held_for_review",
+                    "not_processed",
+                }
+            ),
+            evidence._BATCH_ORDER_STATUSES,
+        )
+        self.assertEqual(
+            frozenset(
+                {
+                    "order_issue",
+                    "no_ready_notification",
+                    "needs_review_anomaly",
+                    "needs_review_fallback",
+                    "needs_review_newer_unauthenticated",
+                    "awaiting_operator_zip",
+                    "already_published",
+                    "published_by_earlier_run",
+                }
+            ),
+            evidence._BATCH_PLAN_REASONS,
+        )
+        self.assertEqual(
+            frozenset({"completed", "completed_with_failures"}),
+            evidence._BATCH_RUN_RESULTS,
+        )
+        self.assertEqual(
+            frozenset({"email_download", "operator_zip"}), evidence._ARTIFACT_ORIGINS
+        )
+        self.assertEqual(frozenset({"publish", "adoption"}), evidence._OWNERSHIP_SOURCES)
+
+
+class BatchEventTest(unittest.TestCase):
+    """09-01: the six Phase 9 success events (D-157, D-164, D-173). Each
+    renders exactly its documented keys and refuses any value outside its
+    closed set or validator."""
+
+    RUN_ID = "20261118T000000000000Z"
+    PUBLISHED_AT = datetime(2026, 11, 18, 1, 2, 3, tzinfo=timezone.utc)
+
+    def _rendered(self, event):
+        stream = io.StringIO()
+        evidence.render_success(event, stream=stream)
+        rendered = stream.getvalue()
+        self.assertEqual(1, rendered.count("\n"))
+        return json.loads(rendered)
+
+    def _finished_kwargs(self, **overrides):
+        kwargs = {
+            "report_directory": self.RUN_ID,
+            "result": "completed",
+            "order_count": 8,
+            "published_count": 1,
+            "recognised_count": 1,
+            "skipped_published_count": 1,
+            "failed_count": 1,
+            "skipped_disk_space_count": 1,
+            "waiting_for_zip_count": 1,
+            "held_for_review_count": 1,
+            "not_processed_count": 1,
+        }
+        kwargs.update(overrides)
+        return kwargs
+
+    def _order_shown_kwargs(self, **overrides):
+        kwargs = {
+            "order_id": "LIV001",
+            "last_run_id": self.RUN_ID,
+            "last_status": "published",
+            "last_reason": None,
+            "artifact_sha256_prefix": "0123456789abcdef",
+            "artifact_origin": "email_download",
+            "last_published_at": self.PUBLISHED_AT,
+            "table_count": 1,
+        }
+        kwargs.update(overrides)
+        return kwargs
+
+    def _table_shown_kwargs(self, **overrides):
+        kwargs = {
+            "order_id": "LIV001",
+            "target_table": "vmadd_address",
+            "owner_order_id": "LIV001",
+            "source": "publish",
+            "row_count": 3,
+            "published_at": self.PUBLISHED_AT,
+        }
+        kwargs.update(overrides)
+        return kwargs
+
+    def test_batch_order_planned_keys(self):
+        self.assertEqual(
+            {"event": "batch_order_planned", "order_id": "TRC001", "planned_action": "download"},
+            self._rendered(
+                evidence.SuccessEvent.batch_order_planned(
+                    order_id="TRC001", planned_action="download"
+                )
+            ),
+        )
+        self.assertEqual(
+            {
+                "event": "batch_order_planned",
+                "order_id": "TRC001",
+                "planned_action": "hold_for_review",
+                "reason": "needs_review_fallback",
+            },
+            self._rendered(
+                evidence.SuccessEvent.batch_order_planned(
+                    order_id="TRC001",
+                    planned_action="hold_for_review",
+                    reason="needs_review_fallback",
+                )
+            ),
+        )
+
+    def test_batch_order_planned_refuses_values_outside_the_closed_sets(self):
+        for kwargs in (
+            {"order_id": "TRC001", "planned_action": "publish"},
+            {"order_id": "TRC001", "planned_action": "download", "reason": "because"},
+            {"order_id": "TRC/01", "planned_action": "download"},
+            {"order_id": "", "planned_action": "download"},
+            {"order_id": "TRC001", "planned_action": None},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    evidence.SuccessEvent.batch_order_planned(**kwargs)
+
+    def test_batch_order_recorded_keys_and_reason_codes(self):
+        self.assertEqual(
+            {
+                "event": "batch_order_recorded",
+                "order_id": "TRC001",
+                "planned_action": "download",
+                "status": "published",
+            },
+            self._rendered(
+                evidence.SuccessEvent.batch_order_recorded(
+                    order_id="TRC001", planned_action="download", status="published"
+                )
+            ),
+        )
+        # Any closed ReasonCode is a valid reason, as well as a plan reason.
+        self.assertEqual(
+            "download_expired_or_missing",
+            self._rendered(
+                evidence.SuccessEvent.batch_order_recorded(
+                    order_id="AAA111",
+                    planned_action="download",
+                    status="failed",
+                    reason="download_expired_or_missing",
+                )
+            )["reason"],
+        )
+
+    def test_batch_order_recorded_refuses_values_outside_the_closed_sets(self):
+        base = {"order_id": "TRC001", "planned_action": "download", "status": "published"}
+        for override in (
+            {"status": "done"},
+            {"status": "download"},
+            {"planned_action": "published"},
+            {"reason": "not_a_reason"},
+            {"order_id": "TRC 01"},
+        ):
+            with self.subTest(override=override):
+                with self.assertRaises(ValueError):
+                    evidence.SuccessEvent.batch_order_recorded(**{**base, **override})
+
+    def test_batch_plan_written_keys(self):
+        self.assertEqual(
+            {
+                "event": "batch_plan_written",
+                "report_directory": self.RUN_ID,
+                "report_file": "batch.json",
+                "order_count": 3,
+                "actionable_count": 1,
+            },
+            self._rendered(
+                evidence.SuccessEvent.batch_plan_written(
+                    report_directory=self.RUN_ID, order_count=3, actionable_count=1
+                )
+            ),
+        )
+
+    def test_batch_plan_written_refuses_bad_values(self):
+        for kwargs in (
+            {"report_directory": "20261118T000000Z", "order_count": 1, "actionable_count": 0},
+            {"report_directory": "../x", "order_count": 1, "actionable_count": 0},
+            {"report_directory": self.RUN_ID, "order_count": -1, "actionable_count": 0},
+            {"report_directory": self.RUN_ID, "order_count": 1, "actionable_count": True},
+            {"report_directory": self.RUN_ID, "order_count": 1, "actionable_count": 2},
+        ):
+            with self.subTest(kwargs=kwargs):
+                with self.assertRaises(ValueError):
+                    evidence.SuccessEvent.batch_plan_written(**kwargs)
+
+    def test_batch_run_finished_keys(self):
+        self.assertEqual(
+            {
+                "event": "batch_run_finished",
+                "report_directory": self.RUN_ID,
+                "report_file": "batch.json",
+                "result": "completed",
+                "order_count": 8,
+                "published_count": 1,
+                "recognised_count": 1,
+                "skipped_published_count": 1,
+                "failed_count": 1,
+                "skipped_disk_space_count": 1,
+                "waiting_for_zip_count": 1,
+                "held_for_review_count": 1,
+                "not_processed_count": 1,
+            },
+            self._rendered(evidence.SuccessEvent.batch_run_finished(**self._finished_kwargs())),
+        )
+
+    def test_batch_run_finished_counts_must_sum_to_order_count(self):
+        for override in (
+            {"order_count": 7},
+            {"order_count": 9},
+            {"failed_count": 2},
+            {"order_count": 0, "published_count": 0},
+        ):
+            with self.subTest(override=override):
+                with self.assertRaises(ValueError):
+                    evidence.SuccessEvent.batch_run_finished(**self._finished_kwargs(**override))
+
+    def test_batch_run_finished_refuses_bad_values(self):
+        for override in (
+            {"result": "run_failed"},
+            {"result": "interrupted"},
+            {"report_directory": "x"},
+            {"failed_count": -1, "published_count": 3},
+            {"failed_count": True, "published_count": 1},
+        ):
+            with self.subTest(override=override):
+                with self.assertRaises(ValueError):
+                    evidence.SuccessEvent.batch_run_finished(**self._finished_kwargs(**override))
+
+    def test_audit_order_shown_keys(self):
+        self.assertEqual(
+            {
+                "event": "audit_order_shown",
+                "order_id": "LIV001",
+                "last_run_id": self.RUN_ID,
+                "last_status": "published",
+                "last_reason": "not_applicable",
+                "artifact_sha256_prefix": "0123456789abcdef",
+                "artifact_origin": "email_download",
+                "last_published_at": "2026-11-18T01:02:03.000000+00:00",
+                "table_count": 1,
+            },
+            self._rendered(evidence.SuccessEvent.audit_order_shown(**self._order_shown_kwargs())),
+        )
+
+    def test_audit_order_shown_renders_missing_values_as_not_applicable(self):
+        payload = self._rendered(
+            evidence.SuccessEvent.audit_order_shown(
+                **self._order_shown_kwargs(
+                    last_run_id=None,
+                    last_status=None,
+                    last_reason=None,
+                    artifact_sha256_prefix=None,
+                    artifact_origin=None,
+                    last_published_at=None,
+                    table_count=0,
+                )
+            )
+        )
+        for key in (
+            "last_run_id",
+            "last_status",
+            "last_reason",
+            "artifact_sha256_prefix",
+            "artifact_origin",
+            "last_published_at",
+        ):
+            with self.subTest(key=key):
+                self.assertEqual("not_applicable", payload[key])
+
+    def test_audit_order_shown_refuses_bad_values(self):
+        naive = datetime(2026, 11, 18, 1, 2, 3)
+        for override in (
+            {"last_run_id": "20261118T000000Z"},
+            {"last_status": "done"},
+            {"last_reason": "because"},
+            {"artifact_sha256_prefix": "0123456789ABCDEF"},
+            {"artifact_sha256_prefix": "0123456789abcde"},
+            {"artifact_sha256_prefix": "a" * 64},
+            {"artifact_origin": "drop_folder"},
+            {"last_published_at": naive},
+            {"table_count": -1},
+            {"order_id": "LIV/01"},
+        ):
+            with self.subTest(override=override):
+                with self.assertRaises(ValueError):
+                    evidence.SuccessEvent.audit_order_shown(**self._order_shown_kwargs(**override))
+
+    def test_audit_order_shown_prefix_length_follows_the_configuration(self):
+        payload = self._rendered(
+            evidence.SuccessEvent.audit_order_shown(
+                **self._order_shown_kwargs(artifact_sha256_prefix="abcdef01"),
+                fingerprint_hex_chars=8,
+            )
+        )
+        self.assertEqual("abcdef01", payload["artifact_sha256_prefix"])
+
+    def test_audit_table_shown_keys(self):
+        self.assertEqual(
+            {
+                "event": "audit_table_shown",
+                "order_id": "LIV001",
+                "target_table": "vmadd_address",
+                "owner_order_id": "LIV001",
+                "source": "publish",
+                "row_count": 3,
+                "published_at": "2026-11-18T01:02:03.000000+00:00",
+            },
+            self._rendered(evidence.SuccessEvent.audit_table_shown(**self._table_shown_kwargs())),
+        )
+        payload = self._rendered(
+            evidence.SuccessEvent.audit_table_shown(
+                **self._table_shown_kwargs(published_at=None, row_count=None)
+            )
+        )
+        self.assertEqual("not_applicable", payload["published_at"])
+        self.assertEqual("not_applicable", payload["row_count"])
+
+    def test_audit_table_shown_refuses_bad_values(self):
+        naive = datetime(2026, 11, 18, 1, 2, 3)
+        for override in (
+            {"source": "manual"},
+            {"target_table": "Vmadd"},
+            {"target_table": "vicmap.vmadd_address"},
+            {"owner_order_id": "LIV 01"},
+            {"row_count": -1},
+            {"published_at": naive},
+        ):
+            with self.subTest(override=override):
+                with self.assertRaises(ValueError):
+                    evidence.SuccessEvent.audit_table_shown(**self._table_shown_kwargs(**override))
+
+    def test_events_carry_no_path_url_or_message_identity(self):
+        events = (
+            evidence.SuccessEvent.batch_order_planned(
+                order_id="TRC001", planned_action="download"
+            ),
+            evidence.SuccessEvent.batch_order_recorded(
+                order_id="TRC001", planned_action="download", status="published"
+            ),
+            evidence.SuccessEvent.batch_plan_written(
+                report_directory=self.RUN_ID, order_count=1, actionable_count=1
+            ),
+            evidence.SuccessEvent.batch_run_finished(**self._finished_kwargs()),
+            evidence.SuccessEvent.audit_order_shown(**self._order_shown_kwargs()),
+            evidence.SuccessEvent.audit_table_shown(**self._table_shown_kwargs()),
+        )
+        for event in events:
+            with self.subTest(event=dict(event)["event"]):
+                rendered = json.dumps(dict(event))
+                for forbidden in ("/", "http", "graph_message_id", "subject", "url"):
+                    self.assertNotIn(forbidden, rendered)
 
 
 if __name__ == "__main__":

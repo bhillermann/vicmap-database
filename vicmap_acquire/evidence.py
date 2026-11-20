@@ -109,6 +109,10 @@ class Stage(str, Enum):
     # operator_zip_ingested, zip_drop_file_ignored and
     # zip_drop_folder_processed never use this string as their "event" value.
     ZIP_INTAKE = "zip_intake"
+    # Phase 9 (D-157/D-164/D-171): the batch orchestrator's run-level and
+    # per-order boundaries. The batch_* and audit_* success-event values
+    # never equal this string, so the two never collide in a rendered object.
+    BATCH = "batch"
 
 
 class ReasonCode(str, Enum):
@@ -200,6 +204,17 @@ class ReasonCode(str, Enum):
     ZIP_DROP_DIR_UNREADABLE = "zip_drop_dir_unreadable"
     ZIP_DROP_DIR_NOT_WRITABLE = "zip_drop_dir_not_writable"
     ZIP_DROP_FILE_NOT_REMOVED = "zip_drop_file_not_removed"
+    # Phase 9 (D-154 to D-180): batch orchestrator.
+    BATCH_LOCK_HELD = "batch_lock_held"
+    BATCH_LOCK_UNAVAILABLE = "batch_lock_unavailable"
+    BATCH_LOCK_LOST = "batch_lock_lost"
+    BATCH_ORDER_NOT_IN_INBOX = "batch_order_not_in_inbox"
+    BATCH_REVIEW_ACK_UNMATCHED = "batch_review_ack_unmatched"
+    BATCH_REPORT_WRITE_FAILED = "batch_report_write_failed"
+    BATCH_INSUFFICIENT_SPACE_FOR_DOWNLOAD = "batch_insufficient_space_for_download"
+    BATCH_INSUFFICIENT_SPACE_FOR_UNPACK = "batch_insufficient_space_for_unpack"
+    BATCH_ARTIFACT_ORDER_CONFLICT = "batch_artifact_order_conflict"
+    BATCH_CLEANUP_FAILED = "batch_cleanup_failed"
 
 
 _FAILURE_POLICY = MappingProxyType(
@@ -571,15 +586,113 @@ _FAILURE_POLICY = MappingProxyType(
             Stage.ZIP_INTAKE,
             "make_the_drop_folder_writable_by_the_operator_account",
         ),
-        # WR-02: the zip was ingested but its drop file could not be deleted
-        # (a cause os.access cannot see). The next run would ingest it again,
-        # so the operator must act: D-146 run failure.
+        # WR-02 / D-178 (review IN-06): the zip was ingested but its drop file
+        # is still there, for one of two causes the code cannot tell apart:
+        # the file could not be deleted (a cause os.access cannot see), or
+        # the operator replaced or re-saved it during the run, so it is no
+        # longer the file that was copied. The next run would ingest it
+        # again, so the operator must act (D-146 run failure), but the hint
+        # must never send them to delete a file that may hold new content.
         ReasonCode.ZIP_DROP_FILE_NOT_REMOVED: (
             Stage.ZIP_INTAKE,
-            "remove_the_file_by_hand_or_make_the_drop_folder_writable",
+            "check_the_drop_folder_is_writable_and_the_file_unchanged_then_rerun",
+        ),
+        # Phase 9 (D-171): another batch holds the single-run lock.
+        ReasonCode.BATCH_LOCK_HELD: (
+            Stage.BATCH,
+            "wait_for_the_running_batch_to_finish_then_rerun",
+        ),
+        # D-171: the lock file itself could not be opened or locked.
+        ReasonCode.BATCH_LOCK_UNAVAILABLE: (
+            Stage.BATCH,
+            "check_the_runs_directory_is_a_writable_directory",
+        ),
+        # D-171: the session holding the database lock went away mid-run.
+        ReasonCode.BATCH_LOCK_LOST: (
+            Stage.BATCH,
+            "check_the_database_connection_then_rerun",
+        ),
+        # D-157: --order named an order the scan did not find.
+        ReasonCode.BATCH_ORDER_NOT_IN_INBOX: (
+            Stage.CONFIGURATION,
+            "check_the_order_id_against_the_latest_report",
+        ),
+        # D-156: --accept-review matched no flagged message (a stale flag).
+        ReasonCode.BATCH_REVIEW_ACK_UNMATCHED: (
+            Stage.CONFIGURATION,
+            "copy_the_order_and_fingerprint_from_the_latest_report",
+        ),
+        # D-104 pattern: the batch report is a deliverable too.
+        ReasonCode.BATCH_REPORT_WRITE_FAILED: (
+            Stage.BATCH,
+            "check_the_reports_directory_is_writable_then_rerun",
+        ),
+        # D-166 check 1: free space before a download.
+        ReasonCode.BATCH_INSUFFICIENT_SPACE_FOR_DOWNLOAD: (
+            Stage.BATCH,
+            "free_disk_space_for_artifacts_then_rerun",
+        ),
+        # D-166 check 2: free space before unpacking; the zip is kept.
+        ReasonCode.BATCH_INSUFFICIENT_SPACE_FOR_UNPACK: (
+            Stage.BATCH,
+            "free_disk_space_for_runs_then_rerun",
+        ),
+        # Pitfall 7: identical zip bytes already recorded for another order.
+        ReasonCode.BATCH_ARTIFACT_ORDER_CONFLICT: (
+            Stage.DB_AUDIT,
+            "check_which_order_the_zip_belongs_to",
+        ),
+        # D-167: the publish is durable; only the unpacked delivery remains.
+        ReasonCode.BATCH_CLEANUP_FAILED: (
+            Stage.BATCH,
+            "delete_the_unpacked_delivery_left_in_the_run_folder",
         ),
     }
 )
+
+
+# Phase 9 closed sets. Each is mirrored exactly by a batch_plan enum
+# (PlannedAction, OrderRunStatus, PlanReason) or by an audit column's closed
+# values; tests pin that the sets and the enums agree.
+_BATCH_PLANNED_ACTIONS = frozenset(
+    {
+        "download",
+        "use_supplied_zip",
+        "use_zip_on_disk",
+        "skip_already_published",
+        "recognise_published",
+        "hold_for_review",
+        "wait_for_zip",
+        "not_processed",
+    }
+)
+_BATCH_ORDER_STATUSES = frozenset(
+    {
+        "published",
+        "recognised",
+        "skipped_published",
+        "failed",
+        "skipped_disk_space",
+        "waiting_for_zip",
+        "held_for_review",
+        "not_processed",
+    }
+)
+_BATCH_PLAN_REASONS = frozenset(
+    {
+        "order_issue",
+        "no_ready_notification",
+        "needs_review_anomaly",
+        "needs_review_fallback",
+        "needs_review_newer_unauthenticated",
+        "awaiting_operator_zip",
+        "already_published",
+        "published_by_earlier_run",
+    }
+)
+_BATCH_RUN_RESULTS = frozenset({"completed", "completed_with_failures"})
+_ARTIFACT_ORIGINS = frozenset({"email_download", "operator_zip"})
+_OWNERSHIP_SOURCES = frozenset({"publish", "adoption"})
 
 
 # D-57: a non-spatial layer's geometry, SRID, and extent checks are recorded
@@ -751,6 +864,37 @@ def _require_utc_timestamp(value: datetime) -> str:
     if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("timestamp must be timezone-aware")
     return value.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _require_closed(value: object, allowed: frozenset[str], name: str) -> str:
+    """Return ``value`` as a plain ``str`` when it is in ``allowed``.
+
+    A str-valued Enum member is accepted by its value, so batch_plan's enums
+    and plain strings render identically.
+    """
+
+    if isinstance(value, Enum):
+        value = value.value
+    if not isinstance(value, str) or value not in allowed:
+        raise ValueError(f"{name} is not in its closed set")
+    return str.__str__(value)
+
+
+_REASON_CODE_VALUES = frozenset(reason.value for reason in ReasonCode)
+
+
+def _require_batch_reason(value: object) -> str:
+    """A batch reason is a closed plan reason or any closed ReasonCode."""
+
+    return _require_closed(
+        value, _BATCH_PLAN_REASONS | _REASON_CODE_VALUES, "reason"
+    )
+
+
+def _require_report_directory(value: object) -> str:
+    if not isinstance(value, str) or _REPORT_DIRECTORY_NAME.fullmatch(value) is None:
+        raise ValueError("report_directory is not a report timestamp name")
+    return str.__str__(value)
 
 
 class _SafeEvent(Mapping[str, object]):
@@ -1219,6 +1363,202 @@ class SuccessEvent(_SafeEvent):
                 "accepted_count": _require_count(accepted_count),
                 "refused_count": _require_count(refused_count),
                 "ignored_count": _require_count(ignored_count),
+            }
+        )
+
+    @classmethod
+    def batch_order_planned(
+        cls,
+        *,
+        order_id: str,
+        planned_action: str,
+        reason: str | None = None,
+    ) -> "SuccessEvent":
+        """D-157: one stdout line per scanned order in a ``--dry-run``.
+
+        Carries only the order, its closed planned action and, when there is
+        one, its closed reason. No path, URL, subject or message ID.
+        """
+
+        fields: dict[str, object] = {
+            "event": "batch_order_planned",
+            "order_id": _require_order_id(order_id),
+            "planned_action": _require_closed(
+                planned_action, _BATCH_PLANNED_ACTIONS, "planned_action"
+            ),
+        }
+        if reason is not None:
+            fields["reason"] = _require_batch_reason(reason)
+        return cls(fields)
+
+    @classmethod
+    def batch_order_recorded(
+        cls,
+        *,
+        order_id: str,
+        planned_action: str,
+        status: str,
+        reason: str | None = None,
+    ) -> "SuccessEvent":
+        """D-164: one stdout line per order a real batch run decided on."""
+
+        fields: dict[str, object] = {
+            "event": "batch_order_recorded",
+            "order_id": _require_order_id(order_id),
+            "planned_action": _require_closed(
+                planned_action, _BATCH_PLANNED_ACTIONS, "planned_action"
+            ),
+            "status": _require_closed(status, _BATCH_ORDER_STATUSES, "status"),
+        }
+        if reason is not None:
+            fields["reason"] = _require_batch_reason(reason)
+        return cls(fields)
+
+    @classmethod
+    def batch_plan_written(
+        cls,
+        *,
+        report_directory: str,
+        order_count: int,
+        actionable_count: int,
+    ) -> "SuccessEvent":
+        """D-157: the dry run's closing line, pointing at its batch.json."""
+
+        order_count = _require_count(order_count)
+        actionable_count = _require_count(actionable_count)
+        if actionable_count > order_count:
+            raise ValueError("actionable_count cannot exceed order_count")
+        return cls(
+            {
+                "event": "batch_plan_written",
+                "report_directory": _require_report_directory(report_directory),
+                "report_file": "batch.json",
+                "order_count": order_count,
+                "actionable_count": actionable_count,
+            }
+        )
+
+    @classmethod
+    def batch_run_finished(
+        cls,
+        *,
+        report_directory: str,
+        result: str,
+        order_count: int,
+        published_count: int,
+        recognised_count: int,
+        skipped_published_count: int,
+        failed_count: int,
+        skipped_disk_space_count: int,
+        waiting_for_zip_count: int,
+        held_for_review_count: int,
+        not_processed_count: int,
+    ) -> "SuccessEvent":
+        """D-164: the real run's closing line. The eight per-status counts
+        must add up to ``order_count``, so no order can go uncounted."""
+
+        counts = {
+            "published_count": _require_count(published_count),
+            "recognised_count": _require_count(recognised_count),
+            "skipped_published_count": _require_count(skipped_published_count),
+            "failed_count": _require_count(failed_count),
+            "skipped_disk_space_count": _require_count(skipped_disk_space_count),
+            "waiting_for_zip_count": _require_count(waiting_for_zip_count),
+            "held_for_review_count": _require_count(held_for_review_count),
+            "not_processed_count": _require_count(not_processed_count),
+        }
+        order_count = _require_count(order_count)
+        if sum(counts.values()) != order_count:
+            raise ValueError("the per-status counts must sum to order_count")
+        return cls(
+            {
+                "event": "batch_run_finished",
+                "report_directory": _require_report_directory(report_directory),
+                "report_file": "batch.json",
+                "result": _require_closed(result, _BATCH_RUN_RESULTS, "result"),
+                "order_count": order_count,
+                **counts,
+            }
+        )
+
+    @classmethod
+    def audit_order_shown(
+        cls,
+        *,
+        order_id: str,
+        last_run_id: str | None,
+        last_status: str | None,
+        last_reason: str | None,
+        artifact_sha256_prefix: str | None,
+        artifact_origin: str | None,
+        last_published_at: datetime | None,
+        table_count: int,
+        fingerprint_hex_chars: int = 16,
+    ) -> "SuccessEvent":
+        """D-173: one show_audit line per order. Any value the audit does not
+        hold renders as ``not_applicable``; nothing is guessed."""
+
+        def optional(value, validate):
+            return NOT_APPLICABLE if value is None else validate(value)
+
+        return cls(
+            {
+                "event": "audit_order_shown",
+                "order_id": _require_order_id(order_id),
+                "last_run_id": optional(last_run_id, _require_report_directory),
+                "last_status": optional(
+                    last_status,
+                    lambda value: _require_closed(
+                        value, _BATCH_ORDER_STATUSES, "last_status"
+                    ),
+                ),
+                "last_reason": optional(last_reason, _require_batch_reason),
+                "artifact_sha256_prefix": optional(
+                    artifact_sha256_prefix,
+                    lambda value: _require_fingerprint(value, fingerprint_hex_chars),
+                ),
+                "artifact_origin": optional(
+                    artifact_origin,
+                    lambda value: _require_closed(
+                        value, _ARTIFACT_ORIGINS, "artifact_origin"
+                    ),
+                ),
+                "last_published_at": optional(
+                    last_published_at, _require_utc_timestamp
+                ),
+                "table_count": _require_count(table_count),
+            }
+        )
+
+    @classmethod
+    def audit_table_shown(
+        cls,
+        *,
+        order_id: str,
+        target_table: str,
+        owner_order_id: str,
+        source: str,
+        row_count: int | None,
+        published_at: datetime | None,
+    ) -> "SuccessEvent":
+        """D-173: one show_audit line per owned table, comparable with QGIS.
+        A table that is gone has no row count and renders ``not_applicable``."""
+
+        return cls(
+            {
+                "event": "audit_table_shown",
+                "order_id": _require_order_id(order_id),
+                "target_table": _require_target_table(target_table),
+                "owner_order_id": _require_order_id(owner_order_id),
+                "source": _require_closed(source, _OWNERSHIP_SOURCES, "source"),
+                "row_count": (
+                    NOT_APPLICABLE if row_count is None else _require_count(row_count)
+                ),
+                "published_at": (
+                    NOT_APPLICABLE
+                    if published_at is None
+                    else _require_utc_timestamp(published_at)
+                ),
             }
         )
 
