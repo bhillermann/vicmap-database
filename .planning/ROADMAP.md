@@ -132,11 +132,11 @@ Plans:
   4. Before an order starts, insufficient free disk space (against a configured multiple of its archive size) skips the order with a recorded reason; after an order publishes successfully, its extracted run directory is removed while the checksummed zip and provenance are retained
   5. Operator can inspect durable Postgres audit records for messages, orders, artifacts, layers, and load outcomes after a run, and re-running the batch skips any order whose (order ID, artifact SHA-256) is already published while retrying orders that previously failed or were awaiting a zip
 
-**Plans**: 11 plans
+**Plans**: 1/11 plans executed
 
 Plans:
 **Wave 1**
-- [ ] 09-01-PLAN.md — Tracer: `run_baseline.py` (no flag) → batch skeleton over injected steps, pure decision module, real discovery, minimal batch.json, `--dry-run`/`--order`, all Phase 9 vocabulary (production path still refuses until 09-08)
+- [x] 09-01-PLAN.md — Tracer: `run_baseline.py` (no flag) → batch skeleton over injected steps, pure decision module, real discovery, minimal batch.json, `--dry-run`/`--order`, all Phase 9 vocabulary (production path still refuses until 09-08)
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 09-02-PLAN.md — `apply_acknowledgements` (D-156) and an independent differential oracle with measured mutants for decide/order/filter/exit/acknowledge

@@ -4,18 +4,18 @@ milestone: v0.2
 milestone_name: Load All Layers
 current_phase: 9 — Batch Orchestrator
 current_phase_name: Batch Orchestrator
-current_plan: Not started
+current_plan: 2
 status: executing
-stopped_at: Phase 8 complete, ready to plan Phase 9
-last_updated: "2026-11-18T08:20:52.489Z"
-last_activity: 2026-11-18
-last_activity_desc: Phase 8 complete, transitioned to Phase 9
-state_head: 8c7a2cab22592d407ada6a1f2264ede9158d45c7
+stopped_at: Completed 09-01-PLAN.md
+last_updated: "2026-11-20T09:15:42.274Z"
+last_activity: 2026-11-20
+last_activity_desc: Completed 09-01 (batch orchestrator skeleton)
+state_head: 15adc10cec88d3acc6381d1a615ef42dd112607a
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 29
-  completed_plans: 18
+  completed_plans: 19
   percent: 20
 ---
 
@@ -47,21 +47,21 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 
 ## Current Position
 
-Phase: 9 (Batch Orchestrator) — READY TO EXECUTE
-Current Plan: Not started
+Phase: 9 (Batch Orchestrator) — EXECUTING
+Current Plan: 2
 Total Plans in Phase: 11
-Status: Ready to execute
-Last activity: 2026-11-18 — Phase 8 complete, transitioned to Phase 9
+Status: Executing (1/11 plans complete; Wave 1 done)
+Last activity: 2026-11-20 — Completed 09-01 (batch skeleton, pure decision module, Phase 9 vocabulary)
 
-Progress: [████████████████████] 5/5 Phase 8 plans; phases 1/5 ([██░░░░░░░░] 20%)
+Progress: [██░░░░░░░░] 1/11 Phase 9 plans; phases 1/5 ([██░░░░░░░░] 20%)
 
 ## Session
 
-**Last session:** 2026-11-16T09:32:32.720Z
-**Stopped at:** Phase 8 complete, ready to plan Phase 9
+**Last session:** 2026-11-20T09:15:22.224Z
+**Stopped at:** Completed 09-01-PLAN.md
 **Resume file:** None
 
-Next: verify Phase 8 (/gsd-verify-work 08)
+Next: execute 09-02 (Wave 2: acknowledgements and the differential oracle)
 
 ## Performance Metrics
 
@@ -119,6 +119,7 @@ Next: verify Phase 8 (/gsd-verify-work 08)
 | Phase 08 P03 | 11min | 2 tasks | 3 files |
 | Phase 08 P04 | 14min | 2 tasks | 7 files |
 | Phase 08 P05 | 4h45m | 2 tasks | 1 files |
+| Phase 09 P01 | 48h 51m (wall clock, overstated) | 3 tasks | 10 files |
 
 ## Decisions
 
@@ -249,6 +250,8 @@ Next: verify Phase 8 (/gsd-verify-work 08)
 - [Phase 08]: 08-04: --drop-folder exits 1 only for artifact_write_failed or a run failure; other refusals and ignores exit 0 (D-146)
 - [Phase 08]: 08-05: D-147 proven on real expired order 1MJGW0 via --file and the drop folder, then discovery only; repository artifacts/ and runs/ digests equal before and after
 - [Phase 08]: 08-05: a drop_dir the operator account cannot write to blocks junk placement and the D-136 delete; Phase 9 guidance must require a writable drop folder
+- [Phase 09]: 09-01: decide_action holds any row whose fallback_used is not False, even with no listed anomaly (D-155 fail-closed, stricter than the plan's row 4); 09-02's oracle must agree
+- [Phase 09]: 09-01: run_baseline.py without --inventory-only still refuses (batch_processing_not_implemented) unless a batch_runtime_factory is injected; 09-08 supplies the production runtime
 
 ### Pending Todos
 
