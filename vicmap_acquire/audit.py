@@ -32,6 +32,7 @@ ever writes.
 
 from __future__ import annotations
 
+import contextlib
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -74,6 +75,9 @@ _DOWNLOADED = "downloaded"
 ARTIFACT_ORIGINS = ("email_download", "operator_zip")
 
 STAGING_VALIDATION_TABLE = "staging_validation"
+# The D-78 publication marker, created by db/provision_vicmap_loader.sql. Read
+# only, by read_last_published; nothing here writes it.
+PUBLICATION_TABLE = "publication"
 
 
 class OwnershipDecision(str, Enum):
@@ -195,13 +199,22 @@ def read_owner(cursor, *, target_table: str) -> str | None:
     return row[0] if row else None
 
 
-def _validate_claim(
-    *, order_id, run_ts, manifest_digest, publish_schema, target_tables
-) -> tuple[str, ...]:
+def _validate_targets(*, order_id, publish_schema, target_tables) -> tuple[str, ...]:
     evidence._require_order_id(order_id)
     staging._identifier(publish_schema)
     if publish_schema in staging._FORBIDDEN_SCHEMA_NAMES:
         raise ValueError("publish schema is forbidden")
+    if not isinstance(target_tables, (tuple, list)) or not target_tables:
+        raise ValueError("target_tables must be a non-empty sequence")
+    targets = tuple(evidence._require_target_table(t) for t in target_tables)
+    if len(set(targets)) != len(targets):
+        raise ValueError("target_tables must not contain duplicates")
+    return targets
+
+
+def _validate_claim(
+    *, order_id, run_ts, manifest_digest, publish_schema, target_tables
+) -> tuple[str, ...]:
     if not isinstance(run_ts, str) or not run_ts:
         raise ValueError("run_ts must be a non-empty string")
     if (
@@ -209,12 +222,9 @@ def _validate_claim(
         or _MANIFEST_DIGEST.fullmatch(manifest_digest) is None
     ):
         raise ValueError("manifest_digest must be 64 lowercase hex characters")
-    if not isinstance(target_tables, (tuple, list)) or not target_tables:
-        raise ValueError("target_tables must be a non-empty sequence")
-    targets = tuple(evidence._require_target_table(t) for t in target_tables)
-    if len(set(targets)) != len(targets):
-        raise ValueError("target_tables must not contain duplicates")
-    return targets
+    return _validate_targets(
+        order_id=order_id, publish_schema=publish_schema, target_tables=target_tables
+    )
 
 
 def claim_targets(
@@ -506,6 +516,44 @@ def read_order_layers(cursor) -> tuple[OwnershipRecord, ...]:
     )
 
 
+def preflight_ownership(
+    cursor, *, order_id: str, publish_schema: str, target_tables
+) -> None:
+    """The batch's early, read-only ownership check (BATCH-04).
+
+    For each target in sorted order it runs the same one-snapshot statement
+    ``claim_targets`` uses and applies the same ``decide_ownership``, raising
+    ``OwnershipRefused`` for an unowned live table, a table another order owns,
+    or a live relation adoption cannot list. It never claims and never
+    executes an INSERT (PROHIB-39): a free table is left for ``claim_targets``,
+    which stays the authority inside the promotion transaction (D-123..D-125).
+    A pass here only means the order is not doomed before its staging load."""
+
+    targets = _validate_targets(
+        order_id=order_id, publish_schema=publish_schema, target_tables=target_tables
+    )
+    table = _order_layers_table()
+    for target in sorted(targets):
+        cursor.execute(
+            sql.SQL(_STATE_SQL).format(table=table),
+            (publish_schema, target, target),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            raise AuditFailure()
+        live_oid, owner, adoptable = row
+        decision = decide_ownership(
+            live_oid=live_oid,
+            owner=owner,
+            order_id=order_id,
+            live_is_adoptable=bool(adoptable),
+        )
+        if decision in _REFUSAL_CODES:
+            raise OwnershipRefused(
+                decision=decision, target_table=target, owner_order_id=owner
+            )
+
+
 # ---------------------------------------------------------------------------
 # The batch ledger (D-170, D-176, D-163).
 #
@@ -678,6 +726,106 @@ def read_run_orders(
     )
 
 
+# What the batch's skip rule and report read back (D-159, D-173). An outcome of
+# either status means the order's archive reached the published tables.
+_PUBLISHED_STATUSES = ("published", "recognised")
+
+
+def read_published_shas(cursor, *, order_id: str) -> frozenset[str]:
+    """Every archive hash with a 'published' or 'recognised' outcome for the
+    order."""
+
+    order = evidence._require_order_id(order_id)
+    cursor.execute(
+        sql.SQL(
+            "SELECT DISTINCT artifact_sha256 FROM {table} "
+            "WHERE order_id = %s AND status = ANY(%s)"
+        ).format(table=_table(OUTCOMES_TABLE)),
+        (order, list(_PUBLISHED_STATUSES)),
+    )
+    return frozenset(row[0] for row in cursor.fetchall())
+
+
+@dataclass(frozen=True)
+class LastPublishedRecord:
+    """The order's newest 'published' or 'recognised' outcome, its archive's
+    provenance, and when that run's markers say its tables went live
+    (``None`` when no marker for a table the order owns exists)."""
+
+    artifact_sha256: str
+    message_fingerprint: str | None
+    origin: str
+    run_ts: str
+    status: str
+    published_at: datetime | None
+
+
+_LAST_PUBLISHED_SQL = (
+    "SELECT o.artifact_sha256, a.message_fingerprint, a.origin, o.run_ts, o.status, "
+    "(SELECT max(p.published_at) FROM {publication} p "
+    "JOIN {order_layers} l ON l.target_table = p.target_table "
+    "WHERE p.run_ts = o.run_ts AND l.order_id = o.order_id) "
+    "FROM {outcomes} o JOIN {artifacts} a ON a.artifact_sha256 = o.artifact_sha256 "
+    "WHERE o.order_id = %s AND o.status = ANY(%s) "
+    "ORDER BY o.outcome_id DESC LIMIT 1"
+)
+
+
+def read_last_published(cursor, *, order_id: str) -> LastPublishedRecord | None:
+    """The newest published-or-recognised outcome for the order, or ``None``.
+    The publication marker table has no order_id, so its rows are joined
+    through ``order_layers``: only tables this order owns count."""
+
+    order = evidence._require_order_id(order_id)
+    cursor.execute(
+        sql.SQL(_LAST_PUBLISHED_SQL).format(
+            publication=_table(PUBLICATION_TABLE),
+            order_layers=_order_layers_table(),
+            outcomes=_table(OUTCOMES_TABLE),
+            artifacts=_table(ARTIFACTS_TABLE),
+        ),
+        (order, list(_PUBLISHED_STATUSES)),
+    )
+    row = cursor.fetchone()
+    if row is None:
+        return None
+    return LastPublishedRecord(
+        artifact_sha256=row[0],
+        message_fingerprint=row[1],
+        origin=row[2],
+        run_ts=row[3],
+        status=row[4],
+        published_at=None if row[5] is None else row[5].astimezone(timezone.utc),
+    )
+
+
+def read_artifact_order(cursor, *, artifact_sha256: str) -> str | None:
+    """The order an archive hash was first recorded for, or ``None``."""
+
+    digest = _require_sha256(artifact_sha256)
+    cursor.execute(
+        sql.SQL("SELECT order_id FROM {table} WHERE artifact_sha256 = %s").format(
+            table=_table(ARTIFACTS_TABLE)
+        ),
+        (digest,),
+    )
+    row = cursor.fetchone()
+    return None if row is None else row[0]
+
+
+def read_owned_tables(cursor, *, order_id: str) -> tuple[str, ...]:
+    """Every target table the order owns, sorted."""
+
+    order = evidence._require_order_id(order_id)
+    cursor.execute(
+        sql.SQL(
+            "SELECT target_table FROM {table} WHERE order_id = %s ORDER BY target_table"
+        ).format(table=_order_layers_table()),
+        (order,),
+    )
+    return tuple(row[0] for row in cursor.fetchall())
+
+
 # ---------------------------------------------------------------------------
 # Adoption of legacy tables (D-118, D-120, D-121, D-122).
 #
@@ -801,6 +949,177 @@ def _connect_for_read(policy: AuditPolicy, password: str):
 
 def _connect_for_write(policy: AuditPolicy, password: str):
     return _open_session(policy, password, read_only=False)
+
+
+@contextlib.contextmanager
+def _transaction(connection, failure: type[AuditFailure]):
+    try:
+        with connection.cursor() as cursor:
+            yield cursor
+        connection.commit()
+    except BaseException as exc:
+        with contextlib.suppress(Exception):
+            connection.rollback()
+        if isinstance(exc, psycopg.Error):
+            # The driver's text never leaves this module.
+            raise failure() from None
+        raise
+    finally:
+        connection.close()
+
+
+@contextlib.contextmanager
+def write_transaction(policy: AuditPolicy, password: str):
+    """One short audit write transaction for the batch (RESEARCH Pattern 11).
+    Yields a cursor; commits when the body returns, rolls back on any
+    exception. A driver error becomes ``RecordFailed``; anything else the body
+    raises (an ``AuditFailure``, a ``ValueError``) propagates unchanged after
+    the rollback. The connection is closed in every case."""
+
+    with _transaction(_connect_for_write(policy, password), RecordFailed) as cursor:
+        yield cursor
+
+
+@contextlib.contextmanager
+def read_transaction(policy: AuditPolicy, password: str):
+    """A read-only, repeatable-read transaction: every statement in the body
+    sees one snapshot. A driver error becomes ``ReadFailed``."""
+
+    with _transaction(_connect_for_read(policy, password), ReadFailed) as cursor:
+        yield cursor
+
+
+# ---------------------------------------------------------------------------
+# The batch's single-run database lock (D-171, BATCH-03).
+#
+# A session-level advisory lock on its own autocommit connection, held for the
+# whole run. The server releases it when the session ends, so a killed batch
+# leaves no stale lock to clean up. Autocommit keeps the session out of an open
+# transaction while it idles. Keepalives bound how long a vanished client (a
+# power loss, not a crash) keeps the session; the file lock is the primary
+# guard for that case (RESEARCH A1). Nothing here ever releases, breaks or
+# takes over a lock another session holds (PROHIB-35).
+# ---------------------------------------------------------------------------
+
+# classid 0x564D4150 is the ASCII bytes "VMAP", so this project's key is
+# recognisable in pg_locks and does not collide with other advisory-lock users;
+# objid 1 is the batch run. Tests pass their own key and never use this one.
+BATCH_LOCK_KEY = (0x564D4150, 1)
+_INT32_MIN = -(2**31)
+_INT32_MAX = 2**31 - 1
+_APPLICATION_NAME = re.compile(r"[A-Za-z0-9_]{1,63}")
+_LOCK_KEEPALIVES = (
+    ("tcp_keepalives_idle", 30),
+    ("tcp_keepalives_interval", 10),
+    ("tcp_keepalives_count", 3),
+)
+
+
+class BatchLockHeld(AuditFailure):
+    """Another session holds the batch lock: another run is in progress."""
+
+    code = "batch_lock_held"
+
+
+class BatchLockLost(AuditFailure):
+    """The lock session has ended, so the lock is gone and another run could
+    start. The run must stop."""
+
+    code = "batch_lock_lost"
+
+
+def _require_lock_key(key) -> tuple[int, int]:
+    if not isinstance(key, tuple) or len(key) != 2:
+        raise ValueError("lock key must be a (classid, objid) pair")
+    for part in key:
+        if (
+            isinstance(part, bool)
+            or not isinstance(part, int)
+            or not _INT32_MIN <= part <= _INT32_MAX
+        ):
+            raise ValueError("lock key parts must be signed 32-bit integers")
+    return key
+
+
+class BatchLockSession:
+    """The connection holding the batch lock. ``check_alive`` at each order
+    boundary; ``close`` (idempotent) ends the session, which releases it."""
+
+    def __init__(self, connection, key: tuple[int, int]) -> None:
+        self._connection = connection
+        self.key = key
+        self._closed = False
+
+    def check_alive(self) -> None:
+        if self._closed:
+            raise BatchLockLost()
+        try:
+            self._connection.execute("SELECT 1").fetchone()
+        except Exception:
+            raise BatchLockLost() from None
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        with contextlib.suppress(Exception):
+            self._connection.close()
+
+    def __enter__(self) -> "BatchLockSession":
+        return self
+
+    def __exit__(self, *exc_info) -> bool:
+        self.close()
+        return False
+
+
+def acquire_batch_lock(
+    policy: AuditPolicy,
+    password: str,
+    *,
+    key=BATCH_LOCK_KEY,
+    application_name: str = "vicmap_batch",
+) -> BatchLockSession:
+    """Open the lock connection and take ``pg_try_advisory_lock(classid,
+    objid)`` without waiting. ``BatchLockHeld`` when another session has it;
+    ``ConnectionFailed`` (no driver text) when the connection or its setup
+    fails. ``application_name`` names the holder in ``pg_stat_activity``."""
+
+    if not isinstance(policy, AuditPolicy):
+        raise ValueError("policy must be an AuditPolicy")
+    classid, objid = _require_lock_key(key)
+    name = _require_pattern(application_name, _APPLICATION_NAME, "application_name")
+    try:
+        connection = psycopg.connect(
+            host=policy.host,
+            port=policy.port,
+            dbname=policy.dbname,
+            user=policy.user,
+            password=password,
+            connect_timeout=policy.connect_timeout_seconds,
+            autocommit=True,
+            application_name=name,
+        )
+    except Exception:
+        raise ConnectionFailed() from None
+    try:
+        for setting, value in _LOCK_KEEPALIVES:
+            # SET rejects a bind parameter; the names and values are constants.
+            connection.execute(
+                sql.SQL("SET {} = {}").format(sql.SQL(setting), sql.Literal(value))
+            )
+        row = connection.execute(
+            "SELECT pg_try_advisory_lock(%s::integer, %s::integer)", (classid, objid)
+        ).fetchone()
+    except Exception:
+        with contextlib.suppress(Exception):
+            connection.close()
+        raise ConnectionFailed() from None
+    if row is None or row[0] is not True:
+        with contextlib.suppress(Exception):
+            connection.close()
+        raise BatchLockHeld()
+    return BatchLockSession(connection, (classid, objid))
 
 
 _UNOWNED_SQL = (

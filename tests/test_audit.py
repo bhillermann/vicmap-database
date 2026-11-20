@@ -10,6 +10,7 @@ provisioning step.
 from __future__ import annotations
 
 import ast
+import contextlib
 import dataclasses
 import os
 import random
@@ -2440,6 +2441,516 @@ class LiveAdoptTableTest(_LiveAdoptionMixin, unittest.TestCase):
 
         self.assertEqual("db_audit_privilege_denied", str(caught.exception))
         self._assert_nothing_written(superuser, table)
+
+
+
+# ---------------------------------------------------------------------------
+# 09-04: transaction helpers, the batch lock, ledger readers and the
+# read-only ownership preflight (D-171, D-159, D-173, BATCH-04).
+# ---------------------------------------------------------------------------
+
+
+class _StateCursor:
+    """Answers ``_STATE_SQL`` per target from a scripted map and records every
+    statement; it would answer an INSERT too, so a test can see one."""
+
+    def __init__(self, states):
+        self.states = dict(states)
+        self.statements: list[str] = []
+        self.params: list = []
+        self._row = None
+
+    def execute(self, query, params=None):
+        text = query if isinstance(query, str) else query.as_string(None)
+        self.statements.append(text)
+        self.params.append(params)
+        self._row = self.states.get(params[1]) if params else None
+
+    def fetchone(self):
+        return self._row
+
+
+class PreflightOwnershipTest(unittest.TestCase):
+    """No database. The preflight reads the claim's own snapshot statement,
+    refuses exactly the three refusal decisions, and never writes."""
+
+    def _run(self, states, targets=("b_tbl", "a_tbl"), order_id="ORD1"):
+        cursor = _StateCursor(states)
+        try:
+            audit.preflight_ownership(
+                cursor,
+                order_id=order_id,
+                publish_schema="vicmap",
+                target_tables=targets,
+            )
+        finally:
+            for text in cursor.statements:
+                self.assertNotIn("INSERT", text.upper())
+        return cursor
+
+    def test_passing_targets_are_visited_in_sorted_order_with_the_claim_statement(self):
+        cursor = self._run(
+            {"a_tbl": (None, None, None), "b_tbl": (101, "ORD1", True)}
+        )
+        expected = audit.sql.SQL(audit._STATE_SQL).format(
+            table=audit._order_layers_table()
+        ).as_string(None)
+        self.assertEqual([expected, expected], cursor.statements)
+        self.assertEqual(
+            [("vicmap", "a_tbl", "a_tbl"), ("vicmap", "b_tbl", "b_tbl")], cursor.params
+        )
+
+    def test_each_decision_gives_its_pass_or_refusal(self):
+        cases = (
+            ("claim_new", (None, None, None), None),
+            ("owned_by_this_order", (5, "ORD1", True), None),
+            ("owned, gone live", (None, "ORD1", None), None),
+            ("unowned_live", (5, None, True), ("pub_target_unowned", None)),
+            ("owned_by_other_order", (5, "OTHER2", True),
+             ("pub_target_owned_by_other_order", "OTHER2")),
+            ("other owner, not live", (None, "OTHER2", None),
+             ("pub_target_owned_by_other_order", "OTHER2")),
+            ("live_not_a_table", (5, None, False), ("pub_target_not_a_table", None)),
+        )
+        for label, state, refusal in cases:
+            with self.subTest(label):
+                if refusal is None:
+                    self._run({"a_tbl": state}, targets=("a_tbl",))
+                    continue
+                with self.assertRaises(audit.OwnershipRefused) as raised:
+                    self._run({"a_tbl": state}, targets=("a_tbl",))
+                self.assertEqual(refusal[0], raised.exception.code)
+                self.assertEqual("a_tbl", raised.exception.target_table)
+                self.assertEqual(refusal[1], raised.exception.owner_order_id)
+
+    def test_the_first_sorted_refusal_stops_the_walk(self):
+        cursor = _StateCursor(
+            {"a_tbl": (5, "OTHER2", True), "b_tbl": (5, None, True)}
+        )
+        with self.assertRaises(audit.OwnershipRefused) as raised:
+            audit.preflight_ownership(
+                cursor,
+                order_id="ORD1",
+                publish_schema="vicmap",
+                target_tables=["b_tbl", "a_tbl"],
+            )
+        self.assertEqual("a_tbl", raised.exception.target_table)
+        self.assertEqual(1, len(cursor.statements))
+
+    def test_no_snapshot_row_fails_closed(self):
+        with self.assertRaises(audit.AuditFailure):
+            self._run({}, targets=("a_tbl",))
+
+    def test_invalid_input_raises_before_any_statement(self):
+        cases = {
+            "bad order": dict(order_id="ORD-1"),
+            "public schema": dict(publish_schema="public"),
+            "bad schema": dict(publish_schema="Vic Map"),
+            "empty targets": dict(target_tables=()),
+            "str targets": dict(target_tables="a_tbl"),
+            "duplicate targets": dict(target_tables=("a_tbl", "a_tbl")),
+            "bad target": dict(target_tables=("A_tbl",)),
+        }
+        for label, overrides in cases.items():
+            with self.subTest(label):
+                kwargs = dict(
+                    order_id="ORD1", publish_schema="vicmap", target_tables=("a_tbl",)
+                )
+                kwargs.update(overrides)
+                cursor = _StateCursor({"a_tbl": (None, None, None)})
+                with self.assertRaises(ValueError):
+                    audit.preflight_ownership(cursor, **kwargs)
+                self.assertEqual([], cursor.statements)
+
+    def test_the_preflight_never_reaches_a_claim_or_insert(self):
+        tree = ast.parse(Path(audit.__file__).read_text(encoding="utf-8"))
+        function = next(
+            f for f in _function_defs(tree) if f.name == "preflight_ownership"
+        )
+        names = {node.id for node in ast.walk(function) if isinstance(node, ast.Name)}
+        self.assertNotIn("_CLAIM_SQL", names)
+        self.assertNotIn("claim_targets", names)
+        self.assertNotIn("_ADOPT_LAYER_SQL", names)
+
+
+class _FakeTxConnection:
+    def __init__(self, *, commit_error=None):
+        self.events: list[str] = []
+        self.commit_error = commit_error
+        self.cursor_object = mock.Mock(name="cursor")
+
+    @contextlib.contextmanager
+    def cursor(self):
+        self.events.append("cursor")
+        yield self.cursor_object
+        self.events.append("cursor_closed")
+
+    def commit(self):
+        self.events.append("commit")
+        if self.commit_error is not None:
+            raise self.commit_error
+
+    def rollback(self):
+        self.events.append("rollback")
+
+    def close(self):
+        self.events.append("close")
+
+
+class TransactionHelperTest(unittest.TestCase):
+    """No database: ``_connect_for_write`` and ``_connect_for_read`` are
+    patched with a fake connection."""
+
+    _HELPERS = (
+        ("write_transaction", "_connect_for_write", "RecordFailed"),
+        ("read_transaction", "_connect_for_read", "ReadFailed"),
+    )
+
+    def _each(self, **connection_kwargs):
+        for helper, connect, failure in self._HELPERS:
+            connection = _FakeTxConnection(**connection_kwargs)
+            with self.subTest(helper), mock.patch.object(
+                audit, connect, return_value=connection
+            ) as opened:
+                yield getattr(audit, helper), connection, getattr(audit, failure), opened
+
+    def test_success_commits_then_closes(self):
+        for helper, connection, _failure, opened in self._each():
+            with helper(_policy(), "pw") as cursor:
+                self.assertIs(connection.cursor_object, cursor)
+            opened.assert_called_once()
+            self.assertEqual(["cursor", "cursor_closed", "commit", "close"], connection.events)
+
+    def test_a_body_exception_rolls_back_and_propagates_unchanged(self):
+        for exc_type in (RuntimeError, ValueError, audit.OwnershipRefused, KeyboardInterrupt):
+            for helper, connection, _failure, _opened in self._each():
+                if exc_type is audit.OwnershipRefused:
+                    raised = audit.OwnershipRefused(
+                        decision=audit.OwnershipDecision.UNOWNED_LIVE,
+                        target_table="a_tbl",
+                        owner_order_id=None,
+                    )
+                else:
+                    raised = exc_type("body")
+                with self.assertRaises(exc_type) as caught:
+                    with helper(_policy(), "pw"):
+                        raise raised
+                self.assertIs(raised, caught.exception)
+                self.assertNotIn("commit", connection.events)
+                self.assertEqual(["rollback", "close"], connection.events[-2:])
+
+    def test_a_driver_error_in_the_body_becomes_the_closed_failure(self):
+        for helper, connection, failure, _opened in self._each():
+            with self.assertRaises(failure) as caught:
+                with helper(_policy(), "pw"):
+                    raise pg_errors.UniqueViolation("secret driver text DSN=x")
+            self.assertEqual(failure.code, str(caught.exception))
+            self.assertIsNone(caught.exception.__cause__)
+            self.assertTrue(caught.exception.__suppress_context__)
+            self.assertNotIn("commit", connection.events)
+            self.assertEqual(["rollback", "close"], connection.events[-2:])
+
+    def test_a_commit_failure_becomes_the_closed_failure_and_closes(self):
+        for helper, connection, failure, _opened in self._each(
+            commit_error=pg_errors.OperationalError("server closed the connection")
+        ):
+            with self.assertRaises(failure) as caught:
+                with helper(_policy(), "pw"):
+                    pass
+            self.assertEqual(failure.code, str(caught.exception))
+            self.assertEqual("close", connection.events[-1])
+
+    def test_a_connect_failure_propagates_before_any_body(self):
+        for helper, connect, _failure in self._HELPERS:
+            with self.subTest(helper), mock.patch.object(
+                audit, connect, side_effect=audit.ConnectionFailed()
+            ):
+                entered = []
+                with self.assertRaises(audit.ConnectionFailed):
+                    with getattr(audit, helper)(_policy(), "pw"):
+                        entered.append(True)
+                self.assertEqual([], entered)
+
+
+class _FakeLockConnection:
+    def __init__(self, *, lock_result=True, setup_error=None):
+        self.lock_result = lock_result
+        self.setup_error = setup_error
+        self.statements: list[tuple[str, object]] = []
+        self.closed = 0
+        self.alive = True
+
+    def execute(self, query, params=None):
+        text = query if isinstance(query, str) else query.as_string(None)
+        self.statements.append((text, params))
+        if self.setup_error is not None and text.startswith("SET"):
+            raise self.setup_error
+        if text == "SELECT 1" and not self.alive:
+            raise pg_errors.AdminShutdown("terminating connection due to administrator command")
+        result = mock.Mock()
+        result.fetchone.return_value = (
+            (self.lock_result,) if "pg_try_advisory_lock" in text else (1,)
+        )
+        return result
+
+    def close(self):
+        self.closed += 1
+
+
+class BatchLockCompositionTest(unittest.TestCase):
+    """No database: ``psycopg.connect`` is patched."""
+
+    def _acquire(self, connection, **kwargs):
+        with mock.patch.object(audit.psycopg, "connect", return_value=connection) as connect:
+            session = audit.acquire_batch_lock(_policy(), "pw", **kwargs)
+        return session, connect
+
+    def test_the_production_key_is_vmap_one_and_in_range(self):
+        self.assertEqual((0x564D4150, 1), audit.BATCH_LOCK_KEY)
+        self.assertEqual(b"VMAP", audit.BATCH_LOCK_KEY[0].to_bytes(4, "big"))
+        self.assertEqual(audit.BATCH_LOCK_KEY, audit._require_lock_key(audit.BATCH_LOCK_KEY))
+
+    def test_an_autocommit_named_session_sets_keepalives_then_tries_the_lock(self):
+        connection = _FakeLockConnection()
+        session, connect = self._acquire(
+            connection, key=(7, -8), application_name="livetest_x"
+        )
+        kwargs = connect.call_args.kwargs
+        self.assertIs(True, kwargs["autocommit"])
+        self.assertEqual("livetest_x", kwargs["application_name"])
+        self.assertEqual("pw", kwargs["password"])
+        self.assertEqual(5, kwargs["connect_timeout"])
+        self.assertEqual(("127.0.0.1", 5432, "vicmap", "vicmap_loader"),
+                         (kwargs["host"], kwargs["port"], kwargs["dbname"], kwargs["user"]))
+        self.assertEqual(
+            [
+                ("SET tcp_keepalives_idle = 30", None),
+                ("SET tcp_keepalives_interval = 10", None),
+                ("SET tcp_keepalives_count = 3", None),
+                ("SELECT pg_try_advisory_lock(%s::integer, %s::integer)", (7, -8)),
+            ],
+            connection.statements,
+        )
+        self.assertEqual((7, -8), session.key)
+        self.assertEqual(0, connection.closed)
+
+    def test_the_default_key_and_name_are_the_production_ones(self):
+        connection = _FakeLockConnection()
+        session, connect = self._acquire(connection)
+        self.assertEqual("vicmap_batch", connect.call_args.kwargs["application_name"])
+        self.assertEqual(audit.BATCH_LOCK_KEY, connection.statements[-1][1])
+        self.assertEqual(audit.BATCH_LOCK_KEY, session.key)
+
+    def test_a_held_lock_closes_the_connection_and_raises_held(self):
+        for result in (False, None):
+            with self.subTest(result=result):
+                connection = _FakeLockConnection(lock_result=result)
+                with self.assertRaises(audit.BatchLockHeld) as raised:
+                    self._acquire(connection, key=(1, 2))
+                self.assertEqual("batch_lock_held", str(raised.exception))
+                self.assertEqual(1, connection.closed)
+
+    def test_connect_and_setup_failures_are_connection_failed_without_driver_text(self):
+        with mock.patch.object(
+            audit.psycopg, "connect",
+            side_effect=pg_errors.OperationalError("password authentication failed"),
+        ):
+            with self.assertRaises(audit.ConnectionFailed) as raised:
+                audit.acquire_batch_lock(_policy(), "pw", key=(1, 2))
+        self.assertEqual("db_connection_failed", str(raised.exception))
+        connection = _FakeLockConnection(setup_error=pg_errors.InsufficientPrivilege("x"))
+        with self.assertRaises(audit.ConnectionFailed):
+            self._acquire(connection, key=(1, 2))
+        self.assertEqual(1, connection.closed)
+
+    def test_invalid_key_name_or_policy_raises_before_connecting(self):
+        bad = {
+            "list key": dict(key=[1, 2]),
+            "one part": dict(key=(1,)),
+            "three parts": dict(key=(1, 2, 3)),
+            "bool part": dict(key=(True, 2)),
+            "float part": dict(key=(1.0, 2)),
+            "classid too big": dict(key=(2**31, 1)),
+            "objid too small": dict(key=(1, -(2**31) - 1)),
+            "name with space": dict(application_name="vicmap batch"),
+            "empty name": dict(application_name=""),
+            "long name": dict(application_name="a" * 64),
+        }
+        for label, kwargs in bad.items():
+            with self.subTest(label), mock.patch.object(audit.psycopg, "connect") as connect:
+                with self.assertRaises(ValueError):
+                    audit.acquire_batch_lock(_policy(), "pw", **kwargs)
+                connect.assert_not_called()
+        for key in ((2**31 - 1, -(2**31)),):
+            self.assertEqual(key, audit._require_lock_key(key))
+        with mock.patch.object(audit.psycopg, "connect") as connect:
+            with self.assertRaises(ValueError):
+                audit.acquire_batch_lock(object(), "pw", key=(1, 2))
+            connect.assert_not_called()
+
+    def test_check_alive_and_an_idempotent_close(self):
+        connection = _FakeLockConnection()
+        session, _connect = self._acquire(connection, key=(1, 2))
+        session.check_alive()
+        self.assertEqual(("SELECT 1", None), connection.statements[-1])
+        connection.alive = False
+        with self.assertRaises(audit.BatchLockLost) as raised:
+            session.check_alive()
+        self.assertEqual("batch_lock_lost", str(raised.exception))
+        with session:
+            pass
+        self.assertEqual(1, connection.closed, "leaving the with block closes it")
+        session.close()
+        self.assertEqual(1, connection.closed, "close is idempotent")
+        connection.alive = True
+        with self.assertRaises(audit.BatchLockLost):
+            session.check_alive()
+
+
+class LiveLedgerReadTest(_LiveAuditMixin, unittest.TestCase):
+    """The ledger readers as ``vicmap_loader`` over pid-scoped seed rows,
+    inside one rolled-back transaction after the v2 script text."""
+
+    def test_the_skip_rule_and_report_readers(self):
+        pid = os.getpid()
+        order = f"LTLR{pid}"
+        other = f"LTLO{pid}"
+        silent = f"LTLS{pid}"
+        sha_pub, sha_rec, sha_fail, sha_other = (
+            f"{pid:060x}{n:04x}"[-64:] for n in (1, 2, 3, 4)
+        )
+        fingerprint = f"{pid:016x}"[-16:]
+        run_1, run_2, run_3 = "20000101T000001Z", "20000101T000002Z", "20000101T000003Z"
+        table_a = f"livetest_lr_a_{pid}"
+        table_b = f"livetest_lr_b_{pid}"
+        table_other = f"livetest_lr_o_{pid}"
+        t0 = datetime(2000, 1, 1, 1, 0, tzinfo=timezone.utc)
+        _connection, cursor = self._provisioned_transaction()
+        cursor.execute("SET ROLE vicmap_loader")
+
+        for sha, owner, origin, fp in (
+            (sha_pub, order, "email_download", fingerprint),
+            (sha_rec, order, "operator_zip", None),
+            (sha_fail, order, "email_download", None),
+            (sha_other, other, "email_download", None),
+        ):
+            audit.record_artifact(
+                cursor,
+                artifact_sha256=sha,
+                order_id=owner,
+                byte_count=1,
+                origin=origin,
+                message_fingerprint=fp,
+            )
+        for sha, owner, run_ts, status in (
+            (sha_pub, order, run_1, "published"),
+            (sha_rec, order, run_2, "recognised"),
+            (sha_fail, order, run_3, "failed"),
+            (sha_other, other, run_2, "published"),
+        ):
+            audit.record_outcome(
+                cursor,
+                order_id=owner,
+                artifact_sha256=sha,
+                run_ts=run_ts,
+                status=status,
+                reason=None,
+            )
+        for table, owner in ((table_b, order), (table_a, order), (table_other, other)):
+            cursor.execute(
+                "INSERT INTO vicmap_audit.order_layers "
+                "(target_table, order_id, source, run_ts, manifest_digest) "
+                "VALUES (%s, %s, 'publish', %s, %s)",
+                (table, owner, run_2, "c" * 64),
+            )
+        for run_ts, table, minutes in (
+            (run_1, table_a, 0),
+            (run_2, table_a, 10),
+            (run_2, table_b, 20),
+            (run_2, table_other, 30),  # same run, a table this order does not own
+            (run_3, table_a, 40),  # a later run with no published outcome
+        ):
+            cursor.execute(
+                "INSERT INTO vicmap_audit.publication (run_ts, manifest_digest, "
+                "target_table, table_oid, server_version, published_at) "
+                "VALUES (%s, %s, %s, 1, 'livetest', %s)",
+                (run_ts, "c" * 64, table, t0 + timedelta(minutes=minutes)),
+            )
+
+        # A non-UTC session zone, so a reader that forgot to convert is seen.
+        cursor.execute("SET TIME ZONE 'Australia/Melbourne'")
+        self.assertEqual(
+            frozenset({sha_pub, sha_rec}), audit.read_published_shas(cursor, order_id=order)
+        )
+        self.assertEqual(frozenset(), audit.read_published_shas(cursor, order_id=silent))
+
+        last = audit.read_last_published(cursor, order_id=order)
+        self.assertEqual(
+            audit.LastPublishedRecord(
+                artifact_sha256=sha_rec,
+                message_fingerprint=None,
+                origin="operator_zip",
+                run_ts=run_2,
+                status="recognised",
+                published_at=t0 + timedelta(minutes=20),
+            ),
+            last,
+        )
+        self.assertEqual(timedelta(0), last.published_at.utcoffset())
+        self.assertIsNone(audit.read_last_published(cursor, order_id=silent))
+
+        audit.record_outcome(
+            cursor,
+            order_id=order,
+            artifact_sha256=sha_pub,
+            run_ts="20000101T000009Z",
+            status="published",
+            reason=None,
+        )
+        newest = audit.read_last_published(cursor, order_id=order)
+        self.assertEqual((sha_pub, fingerprint, "email_download", "20000101T000009Z"),
+                         (newest.artifact_sha256, newest.message_fingerprint,
+                          newest.origin, newest.run_ts))
+        self.assertIsNone(newest.published_at, "no marker for that run")
+
+        self.assertEqual(order, audit.read_artifact_order(cursor, artifact_sha256=sha_rec))
+        self.assertEqual(other, audit.read_artifact_order(cursor, artifact_sha256=sha_other))
+        self.assertIsNone(audit.read_artifact_order(cursor, artifact_sha256="0" * 64))
+        self.assertEqual((table_a, table_b), audit.read_owned_tables(cursor, order_id=order))
+        self.assertEqual((), audit.read_owned_tables(cursor, order_id=silent))
+
+
+class LiveReadTransactionTest(_LiveAdoptionMixin, unittest.TestCase):
+    """``read_transaction`` and ``write_transaction`` against the real server
+    as the loader. The write body raises, so it rolls back and writes nothing;
+    the read is read-only."""
+
+    def test_read_is_read_only_and_a_failed_write_leaves_nothing(self):
+        self._require_live()
+        pid = os.getpid()
+        policy, password, _loader = self._loader_policy(f"livetest_txpub_{pid}")
+        with audit.read_transaction(policy, password) as cursor:
+            cursor.execute("SHOW transaction_read_only")
+            self.assertEqual("on", cursor.fetchone()[0])
+            cursor.execute("SHOW transaction_isolation")
+            self.assertEqual("repeatable read", cursor.fetchone()[0])
+        with self.assertRaises(audit.ReadFailed):
+            with audit.read_transaction(policy, password) as cursor:
+                cursor.execute("CREATE TEMP TABLE livetest_ro (x int)")
+
+        class _Abort(Exception):
+            pass
+
+        with self.assertRaises(_Abort):
+            with audit.write_transaction(policy, password) as cursor:
+                cursor.execute("SHOW transaction_read_only")
+                self.assertEqual("off", cursor.fetchone()[0])
+                cursor.execute("SELECT txid_current()")
+                raise _Abort()
+        with self.assertRaises(audit.RecordFailed) as raised:
+            with audit.write_transaction(policy, password) as cursor:
+                cursor.execute("SELECT 1/0")
+        self.assertEqual("db_audit_record_failed", str(raised.exception))
 
 
 if __name__ == "__main__":
