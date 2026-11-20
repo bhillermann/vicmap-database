@@ -18,7 +18,9 @@ import hashlib
 import io
 import json
 import os
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -31,7 +33,7 @@ from unittest import mock
 
 import discover_order
 import ingest_zip
-from vicmap_acquire import operator_zip
+from vicmap_acquire import operator_zip, runlock
 from vicmap_acquire.download import ArtifactWriteFailed
 from vicmap_acquire.graph import (
     GraphAuthenticationFailed,
@@ -985,6 +987,214 @@ class DropFolderCliTest(unittest.TestCase):
                         )
                 self.assertEqual(2, caught.exception.code)
                 self.assertEqual("", stdout.getvalue())
+
+
+# D-171/D-172: a local copy of tests/test_runlock.py's holder (no test module
+# imports another). The holder takes the batch's file lock in its own process.
+_LOCK_HOLDER_SCRIPT = (
+    "import sys, time\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "from pathlib import Path\n"
+    "from vicmap_acquire.runlock import acquire_run_lock\n"
+    "lock = acquire_run_lock(Path(sys.argv[2]))\n"
+    "print('held', flush=True)\n"
+    "time.sleep(600)\n"
+)
+
+
+def _hold_run_lock(test: unittest.TestCase, run_root: Path) -> subprocess.Popen:
+    """Start a child that holds ``run_root``'s lock; killed at test cleanup."""
+
+    process = subprocess.Popen(
+        [sys.executable, "-c", _LOCK_HOLDER_SCRIPT, str(PROJECT_ROOT), str(run_root)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    def kill():
+        if process.poll() is None:
+            process.send_signal(signal.SIGKILL)
+        process.wait(timeout=30)
+        process.stdout.close()
+        process.stderr.close()
+
+    test.addCleanup(kill)
+    ready, _, _ = select.select([process.stdout], [], [], 30)
+    line = process.stdout.readline() if ready else ""
+    if line.strip() != "held":
+        raise AssertionError(f"the lock holder never reported held: {line!r}")
+    return process
+
+
+def _tree(root: Path) -> dict[str, tuple[str, str]]:
+    """{relative path: (kind, sha256 or link target)} under root, never following."""
+
+    if not root.exists():
+        return {}
+    entries: dict[str, tuple[str, str]] = {}
+    for path in sorted(root.rglob("*")):
+        name = str(path.relative_to(root))
+        if path.is_symlink():
+            entries[name] = ("symlink", str(path.readlink()))
+        elif path.is_dir():
+            entries[name] = ("directory", "")
+        else:
+            entries[name] = ("file", _sha256(path))
+    return entries
+
+
+BATCH_LOCK_HELD_LINE = {
+    "event": "failure",
+    "stage": "batch",
+    "reason": "batch_lock_held",
+    "hint": "wait_for_the_running_batch_to_finish_then_rerun",
+}
+
+
+class IngestLockTest(unittest.TestCase):
+    """D-172: while a batch holds runs/.batch.lock, ingest_zip touches nothing."""
+
+    def setUp(self):
+        config_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(config_tmp.cleanup)
+        drop_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(drop_tmp.cleanup)
+        outside_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(outside_tmp.cleanup)
+        self.root = Path(config_tmp.name)
+        self.drop_dir = Path(drop_tmp.name).resolve() / "drop"
+        self.drop_dir.mkdir()
+        self.outside = Path(outside_tmp.name)
+        self.config_path = self.root / "vicmap.toml"
+        self.config_path.write_text(
+            _config_text(ORDER_ID).rstrip("\n")
+            + f'\n\n[operator_zips]\ndrop_dir = "{self.drop_dir}"\n',
+            encoding="utf-8",
+        )
+        self.artifacts = self.root / "artifacts"
+        self.run_root = self.root / "runs"
+        self.source = self.outside / f"Order_{ORDER_ID}.zip"
+        shutil.copyfile(FIXTURE_ARCHIVE, self.source)
+        shutil.copyfile(FIXTURE_ARCHIVE, self.drop_dir / f"Order_{ORDER_ID}.zip")
+
+    def _run(self, factory, argv=None):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        if argv is None:
+            argv = ["--config", str(self.config_path), "--drop-folder"]
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = ingest_zip.main(
+                argv,
+                graph_factory=factory,
+                clock=lambda: EXPIRED_TIME,
+                environ={},
+            )
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    @staticmethod
+    def _inbox():
+        return _FakeGraph(
+            [_message(GRAPH_ID, ORDER_ID, READY_RECEIVED, _unsigned_url(ORDER_ID))]
+        )
+
+    def _file_argv(self):
+        return [
+            "--config",
+            str(self.config_path),
+            "--order",
+            ORDER_ID,
+            "--file",
+            str(self.source),
+        ]
+
+    def _snapshot(self):
+        return (
+            _sha256(self.source),
+            _tree(self.artifacts),
+            _drop_entries(self.drop_dir),
+            _tree(self.outside),
+        )
+
+    def test_both_modes_refuse_with_one_line_and_touch_nothing(self):
+        # An existing artifact pair an unlocked run would archive or replace.
+        self.artifacts.mkdir()
+        shutil.copyfile(FIXTURE_ARCHIVE, self.artifacts / f"Order_{ORDER_ID}.zip")
+        (self.artifacts / f"Order_{ORDER_ID}.provenance.json").write_text(
+            "{}\n", encoding="utf-8"
+        )
+        _hold_run_lock(self, self.run_root)
+        for mode, argv in (
+            ("file", self._file_argv()),
+            ("drop_folder", None),
+        ):
+            with self.subTest(mode=mode):
+                before = self._snapshot()
+
+                code, stdout, stderr = self._run(_raising_factory, argv)
+
+                self.assertEqual(1, code)
+                self.assertEqual("", stdout)
+                self.assertEqual(1, len(stderr.splitlines()), stderr)
+                self.assertEqual(BATCH_LOCK_HELD_LINE, json.loads(stderr))
+                self.assertEqual(before, self._snapshot())
+                self.assertEqual([".batch.lock"], sorted(_tree(self.run_root)))
+
+    def test_without_a_holder_the_lock_is_taken_and_released(self):
+        acquired = []
+        real_acquire = ingest_zip.acquire_run_lock
+
+        def recording_acquire(run_root):
+            lock = real_acquire(run_root)
+            acquired.append(run_root)
+            return lock
+
+        graph = self._inbox()
+        with mock.patch.object(ingest_zip, "acquire_run_lock", side_effect=recording_acquire):
+            code, _stdout, stderr = self._run(graph.factory, self._file_argv())
+
+        self.assertEqual(0, code, stderr)
+        self.assertEqual([self.run_root], acquired)
+        self.assertEqual(1, graph.factory_calls)
+        # Released when main returned: a fresh acquire in this process succeeds.
+        with runlock.acquire_run_lock(self.run_root):
+            pass
+
+    def test_the_lock_is_taken_before_any_scan_or_file_action(self):
+        events = []
+
+        def recording_acquire(run_root):
+            events.append("lock")
+            return contextlib.nullcontext()
+
+        def recording_factory(**_kwargs):
+            events.append("scan")
+            raise AssertionError("stop after the scan starts")
+
+        with mock.patch.object(ingest_zip, "acquire_run_lock", side_effect=recording_acquire):
+            self._run(recording_factory, self._file_argv())
+
+        self.assertEqual(["lock", "scan"], events)
+
+    def test_an_unopenable_lock_file_is_batch_lock_unavailable(self):
+        self.run_root.mkdir()
+        os.symlink(self.outside / "elsewhere", self.run_root / ".batch.lock")
+        before = self._snapshot()
+
+        code, stdout, stderr = self._run(_raising_factory, self._file_argv())
+
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        self.assertEqual(
+            {
+                "event": "failure",
+                "stage": "batch",
+                "reason": "batch_lock_unavailable",
+                "hint": "check_the_runs_directory_is_a_writable_directory",
+            },
+            json.loads(stderr),
+        )
+        self.assertEqual(before, self._snapshot())
+        self.assertFalse((self.outside / "elsewhere").exists())
 
 
 # D-145: the planning measurement found none of these in the import set of

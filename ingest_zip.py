@@ -29,6 +29,10 @@ file could not then be removed), a file that was ingested but could not be
 removed from the drop folder, and any file refused as
 ``artifact_write_failed`` or ``internal_failure``. Each file's event is
 printed as soon as that file is done, so a later fault never hides it. Exit 2 is argparse's usage error.
+
+Both modes refuse with one ``batch_lock_held`` failure line and exit 1 while
+a batch run holds the run root's file lock, before any scan or file action
+(D-172).
 """
 
 from __future__ import annotations
@@ -63,6 +67,7 @@ from vicmap_acquire.operator_zip import (
     ingest_zip_file,
     process_drop_folder,
 )
+from vicmap_acquire.runlock import RunLockHeld, RunLockUnavailable, acquire_run_lock
 
 
 def _utc_now() -> datetime:
@@ -178,57 +183,66 @@ def main(
         inventory_config = load_inventory_config(args.config)
         discovery_config = read_mailbox.load_discovery_config(args.config)
         acquisition_config = load_config(args.config)
-        policy = ZipIntakePolicy(
-            artifacts_dir=discovery_config.artifacts_dir,
-            max_archive_bytes=acquisition_config.max_bytes,
-            max_total_bytes=discovery_config.max_total_bytes,
-            max_member_bytes=discovery_config.max_member_bytes,
-            max_member_count=discovery_config.max_member_count,
-            max_compression_ratio=discovery_config.max_compression_ratio,
-            fingerprint_hex_chars=discovery_config.fingerprint_hex_chars,
-        )
-        scan_environ = os.environ if environ is None else environ
-
-        def inventory_source():
-            # Bound lazily: called at most once per run, and only after every
-            # local check has passed (D-139).
-            return run_baseline.scan_inventory(
-                inventory_config,
-                scan_environ,
-                graph_factory=graph_factory,
-                clock=clock,
-            )
-
-        if args.drop_folder:
-            zip_config = load_operator_zip_config(
-                args.config,
+        # D-172: refuse while a batch run holds the lock, before the policy,
+        # any scan or any file action; held until main returns.
+        with acquire_run_lock(discovery_config.run_root):
+            policy = ZipIntakePolicy(
                 artifacts_dir=discovery_config.artifacts_dir,
-                run_root=discovery_config.run_root,
-                report_root=inventory_config.report_root,
+                max_archive_bytes=acquisition_config.max_bytes,
+                max_total_bytes=discovery_config.max_total_bytes,
+                max_member_bytes=discovery_config.max_member_bytes,
+                max_member_count=discovery_config.max_member_count,
+                max_compression_ratio=discovery_config.max_compression_ratio,
+                fingerprint_hex_chars=discovery_config.fingerprint_hex_chars,
             )
-            renderer = _DropFolderRenderer()
-            outcome = process_drop_folder(
-                zip_config.drop_dir,
+            scan_environ = os.environ if environ is None else environ
+
+            def inventory_source():
+                # Bound lazily: called at most once per run, and only after
+                # every local check has passed (D-139).
+                return run_baseline.scan_inventory(
+                    inventory_config,
+                    scan_environ,
+                    graph_factory=graph_factory,
+                    clock=clock,
+                )
+
+            if args.drop_folder:
+                zip_config = load_operator_zip_config(
+                    args.config,
+                    artifacts_dir=discovery_config.artifacts_dir,
+                    run_root=discovery_config.run_root,
+                    report_root=inventory_config.report_root,
+                )
+                renderer = _DropFolderRenderer()
+                outcome = process_drop_folder(
+                    zip_config.drop_dir,
+                    inventory_source=inventory_source,
+                    policy=policy,
+                    clock=clock,
+                    on_result=renderer,
+                )
+                return renderer.finish(outcome)
+
+            result = ingest_zip_file(
+                args.file,
+                requested_order_id=args.order,
                 inventory_source=inventory_source,
                 policy=policy,
                 clock=clock,
-                on_result=renderer,
             )
-            return renderer.finish(outcome)
-
-        result = ingest_zip_file(
-            args.file,
-            requested_order_id=args.order,
-            inventory_source=inventory_source,
-            policy=policy,
-            clock=clock,
-        )
-        if isinstance(result, ZipIngested):
-            # Rendered only after the artifact and sidecar are committed; a
-            # rendering fault falls through to internal_failure below.
-            render_success(result.event())
-            return 0
-        _render_failure_safely(result.failure())
+            if isinstance(result, ZipIngested):
+                # Rendered only after the artifact and sidecar are committed; a
+                # rendering fault falls through to internal_failure below.
+                render_success(result.event())
+                return 0
+            _render_failure_safely(result.failure())
+            return 1
+    except RunLockHeld:
+        _render_failure_safely(SafeFailure(ReasonCode.BATCH_LOCK_HELD))
+        return 1
+    except RunLockUnavailable:
+        _render_failure_safely(SafeFailure(ReasonCode.BATCH_LOCK_UNAVAILABLE))
         return 1
     except AcquisitionFailure as error:
         _render_failure_safely(error.failure)
