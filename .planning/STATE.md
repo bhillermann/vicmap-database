@@ -4,18 +4,18 @@ milestone: v0.2
 milestone_name: Load All Layers
 current_phase: 9 — Batch Orchestrator
 current_phase_name: Batch Orchestrator
-current_plan: 6
+current_plan: 4
 status: executing
-stopped_at: Completed 09-05-PLAN.md
-last_updated: "2026-11-20T10:18:43.816Z"
+stopped_at: Completed 09-06-PLAN.md
+last_updated: "2026-11-20T10:35:03.345Z"
 last_activity: 2026-11-20
-last_activity_desc: Completed 09-05 (batch download step and read-only drop-folder planner)
-state_head: a212ff5185a64b73f52e6374148c29479d86735d
+last_activity_desc: Completed 09-06 (recognition predicate, symlink-safe cleanup, leftovers walk, disk checks, [batch] config)
+state_head: 2bf65c8754436e2c9323d7770f14eb30878b6edc
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 29
-  completed_plans: 22
+  completed_plans: 23
   percent: 20
 ---
 
@@ -48,20 +48,20 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 ## Current Position
 
 Phase: 9 (Batch Orchestrator) — EXECUTING
-Current Plan: 6 (09-04 runs after 09-06: it ends with an operator checkpoint)
+Current Plan: 4 (09-04, the last Wave 2 plan; it ends with the BLOCKING D-179 operator checkpoint)
 Total Plans in Phase: 11
-Status: Executing (4/11 plans complete: 09-01, 09-02, 09-03, 09-05; Wave 2 in progress)
-Last activity: 2026-11-20 — Completed 09-05 (batch_download.acquire_by_download, D-161 archive-then-download with restore, link age, plan_drop_folder; 29/29 mutants caught, 1592 tests OK)
+Status: Executing (5/11 plans complete: 09-01, 09-02, 09-03, 09-05, 09-06; Wave 2 in progress)
+Last activity: 2026-11-20 — Completed 09-06 (batch_local: recognise_published (D-160), clean_run_directory (D-167), leftover_run_directories (D-168), download/unpack space checks; [batch] free_space_multiple = 5; 51/51 mutants caught, 1651 tests OK)
 
-Progress: [████░░░░░░] 4/11 Phase 9 plans; phases 1/5 ([██░░░░░░░░] 20%)
+Progress: [█████░░░░░] 5/11 Phase 9 plans; phases 1/5 ([██░░░░░░░░] 20%)
 
 ## Session
 
-**Last session:** 2026-11-20T10:18:43.692Z
-**Stopped at:** Completed 09-05-PLAN.md
+**Last session:** 2026-11-20T10:34:48.151Z
+**Stopped at:** Completed 09-06-PLAN.md
 **Resume file:** None
 
-Next: execute 09-06 (Wave 2: recognition predicate, cleanup, disk checks), then 09-04 (batch_runs/run_orders ledger, advisory lock, ownership preflight; BLOCKING D-179 operator provisioning)
+Next: execute 09-04 (batch_runs/run_orders ledger, advisory lock, ownership preflight; BLOCKING D-179 operator provisioning), then Wave 3 (09-07, 09-08)
 
 ## Performance Metrics
 
@@ -123,6 +123,7 @@ Next: execute 09-06 (Wave 2: recognition predicate, cleanup, disk checks), then 
 | Phase 09 P02 | 15min | 2 tasks | 3 files |
 | Phase 09 P03 | 21min | 2 tasks | 8 files |
 | Phase 09 P05 | 22min | 3 tasks | 4 files |
+| Phase 09 P06 | 13min | 3 tasks | 5 files |
 
 ## Decisions
 
@@ -262,6 +263,8 @@ Next: execute 09-06 (Wave 2: recognition predicate, cleanup, disk checks), then 
 - [Phase 09]: 09-05: acquire_by_download restores the archived older pair on any exception from download_artifact, but only while Order_<ID>.zip does not exist, so an older sidecar is never restored beside a new zip
 - [Phase 09]: 09-05: a sidecar write failure after a successful download does not restore; the new zip stays live without a sidecar and the next run re-downloads (IN-05 shape)
 - [Phase 09]: 09-05: plan_drop_folder reuses _check_drop_dir/_classify/_preflight/decide and is proven equal to process_drop_folder entry by entry on a byte-identical twin folder
+- [Phase 09]: 09-06: recognise_published maps only PublicationSuperseded/PublicationAmbiguous (and non-RESUME verdicts, foreign owners) to not-recognised; any other classify/owners exception is StepFailure(db_audit_read_failed), and a newer run's read error is never masked by an older RESUME run
+- [Phase 09]: 09-06: clean_run_directory keeps manifest.json, manifest.json.sha256, summary.json and db_load_*.stderr (deliberate D-167 extension); refuses malformed names before any filesystem call and symlinked order/run dirs; load_batch_config requires [batch] free_space_multiple in 1..100
 
 ### Pending Todos
 
