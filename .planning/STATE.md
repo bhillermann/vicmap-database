@@ -4,18 +4,18 @@ milestone: v0.2
 milestone_name: Load All Layers
 current_phase: 9 — Batch Orchestrator
 current_phase_name: Batch Orchestrator
-current_plan: 2
+current_plan: 3
 status: executing
-stopped_at: Completed 09-01-PLAN.md
-last_updated: "2026-11-20T09:15:42.274Z"
+stopped_at: Completed 09-02-PLAN.md
+last_updated: "2026-11-20T09:31:49.905Z"
 last_activity: 2026-11-20
-last_activity_desc: Completed 09-01 (batch orchestrator skeleton)
-state_head: 15adc10cec88d3acc6381d1a615ef42dd112607a
+last_activity_desc: Completed 09-02 (acknowledgement pre-pass and batch differential oracle)
+state_head: 6f6be7e1e0133beb0893549ae305472ee2fbe515
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 29
-  completed_plans: 19
+  completed_plans: 20
   percent: 20
 ---
 
@@ -48,20 +48,20 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 ## Current Position
 
 Phase: 9 (Batch Orchestrator) — EXECUTING
-Current Plan: 2
+Current Plan: 3
 Total Plans in Phase: 11
-Status: Executing (1/11 plans complete; Wave 1 done)
-Last activity: 2026-11-20 — Completed 09-01 (batch skeleton, pure decision module, Phase 9 vocabulary)
+Status: Executing (2/11 plans complete; Wave 2 in progress)
+Last activity: 2026-11-20 — Completed 09-02 (apply_acknowledgements, independent oracle, 14 measured mutants)
 
-Progress: [██░░░░░░░░] 1/11 Phase 9 plans; phases 1/5 ([██░░░░░░░░] 20%)
+Progress: [██░░░░░░░░] 2/11 Phase 9 plans; phases 1/5 ([██░░░░░░░░] 20%)
 
 ## Session
 
-**Last session:** 2026-11-20T09:15:22.224Z
-**Stopped at:** Completed 09-01-PLAN.md
+**Last session:** 2026-11-20T09:31:49.774Z
+**Stopped at:** Completed 09-02-PLAN.md
 **Resume file:** None
 
-Next: execute 09-02 (Wave 2: acknowledgements and the differential oracle)
+Next: execute 09-03 (Wave 2: stdlib file lock and extracted stage/publish run-directory steps)
 
 ## Performance Metrics
 
@@ -120,6 +120,7 @@ Next: execute 09-02 (Wave 2: acknowledgements and the differential oracle)
 | Phase 08 P04 | 14min | 2 tasks | 7 files |
 | Phase 08 P05 | 4h45m | 2 tasks | 1 files |
 | Phase 09 P01 | 48h 51m (wall clock, overstated) | 3 tasks | 10 files |
+| Phase 09 P02 | 15min | 2 tasks | 3 files |
 
 ## Decisions
 
@@ -252,6 +253,8 @@ Next: execute 09-02 (Wave 2: acknowledgements and the differential oracle)
 - [Phase 08]: 08-05: a drop_dir the operator account cannot write to blocks junk placement and the D-136 delete; Phase 9 guidance must require a writable drop folder
 - [Phase 09]: 09-01: decide_action holds any row whose fallback_used is not False, even with no listed anomaly (D-155 fail-closed, stricter than the plan's row 4); 09-02's oracle must agree
 - [Phase 09]: 09-01: run_baseline.py without --inventory-only still refuses (batch_processing_not_implemented) unless a batch_runtime_factory is injected; 09-08 supplies the production runtime
+- [Phase 09]: 09-02: apply_acknowledgements clears an IN-01 hold only when every flagged note's exact full-length fingerprint is acknowledged; anything unmatched or malformed is batch_review_ack_unmatched
+- [Phase 09]: 09-02: the batch oracle models D-155's stricter fallback hold from the decision text; decide_action agreed with no code change and all 14 mutants were caught
 
 ### Pending Todos
 
