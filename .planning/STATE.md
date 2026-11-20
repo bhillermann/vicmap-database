@@ -6,11 +6,11 @@ current_phase: 9 — Batch Orchestrator
 current_phase_name: Batch Orchestrator
 current_plan: 4
 status: executing
-stopped_at: Completed 09-06-PLAN.md
-last_updated: "2026-11-20T10:35:03.345Z"
+stopped_at: "09-04 Task 3: D-179 operator provisioning checkpoint (Tasks 1-2 committed)"
+last_updated: "2026-11-20T10:59:38.186Z"
 last_activity: 2026-11-20
 last_activity_desc: Completed 09-06 (recognition predicate, symlink-safe cleanup, leftovers walk, disk checks, [batch] config)
-state_head: 2bf65c8754436e2c9323d7770f14eb30878b6edc
+state_head: b4f258b5a8a1b07962bfec90dfee9f19f6dd56fe
 progress:
   total_phases: 5
   completed_phases: 1
@@ -50,18 +50,18 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 Phase: 9 (Batch Orchestrator) — EXECUTING
 Current Plan: 4 (09-04, the last Wave 2 plan; it ends with the BLOCKING D-179 operator checkpoint)
 Total Plans in Phase: 11
-Status: Executing (5/11 plans complete: 09-01, 09-02, 09-03, 09-05, 09-06; Wave 2 in progress)
+Status: Paused at the 09-04 D-179 checkpoint (5/11 plans complete: 09-01, 09-02, 09-03, 09-05, 09-06; 09-04 Tasks 1-2 committed, Task 3 awaits the operator)
 Last activity: 2026-11-20 — Completed 09-06 (batch_local: recognise_published (D-160), clean_run_directory (D-167), leftover_run_directories (D-168), download/unpack space checks; [batch] free_space_multiple = 5; 51/51 mutants caught, 1651 tests OK)
 
 Progress: [█████░░░░░] 5/11 Phase 9 plans; phases 1/5 ([██░░░░░░░░] 20%)
 
 ## Session
 
-**Last session:** 2026-11-20T10:34:48.151Z
-**Stopped at:** Completed 09-06-PLAN.md
-**Resume file:** None
+**Last session:** 2026-11-20T10:59:37.057Z
+**Stopped at:** 09-04 Task 3: D-179 operator provisioning checkpoint (Tasks 1-2 committed)
+**Resume file:** .planning/phases/09-batch-orchestrator/09-04-SUMMARY.md
 
-Next: execute 09-04 (batch_runs/run_orders ledger, advisory lock, ownership preflight; BLOCKING D-179 operator provisioning), then Wave 3 (09-07, 09-08)
+Next: operator runs db/provision_vicmap_audit_v2.sql twice as gisuser (D-179), then a continuation executor records it and closes 09-04; then Wave 3 (09-07, 09-08)
 
 ## Performance Metrics
 
@@ -265,6 +265,10 @@ Next: execute 09-04 (batch_runs/run_orders ledger, advisory lock, ownership pref
 - [Phase 09]: 09-05: plan_drop_folder reuses _check_drop_dir/_classify/_preflight/decide and is proven equal to process_drop_folder entry by entry on a byte-identical twin folder
 - [Phase 09]: 09-06: recognise_published maps only PublicationSuperseded/PublicationAmbiguous (and non-RESUME verdicts, foreign owners) to not-recognised; any other classify/owners exception is StepFailure(db_audit_read_failed), and a newer run's read error is never masked by an older RESUME run
 - [Phase 09]: 09-06: clean_run_directory keeps manifest.json, manifest.json.sha256, summary.json and db_load_*.stderr (deliberate D-167 extension); refuses malformed names before any filesystem call and symlinked order/run dirs; load_batch_config requires [batch] free_space_multiple in 1..100
+- [Phase 9]: 09-04: batch_runs/run_orders appended to v2 DDL (D-170 append-only route replaces D-133 ALTER note); writers validate before SQL, never commit
+- [Phase 9]: 09-04: acquire_batch_lock uses its own autocommit session, keepalives 30/10/3, pg_try_advisory_lock(int,int) on BATCH_LOCK_KEY (0x564D4150 'VMAP', 1)
+- [Phase 9]: 09-04: preflight_ownership reuses _STATE_SQL and decide_ownership, never inserts; claim_targets stays the authority
+- [Phase 9]: 09-04: read_last_published picks newest outcome by outcome_id and joins publication markers through order_layers
 
 ### Pending Todos
 
