@@ -400,8 +400,9 @@ class BatchOrderEntry:
     """What one batch run knows about one scanned order.
 
     ``target_tables`` of ``None`` means not yet known. ``last_published`` is
-    a ``LastPublishedEntry``, ``NONE`` or ``NOT_YET_KNOWN``. The download and
-    review fields are carried for Plan 09-07, which renders them.
+    a ``LastPublishedEntry``, ``NONE`` or ``NOT_YET_KNOWN``. The download
+    fields render as the order's ``download`` (``not_applicable`` when both
+    are ``None``) and ``review_ack`` as the fingerprints acknowledged this run.
     """
 
     order_id: str
@@ -413,6 +414,66 @@ class BatchOrderEntry:
     link_age_seconds: int | None = None
     download_result: str | None = None
     review_ack: tuple[str, ...] = ()
+
+
+# RPT-02b: one operator action per refused order, naming the table and both
+# orders. The reasons are audit._REFUSAL_CODES' values (report.py may not
+# import audit).
+COLLISION_ACTION = "resolve_target_table_collision"
+_OWNED_BY_OTHER_ORDER = "pub_target_owned_by_other_order"
+_COLLISION_REASONS = frozenset(
+    {"pub_target_unowned", _OWNED_BY_OTHER_ORDER, "pub_target_not_a_table"}
+)
+# D-169: the database's own free space is never measured from this machine.
+DATABASE_FREE_SPACE_NOT_CHECKED = "not_checked"
+# D-168: a leftover is a run folder, an unpacking temp folder, or a staging table.
+_LEFTOVER_DIRECTORY_KINDS = frozenset({"run", "temp"})
+_LEFTOVER_STAGING_TABLE = "staging_table"
+_LEFTOVER_KINDS = _LEFTOVER_DIRECTORY_KINDS | {_LEFTOVER_STAGING_TABLE}
+# Pitfall 8: an order with one of these statuses has its data loaded, so
+# "supply a zip" is stale advice.
+_ZIP_NO_LONGER_NEEDED = frozenset({"published", "recognised", "skipped_published"})
+_DOWNLOADED = "downloaded"
+_DOWNLOAD_RESULTS = evidence._REASON_CODE_VALUES | {_DOWNLOADED}
+
+
+@dataclass(frozen=True)
+class CollisionEntry:
+    """RPT-02b: one order refused because a target table is not its to replace.
+
+    ``owner_order_id`` is the owning order for ``pub_target_owned_by_other_order``
+    and ``None`` for the other two reasons.
+    """
+
+    target_table: str
+    order_id: str
+    owner_order_id: str | None
+    reason: str
+
+
+@dataclass(frozen=True)
+class DropFolderSummary:
+    """What the run did with the operator drop folder (D-157, D-164)."""
+
+    configured: bool
+    accepted_count: int = 0
+    refused_count: int = 0
+    ignored_count: int = 0
+    not_removed_order_ids: tuple[str, ...] = ()
+    run_failed: bool = False
+
+
+@dataclass(frozen=True)
+class LeftoverEntry:
+    """D-168: one leftover the operator may prune. A ``run`` or ``temp``
+    directory carries ``order_id`` and ``run_ts``; a ``staging_table`` carries
+    only ``staging_table``."""
+
+    kind: str
+    byte_count: int
+    order_id: str | None = None
+    run_ts: str | None = None
+    staging_table: str | None = None
 
 
 _RUN_TIMESTAMP_DIGITS = frozenset("0123456789")
@@ -491,7 +552,227 @@ def _batch_order_row(
     row["last_published_delivery"] = _last_published_row(
         entry.last_published, fingerprint_hex_chars
     )
+    row["download"] = _download_row(entry)
+    row["review_ack"] = _review_ack_list(entry.review_ack, fingerprint_hex_chars)
     return row
+
+
+def _require_bool(value: object, name: str) -> bool:
+    if type(value) is not bool:
+        raise ValueError(f"{name} must be a bool")
+    return value
+
+
+def _require_sequence(value: object, name: str) -> tuple:
+    if not isinstance(value, (tuple, list)):
+        raise ValueError(f"{name} must be a tuple or list")
+    return tuple(value)
+
+
+def _download_row(entry: BatchOrderEntry) -> object:
+    """The order's download this run, or ``not_applicable`` if none was tried."""
+
+    if entry.link_age_seconds is None and entry.download_result is None:
+        return evidence.NOT_APPLICABLE
+    return {
+        "link_age_seconds": (
+            evidence.NOT_APPLICABLE
+            if entry.link_age_seconds is None
+            else evidence._require_count(entry.link_age_seconds)
+        ),
+        "result": (
+            evidence.NOT_APPLICABLE
+            if entry.download_result is None
+            else evidence._require_closed(
+                entry.download_result, _DOWNLOAD_RESULTS, "download_result"
+            )
+        ),
+    }
+
+
+def _review_ack_list(value: object, fingerprint_hex_chars: int) -> list[str]:
+    if not isinstance(value, tuple):
+        raise ValueError("review_ack must be a tuple of fingerprints")
+    return sorted(
+        {evidence._require_fingerprint(item, fingerprint_hex_chars) for item in value}
+    )
+
+
+def _flagged_fingerprints(
+    order: "inventory.OrderInventory", fingerprint_hex_chars: int
+) -> set[str]:
+    return {
+        evidence.fingerprint(note.message.graph_message_id, fingerprint_hex_chars)
+        for note in order.notes
+        if note.note == inventory.InventoryNote.NEWER_UNAUTHENTICATED_MESSAGE
+    }
+
+
+def _collision_rows(
+    collisions: object, scanned: set[str]
+) -> list[dict[str, object]]:
+    """RPT-02b: one row per (target table, refused order), sorted by table
+    then order. Two orders refused on one table are two rows."""
+
+    rows: dict[tuple[str, str], dict[str, object]] = {}
+    for collision in _require_sequence(collisions, "collisions"):
+        if not isinstance(collision, CollisionEntry):
+            raise ValueError("collision is not a CollisionEntry")
+        table = evidence._require_target_table(collision.target_table)
+        order_id = evidence._require_order_id(collision.order_id)
+        if order_id not in scanned:
+            raise ValueError("a collision names an order the scan did not find")
+        reason = evidence._require_closed(
+            collision.reason, _COLLISION_REASONS, "collision reason"
+        )
+        if reason == _OWNED_BY_OTHER_ORDER:
+            if collision.owner_order_id is None:
+                raise ValueError("an owned-by-other-order collision needs its owner")
+            owner: str = evidence._require_order_id(collision.owner_order_id)
+            if owner == order_id:
+                raise ValueError("an order cannot collide with itself")
+        else:
+            if collision.owner_order_id is not None:
+                raise ValueError("only an owned-by-other-order collision has an owner")
+            owner = evidence.NOT_APPLICABLE
+        row = {
+            "target_table": table,
+            "order_id": order_id,
+            "owner_order_id": owner,
+            "reason": reason,
+        }
+        key = (table, order_id)
+        if key in rows and rows[key] != row:
+            raise ValueError("two different collisions for one table and order")
+        rows[key] = row
+    return [rows[key] for key in sorted(rows)]
+
+
+def _batch_operator_actions(
+    result: "inventory.InventoryResult",
+    entries: Mapping[str, BatchOrderEntry],
+    *,
+    mode: str,
+    collisions: list[dict[str, object]],
+    fingerprint_hex_chars: int,
+) -> list[dict[str, object]]:
+    """The scan's operator actions without the stale ones (batch mode only,
+    Pitfall 8), then one ``resolve_target_table_collision`` per collision.
+
+    ``supply_zip`` is dropped for an order whose data is loaded; the
+    newer-unauthenticated review is dropped when every flagged message of the
+    order was acknowledged this run, which is exactly when the hold clears.
+    """
+
+    rows = _operator_action_rows(
+        result.orders, fingerprint_hex_chars=fingerprint_hex_chars
+    )
+    if mode == "batch":
+        orders = {order.order_id: order for order in result.orders}
+        kept = []
+        for row in rows:
+            entry = entries[row["order_id"]]
+            if (
+                row["action"] == inventory.OperatorAction.SUPPLY_ZIP.value
+                and entry.load_status in _ZIP_NO_LONGER_NEEDED
+            ):
+                continue
+            if row["action"] == (
+                inventory.OperatorAction.REVIEW_NEWER_UNAUTHENTICATED_MESSAGE.value
+            ):
+                flagged = _flagged_fingerprints(
+                    orders[row["order_id"]], fingerprint_hex_chars
+                )
+                acknowledged = set(
+                    _review_ack_list(entry.review_ack, fingerprint_hex_chars)
+                )
+                if flagged and flagged <= acknowledged:
+                    continue
+            kept.append(row)
+        rows = kept
+    for collision in collisions:
+        rows.append({"action": COLLISION_ACTION, **collision})
+    return rows
+
+
+def _drop_folder_row(summary: object) -> object:
+    if summary is None:
+        return NOT_YET_KNOWN
+    if not isinstance(summary, DropFolderSummary):
+        raise ValueError("drop_folder is not a DropFolderSummary")
+    configured = _require_bool(summary.configured, "configured")
+    run_failed = _require_bool(summary.run_failed, "run_failed")
+    counts = {
+        "accepted_count": evidence._require_count(summary.accepted_count),
+        "refused_count": evidence._require_count(summary.refused_count),
+        "ignored_count": evidence._require_count(summary.ignored_count),
+    }
+    not_removed = sorted(
+        {
+            evidence._require_order_id(order_id)
+            for order_id in _require_sequence(
+                summary.not_removed_order_ids, "not_removed_order_ids"
+            )
+        }
+    )
+    if not configured and (any(counts.values()) or not_removed or run_failed):
+        raise ValueError("an unconfigured drop folder has nothing to report")
+    return {
+        "configured": configured,
+        **counts,
+        "not_removed_order_ids": not_removed,
+        "run_failed": run_failed,
+    }
+
+
+def _leftovers_row(leftovers: object) -> object:
+    """D-168: leftover run folders and staging tables, with sizes and totals."""
+
+    if leftovers is None:
+        return NOT_YET_KNOWN
+    directories: list[dict[str, object]] = []
+    tables: list[dict[str, object]] = []
+    for leftover in _require_sequence(leftovers, "leftovers"):
+        if not isinstance(leftover, LeftoverEntry):
+            raise ValueError("leftover is not a LeftoverEntry")
+        kind = evidence._require_closed(leftover.kind, _LEFTOVER_KINDS, "leftover kind")
+        size = evidence._require_count(leftover.byte_count)
+        if kind == _LEFTOVER_STAGING_TABLE:
+            if leftover.order_id is not None or leftover.run_ts is not None:
+                raise ValueError("a staging-table leftover has no order or run")
+            tables.append(
+                {
+                    "name": evidence._require_target_table(leftover.staging_table),
+                    "byte_count": size,
+                }
+            )
+        else:
+            if leftover.staging_table is not None:
+                raise ValueError("a directory leftover has no staging table")
+            directories.append(
+                {
+                    "order_id": evidence._require_order_id(leftover.order_id),
+                    "run_ts": _require_run_timestamp(leftover.run_ts),
+                    "kind": kind,
+                    "byte_count": size,
+                }
+            )
+    directories.sort(key=lambda row: (row["order_id"], row["run_ts"], row["kind"]))
+    tables.sort(key=lambda row: row["name"])
+    return {
+        "run_directories": directories,
+        "staging_tables": tables,
+        "totals": {
+            "run_directories": evidence._require_count(len(directories)),
+            "run_directory_bytes": evidence._require_count(
+                sum(row["byte_count"] for row in directories)
+            ),
+            "staging_tables": evidence._require_count(len(tables)),
+            "staging_table_bytes": evidence._require_count(
+                sum(row["byte_count"] for row in tables)
+            ),
+        },
+    }
 
 
 def assemble_batch_report(
@@ -501,16 +782,27 @@ def assemble_batch_report(
     run_id: str,
     entries: Mapping[str, BatchOrderEntry],
     fingerprint_hex_chars: int,
+    collisions: "tuple[CollisionEntry, ...] | list[CollisionEntry] | None" = None,
+    drop_folder: DropFolderSummary | None = None,
+    leftovers: "tuple[LeftoverEntry, ...] | list[LeftoverEntry] | None" = None,
 ) -> dict[str, object]:
-    """Assemble the redacted batch report (RPT-01b) from one scan and the
-    run's per-order entries.
+    """Assemble the redacted batch report (RPT-01b, RPT-02b) from one scan
+    and the run's per-order entries.
 
     It is the inventory report's scan fields and order rows, with each
     order's four ``not_yet_known`` fields filled from its entry where the
-    run knows them, plus its planned action, load status and reason. Every
-    scanned order needs exactly one entry. Every scalar passes an
-    ``evidence`` validator; a ``ValueError`` aborts assembly, so no partial
-    or unsafe report is ever written (RPT-03).
+    run knows them, plus its planned action, load status, reason, download
+    and review acknowledgements. Every scanned order needs exactly one entry.
+
+    ``collisions``, ``drop_folder`` and ``leftovers`` left as ``None`` render
+    ``not_yet_known``; nothing is guessed. A batch-mode report drops stale
+    operator actions (Pitfall 8), and every mode appends one
+    ``resolve_target_table_collision`` action per collision. The database's
+    free space is always ``not_checked`` (D-169).
+
+    Every scalar passes an ``evidence`` validator or a closed-set check; a
+    ``ValueError`` aborts assembly, so no partial or unsafe report is ever
+    written (RPT-03).
     """
 
     if mode not in _BATCH_MODES or not isinstance(mode, str):
@@ -529,11 +821,27 @@ def assemble_batch_report(
         )
         for order in sorted(result.orders, key=lambda order: order.order_id)
     ]
-    totals: dict[str, int] = {"orders": evidence._require_count(len(orders))}
+    collision_rows = (
+        [] if collisions is None else _collision_rows(collisions, scanned)
+    )
+    operator_actions = _batch_operator_actions(
+        result,
+        entries,
+        mode=mode,
+        collisions=collision_rows,
+        fingerprint_hex_chars=fingerprint_hex_chars,
+    )
+    totals: dict[str, object] = {"orders": evidence._require_count(len(orders))}
     for status in sorted(_LOAD_STATUSES):
         totals[status] = evidence._require_count(
             sum(1 for row in orders if row["load_status"] == status)
         )
+    totals["operator_actions"] = evidence._require_count(len(operator_actions))
+    totals["collisions"] = (
+        NOT_YET_KNOWN
+        if collisions is None
+        else evidence._require_count(len(collision_rows))
+    )
 
     return {
         "report": "batch",
@@ -546,9 +854,12 @@ def assemble_batch_report(
         "messages_scanned": inventory_report["messages_scanned"],
         "totals": totals,
         "orders": orders,
-        "operator_actions": inventory_report["operator_actions"],
+        "operator_actions": operator_actions,
         "informational": inventory_report["informational"],
-        "collisions": NOT_YET_KNOWN,
+        "collisions": NOT_YET_KNOWN if collisions is None else collision_rows,
+        "drop_folder": _drop_folder_row(drop_folder),
+        "leftovers": _leftovers_row(leftovers),
+        "database_free_space": DATABASE_FREE_SPACE_NOT_CHECKED,
     }
 
 
