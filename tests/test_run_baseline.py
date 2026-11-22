@@ -360,7 +360,9 @@ class InventoryTracerEndToEndTest(unittest.TestCase):
         ):
             self.assertNotIn(forbidden, text)
 
-    def test_missing_inventory_only_flag_is_refused_before_any_graph_call(self):
+    def test_missing_inventory_only_flag_takes_the_batch_path_not_the_inventory(self):
+        # 09-08: no flag is the real batch, which needs both passwords before
+        # any graph call; it never silently falls back to the inventory.
         self._write_config()
         graph = _FakeGraph(_three_order_inbox())
 
@@ -370,9 +372,7 @@ class InventoryTracerEndToEndTest(unittest.TestCase):
 
         self.assertEqual(1, code)
         self.assertEqual("", stdout)
-        self.assertEqual(
-            "batch_processing_not_implemented", json.loads(stderr.strip())["reason"]
-        )
+        self.assertEqual("config_invalid", json.loads(stderr.strip())["reason"])
         self.assertEqual(0, graph.factory_calls)
         self.assertEqual([], self._report_dirs())
 
@@ -794,38 +794,6 @@ class ScanInventoryExtractionTest(unittest.TestCase):
 
 
 class InventoryOnlyCliContractTest(_CliCase):
-    def test_no_flag_refuses_without_config_graph_or_reports_directory(self):
-        code, stdout, stderr = self._run(
-            _raising_factory, argv=["--config", str(self.root / "nonexistent.toml")]
-        )
-
-        self.assertEqual(1, code)
-        self.assertEqual("", stdout)
-        self.assertEqual(
-            {
-                "event": "failure",
-                "hint": "rerun_with_inventory_only",
-                "reason": "batch_processing_not_implemented",
-                "stage": "configuration",
-            },
-            self._single_line(stderr),
-        )
-        self.assertFalse((self.root / "reports").exists())
-
-    def test_no_flag_with_a_valid_config_still_does_nothing(self):
-        graph = _FakeGraph(_mixed_inbox())
-        code, stdout, stderr = self._run(
-            graph.factory, argv=["--config", str(self.config_path)]
-        )
-
-        self.assertEqual(1, code)
-        self.assertEqual("", stdout)
-        self.assertEqual(
-            "batch_processing_not_implemented", self._single_line(stderr)["reason"]
-        )
-        self.assertEqual(0, graph.factory_calls)
-        self.assertEqual([], self._report_dirs())
-
     def test_mixed_inbox_exits_zero_with_one_success_event_that_matches_the_report(self):
         graph = _FakeGraph(_mixed_inbox())
 
@@ -1164,8 +1132,9 @@ def _imported_modules(path: Path) -> set[str]:
 
 
 class BatchCliFlagTest(_CliCase):
-    """09-01: the batch flags (D-157) and the refusal that stays until Plan
-    09-08 supplies the locked, audited production runtime (D-98)."""
+    """09-01: the batch flags (D-157). Since 09-08 a batch invocation with no
+    injected runtime builds the production runtime (D-98's refusal is gone
+    from the CLI)."""
 
     def _exit_code_of_usage_error(self, argv):
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -1202,7 +1171,7 @@ class BatchCliFlagTest(_CliCase):
                     ),
                 )
 
-    def test_batch_flags_without_a_runtime_still_refuse_before_the_graph(self):
+    def test_batch_flags_without_a_runtime_need_both_passwords_before_the_graph(self):
         for extra in (["--dry-run"], ["--order", "TRC001"], ["--order", "TRC001", "--dry-run"]):
             with self.subTest(extra=extra):
                 graph = _FakeGraph(_mixed_inbox())
@@ -1211,11 +1180,10 @@ class BatchCliFlagTest(_CliCase):
                 )
                 self.assertEqual(1, code)
                 self.assertEqual("", stdout)
-                self.assertEqual(
-                    "batch_processing_not_implemented", self._single_line(stderr)["reason"]
-                )
+                self.assertEqual("config_invalid", self._single_line(stderr)["reason"])
                 self.assertEqual(0, graph.factory_calls)
                 self.assertEqual([], self._report_dirs())
+                self.assertFalse((self.root / "runs").exists())
 
     def test_a_runtime_factory_failure_is_one_closed_failure(self):
         from vicmap_acquire.config import AcquisitionFailure
@@ -1247,6 +1215,122 @@ class BatchCliFlagTest(_CliCase):
                 top_level.update(alias.name for alias in node.names)
         self.assertNotIn("vicmap_acquire.batch", top_level)
         self.assertIn("vicmap_acquire.batch", _imported_modules(Path(run_baseline.__file__)))
+
+
+class ProductionCliTest(_CliCase):
+    """09-08: without --inventory-only and without an injected factory the CLI
+    builds ``batch.production_runtime``. Both database passwords are required
+    before any lock, graph call or report (RESEARCH Pitfall 6)."""
+
+    PASSWORDS = {"VICMAP_DB_PASSWORD": "x", "VICMAP_READER_PASSWORD": "y"}
+
+    def setUp(self):
+        super().setUp()
+        self.config_path.write_text(
+            _config_text() + "\n[batch]\nfree_space_multiple = 5\n", encoding="utf-8"
+        )
+
+    def _run_with(self, graph_factory, *, argv, environ):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = run_baseline.main(
+                argv, graph_factory=graph_factory, clock=lambda: RUN_TIME, environ=environ
+            )
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_a_missing_config_is_config_invalid_with_no_graph_call(self):
+        code, stdout, stderr = self._run_with(
+            _raising_factory,
+            argv=["--config", str(self.root / "nonexistent.toml")],
+            environ=dict(self.PASSWORDS),
+        )
+
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        self.assertEqual("config_invalid", self._single_line(stderr)["reason"])
+        self.assertFalse((self.root / "reports").exists())
+        self.assertFalse((self.root / "runs").exists())
+
+    def test_a_missing_password_is_config_invalid_before_any_graph_lock_or_report(self):
+        for environ in (
+            {},
+            {"VICMAP_DB_PASSWORD": "x"},
+            {"VICMAP_READER_PASSWORD": "y"},
+            {"VICMAP_DB_PASSWORD": "", "VICMAP_READER_PASSWORD": "y"},
+            {"VICMAP_DB_PASSWORD": "x", "VICMAP_READER_PASSWORD": ""},
+        ):
+            with self.subTest(environ=sorted(environ)):
+                graph = _FakeGraph(_mixed_inbox())
+                code, stdout, stderr = self._run_with(
+                    graph.factory, argv=["--config", str(self.config_path)], environ=environ
+                )
+                self.assertEqual(1, code)
+                self.assertEqual("", stdout)
+                self.assertEqual("config_invalid", self._single_line(stderr)["reason"])
+                self.assertEqual(0, graph.factory_calls)
+                self.assertFalse((self.root / "runs").exists())
+                self.assertEqual([], self._report_dirs())
+
+    def test_the_same_config_with_both_passwords_builds_a_runtime_without_contact(self):
+        # The control for the test above: the password is the only thing missing.
+        from vicmap_acquire import batch
+
+        runtime = batch.production_runtime(
+            self.config_path,
+            dict(self.PASSWORDS),
+            graph_factory=_raising_factory,
+            clock=lambda: RUN_TIME,
+            database=mock.NonCallableMock(spec=["ledger"]),
+        )
+        self.assertIsInstance(runtime, batch.BatchRuntime)
+        self.assertFalse((self.root / "runs").exists())
+        self.assertFalse((self.root / "reports").exists())
+
+    def test_with_no_factory_main_builds_the_production_runtime(self):
+        from vicmap_acquire import batch
+
+        graph = _FakeGraph(_mixed_inbox())
+        clock = lambda: RUN_TIME  # noqa: E731
+        environ = dict(self.PASSWORDS)
+        built = []
+        ran = []
+        sentinel = object()
+
+        def recorder(*args, **kwargs):
+            built.append((args, kwargs))
+            return sentinel
+
+        def run_batch(runtime, options, *, clock):
+            ran.append((runtime, options, clock))
+            return 0
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(batch, "production_runtime", recorder), mock.patch.object(
+            batch, "run_batch", run_batch
+        ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = run_baseline.main(
+                ["--config", str(self.config_path), "--order", "AAA111", "--dry-run"],
+                graph_factory=graph.factory,
+                clock=clock,
+                environ=environ,
+            )
+
+        self.assertEqual(0, code, stderr.getvalue())
+        self.assertEqual(
+            [((self.config_path, environ), {"graph_factory": graph.factory, "clock": clock})],
+            built,
+        )
+        self.assertEqual(
+            [(sentinel, batch.BatchOptions(dry_run=True, order_filter=("AAA111",)), clock)],
+            ran,
+        )
+        self.assertEqual(0, graph.factory_calls)
+
+    def test_run_baseline_never_names_the_refusal_any_more(self):
+        source = Path(run_baseline.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("BATCH_PROCESSING_NOT_IMPLEMENTED", source)
+        self.assertNotIn("batch_processing_not_implemented", source)
+        self.assertIn("production_runtime", source)
 
 
 class InventoryOnlyNoSideEffectsTest(_CliCase):

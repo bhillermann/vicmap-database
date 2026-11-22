@@ -11,11 +11,10 @@ Two modes behind one command:
   (repeatable) limits a real run to the named orders. The batch library,
   ``vicmap_acquire.batch``, is imported lazily inside ``main`` and only on
   this path, so the inventory-only process still loads no download,
-  database or process code. The batch runs only with a runtime from
-  ``batch_runtime_factory``; until Plan 09-08 supplies the locked, audited
-  production runtime, a batch invocation without one still refuses with
-  ``batch_processing_not_implemented`` before reading any config or
-  touching the filesystem.
+  database or process code. The runtime is ``batch.production_runtime``
+  (Plan 09-08): locked, audited, and requiring both database passwords
+  before any lock, graph call or report; tests inject their own through
+  ``batch_runtime_factory``.
 
 The inventory report is written only after the scan has returned, so a Graph failure
 part-way through leaves no report directory behind (D-102). ``ingest_zip.py``
@@ -187,20 +186,19 @@ def main(
         parser.error("--inventory-only cannot be combined with --dry-run or --order")
 
     if not args.inventory_only:
-        if batch_runtime_factory is None:
-            # D-98: until the locked, audited production runtime exists
-            # (Plan 09-08), refuse before any config read, graph
-            # construction or filesystem access. Never silently run inventory.
-            _render_failure_safely(
-                SafeFailure(ReasonCode.BATCH_PROCESSING_NOT_IMPLEMENTED)
-            )
-            return 1
         # Lazy: only the batch path loads the batch library (INV-06).
         from vicmap_acquire import batch
 
+        # D-98: the locked, audited production runtime (Plan 09-08). Never
+        # silently fall back to the inventory.
+        factory = (
+            batch.production_runtime
+            if batch_runtime_factory is None
+            else batch_runtime_factory
+        )
         scan_environ = os.environ if environ is None else environ
         try:
-            runtime = batch_runtime_factory(
+            runtime = factory(
                 args.config, scan_environ, graph_factory=graph_factory, clock=clock
             )
         except AcquisitionFailure as error:

@@ -9,19 +9,31 @@ copies of tests/test_run_baseline.py's (no test module imports another).
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import io
 import json
 import shutil
 import tempfile
 import unittest
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
+from unittest import mock
 
 import read_mailbox
 import run_baseline
-from vicmap_acquire import batch, batch_plan, download
+from vicmap_acquire import (
+    audit,
+    batch,
+    batch_local,
+    batch_plan,
+    download,
+    publish,
+    runlock,
+    staging,
+)
 from vicmap_acquire.config import load_inventory_config
 from vicmap_acquire.evidence import ReasonCode
 from vicmap_acquire.graph import MessageMetadata
@@ -977,6 +989,325 @@ class BatchSkeletonTest(_BatchCase):
             batch_plan.LocalZipState.BAD,
             batch.read_local_zip(self.artifacts, "AAA111", fingerprint_hex_chars=n).state,
         )
+
+
+
+# ======================================================================
+# 09-08: the production runtime, offline. The filesystem steps (file lock,
+# download into a temp artifacts/, discovery, cleanup) run for real; every
+# database call goes to FakeDatabase, the BatchDatabase facade's fake.
+# ======================================================================
+
+DB_PASSWORD = "loader-secret-canary"
+READER_PASSWORD = "reader-secret-canary"
+PRODUCTION_ENVIRON = {
+    "VICMAP_DB_PASSWORD": DB_PASSWORD,
+    "VICMAP_READER_PASSWORD": READER_PASSWORD,
+}
+FACADE_STEPS = (
+    "lock",
+    "preflight",
+    "begin_run",
+    "record_intake",
+    "record_recognised",
+    "preflight_ownership",
+    "stage",
+    "publish",
+    "verify_reader",
+    "record_published",
+    "record_order_result",
+    "finish_run",
+)
+
+
+class _FakeResponse:
+    def __init__(self, payload: bytes):
+        self.status_code = 200
+        self.headers = {"Content-Length": str(len(payload)), "Content-Encoding": "identity"}
+        self._payload = payload
+
+    def iter_content(self, chunk_size):
+        yield self._payload
+
+    def close(self):
+        pass
+
+
+class _FakeSession:
+    """tests/test_batch_download.py's fake session, cut down: one response."""
+
+    def __init__(self, payload: bytes):
+        self.auth = None
+        self.trust_env = True
+        self.cookies = mock.Mock()
+        self.headers = {}
+        self.responses = deque([_FakeResponse(payload)])
+        self.urls: list[str] = []
+
+    def get(self, url, **_kwargs):
+        self.urls.append(url)
+        if not self.responses:
+            raise AssertionError("unexpected transport contact")
+        return self.responses.popleft()
+
+    def close(self):
+        pass
+
+
+class FakeDatabase:
+    """The BatchDatabase facade with no database: records every call with its
+    arguments, in order, in the same list its ledger records into."""
+
+    def __init__(self):
+        self.calls: list = []
+        self.ledger = RecordingLedger(self.calls)
+        self.lock_error: BaseException | None = None
+        self.alive_checks_before_loss: int | None = None
+        self.alive_checks = 0
+        self.preflight_error: BaseException | None = None
+        self.published_shas: dict[str, set[str]] = {}
+        self.classification = None
+        self.owner_of: dict[str, str] = {}
+        self.ownership_refusal = None
+        self.stage_errors: dict[str, BaseException] = {}
+        self.publish_errors: dict[str, object] = {}
+        self.verify_error: BaseException | None = None
+
+    def names(self):
+        return [call[0] for call in self.calls]
+
+    def facade_steps(self):
+        return [call[0] for call in self.calls if call[0] in FACADE_STEPS]
+
+    @contextlib.contextmanager
+    def lock(self):
+        self.calls.append(("lock",))
+        if self.lock_error is not None:
+            raise self.lock_error
+        try:
+            yield self
+        finally:
+            self.calls.append(("unlock",))
+
+    def check_alive(self):
+        self.calls.append(("check_alive",))
+        self.alive_checks += 1
+        if (
+            self.alive_checks_before_loss is not None
+            and self.alive_checks > self.alive_checks_before_loss
+        ):
+            raise audit.BatchLockLost()
+
+    def preflight(self, dry_run):
+        self.calls.append(("preflight", dry_run))
+        if self.preflight_error is not None:
+            raise self.preflight_error
+
+    def published(self, order_id, sha256):
+        self.calls.append(("published", order_id, sha256))
+        return sha256 in self.published_shas.get(order_id, set())
+
+    def classify(self, run_ts, manifest_digest, target_tables):
+        self.calls.append(("classify", run_ts, manifest_digest, target_tables))
+        if self.classification is None:
+            raise publish.PublicationAmbiguous()
+        return self.classification
+
+    def owners(self, target_tables):
+        self.calls.append(("owners", target_tables))
+        return {table: self.owner_of.get(table) for table in target_tables}
+
+    def preflight_ownership(self, order_id, target_tables):
+        self.calls.append(("preflight_ownership", order_id, target_tables))
+        if self.ownership_refusal is not None:
+            error = self.ownership_refusal(order_id, target_tables)
+            if error is not None:
+                raise error
+
+    def stage(self, discovered):
+        order_id = discovered.manifest.order_id
+        self.calls.append(("stage", order_id, discovered.run_directory))
+        # The real load leaves one ogr2ogr diagnostics log per layer.
+        (discovered.run_directory / "db_load_staged_layer.stderr").write_text("", "utf-8")
+        if order_id in self.stage_errors:
+            raise self.stage_errors[order_id]
+
+    def publish(self, order_id, acquired, discovered):
+        self.calls.append(("publish", order_id, discovered.run_directory))
+        error = self.publish_errors.get(order_id)
+        if callable(error):
+            error = error(discovered.target_tables)
+        if error is not None:
+            raise error
+        # As publish_run_directory does, the summary lands in the run folder.
+        (discovered.run_directory / "summary.json").write_text(
+            json.dumps({"order_id": order_id}), "utf-8"
+        )
+
+    def verify_reader(self, target_tables):
+        self.calls.append(("verify_reader", target_tables))
+        if self.verify_error is not None:
+            raise self.verify_error
+
+
+class _ProductionCase(_BatchCase):
+    """R with the shipped config, FakeDatabase and a fake download session."""
+
+    def setUp(self):
+        super().setUp()
+        self.database = FakeDatabase()
+        self.sessions: list[_FakeSession] = []
+        self.environ = dict(PRODUCTION_ENVIRON)
+
+    def session_factory(self):
+        session = _FakeSession(FIXTURE.read_bytes())
+        self.sessions.append(session)
+        return session
+
+    def production_factory(self):
+        return functools.partial(
+            batch.production_runtime,
+            database=self.database,
+            session_factory=self.session_factory,
+        )
+
+    def _run_production(self, graph, *extra):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = run_baseline.main(
+                ["--config", str(self.config_path), *extra],
+                graph_factory=graph.factory,
+                clock=self.clock,
+                environ=self.environ,
+                batch_runtime_factory=self.production_factory(),
+            )
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def _place_zip(self, order_id: str, *, fingerprint: str | None = None) -> str:
+        """A zip and email sidecar already on disk; returns its sha256."""
+
+        self.artifacts.mkdir(exist_ok=True)
+        path = self.artifacts / f"Order_{order_id}.zip"
+        shutil.copyfile(FIXTURE, path)
+        data = path.read_bytes()
+        sha256 = hashlib.sha256(data).hexdigest()
+        download.write_provenance_sidecar(
+            path,
+            order_id=order_id,
+            message_fingerprint=fingerprint or _fingerprint(order_id),
+            sha256=sha256,
+            byte_count=len(data),
+        )
+        return sha256
+
+    def _lock_is_free(self):
+        runlock.acquire_run_lock(self.root / "runs").close()
+        return True
+
+    def _results(self):
+        return {o.order_id: o for o in self.database.ledger.order_results}
+
+
+class ProductionRuntimeTracerTest(_ProductionCase):
+    """BATCH-01, BATCH-06: one downloadable order through the REAL CLI, the
+    real file lock, downloader, discovery and cleanup, and the facade."""
+
+    def test_downloadable_order_through_production_runtime(self):
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+        code, stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(0, code, stderr)
+        self.assertEqual("", stderr)
+        # The file lock was taken on R/runs/.batch.lock and released.
+        self.assertTrue((self.root / "runs" / ".batch.lock").is_file())
+        self.assertTrue(self._lock_is_free())
+        # One scan plus one re-fetch of the selected ready mail.
+        self.assertEqual(2, graph.factory_calls)
+        # The real downloader wrote the zip and its email sidecar.
+        zip_path = self.artifacts / "Order_TRC001.zip"
+        self.assertEqual(FIXTURE.read_bytes(), zip_path.read_bytes())
+        provenance = download.read_provenance_sidecar(zip_path, order_id="TRC001")
+        self.assertEqual(
+            ("email_download", _fingerprint("TRC001")),
+            (provenance.source, provenance.message_fingerprint),
+        )
+        (session,) = self.sessions
+        self.assertEqual([_unsigned_url("TRC001")], session.urls)
+
+        # The facade saw exactly this, in this order, inside the lock.
+        self.assertEqual(
+            [
+                "lock",
+                "preflight",
+                "begin_run",
+                "record_intake",
+                "preflight_ownership",
+                "stage",
+                "publish",
+                "record_published",
+                "record_order_result",
+                "finish_run",
+            ],
+            self.database.facade_steps(),
+        )
+        self.assertEqual(("lock",), self.database.calls[0])
+        self.assertEqual(("unlock",), self.database.calls[-1])
+        self.assertIn(("preflight", False), self.database.calls)
+        self.assertEqual(("finish_run", "completed"), self.database.calls[-2])
+
+        # Real discovery made the run directory; the facade got its targets.
+        run_directory = self.root / "runs" / "TRC001" / "20261118T000000Z"
+        self.assertIn(("stage", "TRC001", run_directory), self.database.calls)
+        self.assertIn(("publish", "TRC001", run_directory), self.database.calls)
+        manifest = json.loads((run_directory / "manifest.json").read_text("utf-8"))
+        targets = tuple(layer["target_table"] for layer in manifest["layers"])
+        self.assertIn(("preflight_ownership", "TRC001", targets), self.database.calls)
+
+        # After the publish only the keep list is left (D-167, BATCH-06).
+        self.assertEqual(
+            [
+                "db_load_staged_layer.stderr",
+                "manifest.json",
+                "manifest.json.sha256",
+                "summary.json",
+            ],
+            sorted(path.name for path in run_directory.iterdir()),
+        )
+
+        outcome = self._results()["TRC001"]
+        self.assertEqual("published", outcome.status.value)
+        self.assertEqual(provenance.sha256, outcome.artifact_sha256)
+        self.assertEqual(_fingerprint("TRC001"), outcome.message_fingerprint)
+        self.assertEqual("20261118T000000Z", outcome.run_ts)
+        self.assertEqual(86100, outcome.link_age_seconds)
+        self.assertEqual("downloaded", outcome.download_result)
+
+        events = self._lines(stdout)
+        recorded = [e for e in events if e["event"] == "batch_order_recorded"]
+        self.assertEqual(
+            [("TRC001", "download", "published")],
+            [(e["order_id"], e["planned_action"], e["status"]) for e in recorded],
+        )
+        self.assertEqual("batch_run_finished", events[-1]["event"])
+        self.assertEqual("completed", events[-1]["result"])
+        self.assertEqual(
+            "published",
+            self._batch_report()["orders"][0]["load_status"],
+        )
+
+        # No secret, URL, graph ID or path in any output.
+        batch_json = (self._report_dir() / "batch.json").read_text("utf-8")
+        for text in (stdout, stderr, batch_json):
+            for forbidden in (
+                DB_PASSWORD,
+                READER_PASSWORD,
+                "https://",
+                "graph-id-",
+                str(self.root),
+            ):
+                with self.subTest(forbidden=forbidden):
+                    self.assertNotIn(forbidden, text)
 
 
 if __name__ == "__main__":

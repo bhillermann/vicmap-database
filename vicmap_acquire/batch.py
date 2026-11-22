@@ -10,8 +10,13 @@ inside its own failure mapping, so one failing order is recorded and the
 next still runs (BATCH-02); nothing is retried within a run (D-162).
 
 Every step is an injected callable on ``BatchRuntime``, so the loop is
-tested offline with fakes and the production runtime (locks, audit ledger,
-downloader, staging, publish, cleanup, recognition) is assembled elsewhere.
+tested offline with fakes. ``production_runtime`` assembles the real one
+(Plan 09-08): the file lock then the database lock, the audit ledger, the
+re-verified download, both free-space checks, discovery, the read-only
+ownership preflight, staging and publication through the single-order CLIs'
+shared functions, recognition and cleanup. Every database call it makes goes
+through one ``BatchDatabase`` facade, and every library function is reached
+as a module attribute, so the whole runtime runs offline with a fake facade.
 Output is closed-vocabulary only: ``SuccessEvent``/``ProgressEvent`` lines
 on stdout, ``SafeFailure`` lines on stderr, and the two redacted report
 files. No path, URL, subject, message ID or credential is ever printed or
@@ -20,6 +25,7 @@ written (RPT-03).
 
 from __future__ import annotations
 
+import contextlib
 import os
 import stat
 from contextlib import AbstractContextManager
@@ -30,7 +36,20 @@ from pathlib import Path
 from typing import Callable, Mapping, Protocol
 
 import discover_order
-from vicmap_acquire import batch_plan, evidence
+import publish_order
+import read_mailbox
+import stage_order
+from vicmap_acquire import (
+    audit,
+    batch_download,
+    batch_local,
+    batch_plan,
+    evidence,
+    extraction,
+    publish,
+    runlock,
+    staging,
+)
 from vicmap_acquire.batch_plan import (
     LOADING_ACTIONS,
     AcquiredZip,
@@ -44,7 +63,12 @@ from vicmap_acquire.batch_plan import (
     RunFailure,
     StepFailure,
 )
-from vicmap_acquire.config import AcquisitionFailure
+from vicmap_acquire.config import (
+    AcquisitionFailure,
+    load_batch_config,
+    load_config,
+    load_inventory_config,
+)
 from vicmap_acquire.discovery import DiscoveryPolicy
 from vicmap_acquire.download import (
     PROVENANCE_SIDECAR_SUFFIX,
@@ -899,3 +923,614 @@ def _finish_dry_run(
     ):
         code = 1
     return code
+
+
+# ------------------------------------------------------- production runtime
+
+
+class BatchDatabase(Protocol):
+    """Every database call the production runtime makes (Plan 09-08).
+
+    ``ProductionDatabase`` is the real one; tests pass a fake. ``lock()``
+    returns a context manager yielding an object with ``check_alive()``.
+    Exceptions keep their closed ``code`` (and ``target_table``,
+    ``owner_order_id`` or ``staging_table``), which the batch maps to the
+    order's one failure line.
+    """
+
+    ledger: BatchLedger
+
+    def lock(self) -> AbstractContextManager: ...
+
+    def preflight(self, dry_run: bool) -> None: ...
+
+    def published(self, order_id: str, sha256: str) -> bool: ...
+
+    def classify(
+        self, run_ts: str, manifest_digest: str, target_tables: tuple[str, ...]
+    ) -> publish.PublicationClassification: ...
+
+    def owners(self, target_tables: tuple[str, ...]) -> Mapping[str, str | None]: ...
+
+    def preflight_ownership(self, order_id: str, target_tables: tuple[str, ...]) -> None: ...
+
+    def stage(self, discovered: DiscoveredRun) -> None: ...
+
+    def publish(
+        self, order_id: str, acquired: AcquiredZip, discovered: DiscoveredRun
+    ) -> None: ...
+
+    def verify_reader(self, target_tables: tuple[str, ...]) -> None: ...
+
+
+_READY_NOTIFICATION = "ready_notification"
+
+
+class AuditLedger:
+    """The real ``BatchLedger``: one committed ``audit.write_transaction`` per
+    call (RESEARCH Pattern 11), so intake, outcome and run_orders rows each
+    survive whatever happens to the order afterwards.
+
+    ``begin_run`` and ``finish_run`` turn an audit failure into the run-level
+    ``db_audit_record_failed``. The other writers let theirs propagate: the
+    batch fails that one order with the failure's own code.
+    """
+
+    def __init__(self, policy: audit.AuditPolicy, password: str) -> None:
+        if not isinstance(policy, audit.AuditPolicy):
+            raise ValueError("policy must be an AuditPolicy")
+        if not isinstance(password, str) or not password:
+            raise ValueError("password must be a non-empty string")
+        self._policy = policy
+        self._password = password
+
+    def _write(self):
+        return audit.write_transaction(self._policy, self._password)
+
+    def _record_batch_run(self, **fields) -> None:
+        try:
+            with self._write() as cursor:
+                audit.record_batch_run(cursor, **fields)
+        except audit.AuditFailure:
+            raise RunFailure(ReasonCode.DB_AUDIT_RECORD_FAILED) from None
+
+    def begin_run(self, run_id: str) -> None:
+        self._record_batch_run(run_id=run_id, phase="started")
+
+    def finish_run(self, run_id: str, result: str, counts: Mapping[str, int]) -> None:
+        self._record_batch_run(
+            run_id=run_id,
+            phase="finished",
+            result=result,
+            order_count=counts["order_count"],
+            published_count=counts["published_count"],
+            failed_count=counts["failed_count"],
+        )
+
+    @staticmethod
+    def _record_delivery(
+        cursor,
+        row: OrderInventory,
+        *,
+        sha256: str,
+        byte_count: int,
+        origin: str,
+        message_fingerprint: str,
+    ) -> None:
+        """order, the selected ready message and the artifact, in the
+        caller's transaction. Identical zip bytes already recorded under
+        another order are refused, which rolls the transaction back and
+        leaves the artifacts row with its first order (RESEARCH Pitfall 7)."""
+
+        order_id = row.order_id
+        selected = row.selected_message
+        if not isinstance(selected, MessageRef):
+            raise StepFailure(ReasonCode.INTERNAL_FAILURE)
+        audit.record_order(cursor, order_id=order_id)
+        audit.record_message(
+            cursor,
+            message_fingerprint=message_fingerprint,
+            order_id=order_id,
+            classification=_READY_NOTIFICATION,
+            received_at=selected.received_datetime_utc,
+        )
+        inserted = audit.record_artifact(
+            cursor,
+            artifact_sha256=sha256,
+            order_id=order_id,
+            byte_count=byte_count,
+            origin=origin,
+            message_fingerprint=message_fingerprint,
+        )
+        if inserted is not True:
+            owner = audit.read_artifact_order(cursor, artifact_sha256=sha256)
+            if owner != order_id:
+                raise StepFailure(ReasonCode.BATCH_ARTIFACT_ORDER_CONFLICT)
+
+    def record_intake(self, row: OrderInventory, acquired: AcquiredZip) -> None:
+        with self._write() as cursor:
+            self._record_delivery(
+                cursor,
+                row,
+                sha256=acquired.sha256,
+                byte_count=acquired.byte_count,
+                origin=acquired.source,
+                message_fingerprint=acquired.message_fingerprint,
+            )
+
+    def record_published(
+        self, order_id: str, acquired: AcquiredZip, discovered: DiscoveredRun
+    ) -> None:
+        with self._write() as cursor:
+            audit.record_outcome(
+                cursor,
+                order_id=order_id,
+                artifact_sha256=acquired.sha256,
+                run_ts=discovered.run_timestamp,
+                status=OrderRunStatus.PUBLISHED.value,
+                reason=None,
+            )
+
+    def record_recognised(
+        self, row: OrderInventory, local: LocalZip, proof: RecognitionProof
+    ) -> None:
+        """D-160: the delivery and a ``recognised`` outcome; no marker and no
+        backfill (D-88), and nothing touches the live table."""
+
+        with self._write() as cursor:
+            self._record_delivery(
+                cursor,
+                row,
+                sha256=local.sha256,
+                byte_count=local.byte_count,
+                origin=local.source,
+                message_fingerprint=local.message_fingerprint,
+            )
+            audit.record_outcome(
+                cursor,
+                order_id=row.order_id,
+                artifact_sha256=local.sha256,
+                run_ts=proof.run_ts,
+                status=OrderRunStatus.RECOGNISED.value,
+                reason=PlanReason.PUBLISHED_BY_EARLIER_RUN.value,
+            )
+
+    def record_order_result(self, run_id: str, outcome: OrderOutcome) -> None:
+        with self._write() as cursor:
+            audit.record_run_order(
+                cursor,
+                audit.RunOrderRecord(
+                    run_id=run_id,
+                    order_id=outcome.order_id,
+                    status=outcome.status.value,
+                    reason=_reason_value(outcome.reason),
+                    artifact_sha256=outcome.artifact_sha256,
+                    message_fingerprint=outcome.message_fingerprint,
+                    run_ts=outcome.run_ts,
+                    review_ack=tuple(outcome.review_ack),
+                    target_table=outcome.target_table,
+                    owner_order_id=outcome.owner_order_id,
+                    link_age_seconds=outcome.link_age_seconds,
+                    download_result=outcome.download_result,
+                ),
+            )
+
+
+class _CheckedLockSession:
+    """The held advisory-lock session; a dead one stops the run."""
+
+    def __init__(self, session) -> None:
+        self._session = session
+
+    def check_alive(self) -> None:
+        try:
+            self._session.check_alive()
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:
+            raise RunFailure(ReasonCode.BATCH_LOCK_LOST) from None
+
+
+def _require_secret(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError("a password must be a non-empty string")
+    return value
+
+
+class ProductionDatabase:
+    """The real ``BatchDatabase``. The loader password reaches every loader
+    connection; the reader password reaches only publication (whose reader
+    proof needs it) and reader verification."""
+
+    def __init__(
+        self,
+        *,
+        staging_policy: staging.StagingPolicy,
+        publish_policy: publish.PublishPolicy,
+        audit_policy: audit.AuditPolicy,
+        loader_password: str,
+        reader_password: str,
+        fingerprint_hex_chars: int,
+    ) -> None:
+        if not isinstance(staging_policy, staging.StagingPolicy):
+            raise ValueError("staging_policy must be a StagingPolicy")
+        if not isinstance(publish_policy, publish.PublishPolicy):
+            raise ValueError("publish_policy must be a PublishPolicy")
+        if not isinstance(audit_policy, audit.AuditPolicy):
+            raise ValueError("audit_policy must be an AuditPolicy")
+        self._staging_policy = staging_policy
+        self._publish_policy = publish_policy
+        self._audit_policy = audit_policy
+        self._loader_password = _require_secret(loader_password)
+        self._reader_password = _require_secret(reader_password)
+        self._fingerprint_hex_chars = evidence._require_fingerprint_length(
+            fingerprint_hex_chars
+        )
+        self.ledger = AuditLedger(audit_policy, self._loader_password)
+
+    @contextlib.contextmanager
+    def lock(self):
+        """D-171: the session advisory lock under the production key."""
+
+        try:
+            session = audit.acquire_batch_lock(
+                self._audit_policy, self._loader_password, key=audit.BATCH_LOCK_KEY
+            )
+        except audit.BatchLockHeld:
+            raise RunFailure(ReasonCode.BATCH_LOCK_HELD) from None
+        except audit.ConnectionFailed:
+            raise RunFailure(ReasonCode.DB_CONNECTION_FAILED) from None
+        try:
+            yield _CheckedLockSession(session)
+        finally:
+            session.close()
+
+    def preflight(self, dry_run: bool) -> None:
+        """The identity line, then (real runs only) the rolled-back staging
+        privilege probe: a dry run makes no database change at all (D-157)."""
+
+        try:
+            identity = staging.read_database_identity(
+                self._staging_policy, password=self._loader_password
+            )
+            render_event(
+                SuccessEvent.database_identity(
+                    host=identity.host,
+                    port=identity.port,
+                    dbname=identity.dbname,
+                    role=identity.role,
+                    server_version=identity.server_version,
+                    postgis_version=identity.postgis_version,
+                )
+            )
+            if dry_run is not True:
+                staging.preflight_staging_privileges(
+                    self._staging_policy, password=self._loader_password
+                )
+        except staging.StagingFailure as error:
+            raise RunFailure(_coded_reason(error) or ReasonCode.INTERNAL_FAILURE) from None
+
+    def published(self, order_id: str, sha256: str) -> bool:
+        try:
+            with audit.read_transaction(self._audit_policy, self._loader_password) as cursor:
+                shas = audit.read_published_shas(cursor, order_id=order_id)
+        except audit.AuditFailure:
+            raise StepFailure(ReasonCode.DB_AUDIT_READ_FAILED) from None
+        return sha256 in shas
+
+    def classify(
+        self, run_ts: str, manifest_digest: str, target_tables: tuple[str, ...]
+    ) -> publish.PublicationClassification:
+        return publish.classify_publication_state(
+            self._publish_policy,
+            self._loader_password,
+            run_timestamp=run_ts,
+            manifest_digest=manifest_digest,
+            target_tables=target_tables,
+        )
+
+    def owners(self, target_tables: tuple[str, ...]) -> Mapping[str, str | None]:
+        with audit.read_transaction(self._audit_policy, self._loader_password) as cursor:
+            return {
+                table: audit.read_owner(cursor, target_table=table)
+                for table in target_tables
+            }
+
+    def preflight_ownership(self, order_id: str, target_tables: tuple[str, ...]) -> None:
+        """BATCH-04: read-only; ``claim_targets`` inside the promotion
+        transaction stays the authority (PROHIB-39)."""
+
+        with audit.read_transaction(self._audit_policy, self._loader_password) as cursor:
+            audit.preflight_ownership(
+                cursor,
+                order_id=order_id,
+                publish_schema=self._publish_policy.publish_schema,
+                target_tables=target_tables,
+            )
+
+    def stage(self, discovered: DiscoveredRun) -> None:
+        stage_order.stage_run_directory(
+            discovered.run_directory,
+            policy=self._staging_policy,
+            password=self._loader_password,
+            event_sink=render_event,
+        )
+
+    def publish(
+        self, order_id: str, acquired: AcquiredZip, discovered: DiscoveredRun
+    ) -> None:
+        summary = publish_order.publish_run_directory(
+            discovered.run_directory,
+            order_id=order_id,
+            artifact_path=acquired.path,
+            policy=self._publish_policy,
+            loader_password=self._loader_password,
+            reader_password=self._reader_password,
+            fingerprint_hex_chars=self._fingerprint_hex_chars,
+            event_sink=render_event,
+        )
+        render_event(publish.summary_to_publication_event(summary))
+
+    def verify_reader(self, target_tables: tuple[str, ...]) -> None:
+        publish.verify_reader_access(
+            self._publish_policy,
+            reader_password=self._reader_password,
+            published_tables=tuple(target_tables),
+        )
+
+
+class _RunLocks:
+    """D-171/D-177: the file lock on ``runs/.batch.lock`` first, then the
+    database lock, both before the scan. Neither is ever broken or taken
+    over (PROHIB-35); both are released when the run ends, file lock last."""
+
+    def __init__(self, run_root: Path, database: BatchDatabase) -> None:
+        self._run_root = Path(run_root)
+        self._database = database
+        self._session = None
+
+    @contextlib.contextmanager
+    def hold(self):
+        try:
+            file_lock = runlock.acquire_run_lock(self._run_root)
+        except runlock.RunLockHeld:
+            raise RunFailure(ReasonCode.BATCH_LOCK_HELD) from None
+        except runlock.RunLockUnavailable:
+            raise RunFailure(ReasonCode.BATCH_LOCK_UNAVAILABLE) from None
+        with file_lock, contextlib.ExitStack() as stack:
+            try:
+                session = stack.enter_context(self._database.lock())
+            except RunFailure:
+                raise
+            except audit.BatchLockHeld:
+                raise RunFailure(ReasonCode.BATCH_LOCK_HELD) from None
+            except audit.AuditFailure as error:
+                raise RunFailure(
+                    _coded_reason(error) or ReasonCode.DB_CONNECTION_FAILED
+                ) from None
+            self._session = session
+            try:
+                yield
+            finally:
+                self._session = None
+
+    def check_alive(self) -> None:
+        session = self._session
+        if session is None:
+            raise RunFailure(ReasonCode.BATCH_LOCK_LOST)
+        try:
+            session.check_alive()
+        except RunFailure:
+            raise
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:
+            raise RunFailure(ReasonCode.BATCH_LOCK_LOST) from None
+
+
+def _render_download_progress(progress: dict[str, object]) -> None:
+    # A progress line that cannot be built or written never fails a download.
+    try:
+        render_progress(ProgressEvent.from_download_event(progress))
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception:
+        pass
+
+
+def production_runtime(
+    config_path: Path,
+    environ: Mapping[str, str],
+    *,
+    graph_factory: Callable[..., object],
+    clock: Callable[[], datetime],
+    session_factory: Callable[[], object] | None = None,
+    database: BatchDatabase | None = None,
+) -> BatchRuntime:
+    """The locked, audited production runtime (D-98, Plan 09-08).
+
+    Builds every step from ``vicmap.toml`` and the environment; contacts
+    nothing, takes no lock and writes nothing until ``run_batch`` runs it.
+    Both database passwords must be set, or this raises ``config_invalid``
+    before any other work, so a run can never publish every order and then
+    fail every reader check (RESEARCH Pitfall 6). The O365 credential in
+    ``environ`` (read-only but tenant-wide) is only handed to the graph
+    factory; no secret is ever rendered.
+    """
+
+    # run_baseline imports this module lazily; importing it back here, at
+    # call time, keeps that one-way at import time.
+    import run_baseline
+
+    loader_password = environ.get(staging.PASSWORD_ENV_VAR)
+    reader_password = environ.get(publish.READER_PASSWORD_ENV_VAR)
+    if (
+        not isinstance(loader_password, str)
+        or not loader_password
+        or not isinstance(reader_password, str)
+        or not reader_password
+    ):
+        raise AcquisitionFailure("config_invalid")
+
+    config_path = Path(config_path)
+    inventory_config = load_inventory_config(config_path)
+    acquisition_config = load_config(config_path)
+    discovery_config = read_mailbox.load_discovery_config(config_path)
+    database_config = read_mailbox.load_database_config(config_path)
+    batch_config = load_batch_config(config_path)
+
+    try:
+        timeouts = {
+            "connect_timeout_seconds": database_config.connect_timeout_seconds,
+            "statement_timeout_seconds": database_config.statement_timeout_seconds,
+            "lock_timeout_seconds": database_config.lock_timeout_seconds,
+        }
+        connection = {
+            "host": database_config.host,
+            "port": database_config.port,
+            "dbname": database_config.dbname,
+            "user": database_config.user,
+        }
+        staging_policy = staging.StagingPolicy(
+            **connection,
+            staging_schema=database_config.staging_schema,
+            publish_schema=database_config.publish_schema,
+            target_srid=database_config.target_srid,
+            index_columns=database_config.index_columns,
+            gt=database_config.gt,
+            **timeouts,
+        )
+        publish_policy = publish.PublishPolicy(
+            **connection,
+            staging_schema=database_config.staging_schema,
+            publish_schema=database_config.publish_schema,
+            target_srid=database_config.target_srid,
+            reader_user=database_config.reader_user,
+            **timeouts,
+        )
+        audit_policy = audit.AuditPolicy(
+            **connection, publish_schema=database_config.publish_schema, **timeouts
+        )
+        download_policy = batch_download.download_policy_from_config(acquisition_config)
+        origin_policy = batch_download.origin_policy_from_config(inventory_config)
+    except (ValueError, TypeError):
+        raise AcquisitionFailure("config_invalid") from None
+
+    n = inventory_config.fingerprint_hex_chars
+    run_root = discovery_config.run_root
+    artifacts_dir = discovery_config.artifacts_dir
+    if database is None:
+        database = ProductionDatabase(
+            staging_policy=staging_policy,
+            publish_policy=publish_policy,
+            audit_policy=audit_policy,
+            loader_password=loader_password,
+            reader_password=reader_password,
+            fingerprint_hex_chars=n,
+        )
+    if session_factory is None:
+        import requests
+
+        session_factory = requests.Session
+
+    locks = _RunLocks(run_root, database)
+
+    def scan() -> InventoryResult:
+        return run_baseline.scan_inventory(
+            inventory_config, environ, graph_factory=graph_factory, clock=clock
+        )
+
+    def resolve_target(row: OrderInventory):
+        return batch_download.resolve_download_target(
+            row,
+            graph_factory=graph_factory,
+            environ=environ,
+            mailbox=inventory_config.mailbox,
+            folder=inventory_config.folder,
+            origin_policy=origin_policy,
+            allowed_hosts=acquisition_config.allowed_hosts,
+            allowed_url_prefixes=acquisition_config.allowed_url_prefixes,
+            fingerprint_hex_chars=n,
+        )
+
+    def acquire(row: OrderInventory, local: LocalZip, decision: Decision) -> AcquiredZip:
+        if decision.action is PlannedAction.DOWNLOAD:
+            return batch_download.acquire_by_download(
+                row,
+                resolve_target=resolve_target,
+                space_ok=lambda: batch_local.download_space_ok(
+                    artifacts_dir, acquisition_config.max_bytes
+                ),
+                artifacts_dir=artifacts_dir,
+                policy=download_policy,
+                session_factory=session_factory,
+                clock=clock,
+                progress_sink=_render_download_progress,
+            )
+        if decision.action in (PlannedAction.USE_ZIP_ON_DISK, PlannedAction.USE_SUPPLIED_ZIP):
+            if type(local) is not LocalZip or local.state is not LocalZipState.OK:
+                raise StepFailure(ReasonCode.INTERNAL_FAILURE)
+            path = Path(artifacts_dir) / f"Order_{row.order_id}.zip"
+            # The sidecar alone is never trusted: re-hash before any ledger write.
+            try:
+                extraction.verify_artifact(
+                    path, expected_sha256=local.sha256, expected_byte_count=local.byte_count
+                )
+            except extraction.ArchiveFailure as error:
+                raise StepFailure(
+                    _coded_reason(error) or ReasonCode.ARTIFACT_CHECKSUM_MISMATCH
+                ) from None
+            return AcquiredZip(
+                path=path,
+                sha256=local.sha256,
+                byte_count=local.byte_count,
+                message_fingerprint=local.message_fingerprint,
+                source=local.source,
+            )
+        raise StepFailure(ReasonCode.INTERNAL_FAILURE)
+
+    def ensure_unpack_space(acquired: AcquiredZip) -> None:
+        # D-166 check 2; the zip, sidecar and intake rows stay.
+        if not batch_local.unpack_space_ok(
+            run_root, acquired.byte_count, batch_config.free_space_multiple
+        ):
+            raise StepFailure(
+                ReasonCode.BATCH_INSUFFICIENT_SPACE_FOR_UNPACK,
+                status=OrderRunStatus.SKIPPED_DISK_SPACE,
+            )
+
+    return BatchRuntime(
+        scan=scan,
+        fingerprint_hex_chars=n,
+        report_root=inventory_config.report_root,
+        locks=locks.hold,
+        preflight=lambda dry_run: database.preflight(dry_run),
+        check_alive=locks.check_alive,
+        ledger=database.ledger,
+        local_zip=lambda order_id: read_local_zip(
+            artifacts_dir, order_id, fingerprint_hex_chars=n
+        ),
+        published=lambda order_id, sha256: database.published(order_id, sha256),
+        recognition=lambda order_id, local: batch_local.recognise_published(
+            run_root=run_root,
+            artifacts_dir=artifacts_dir,
+            order_id=order_id,
+            local=local,
+            classify=database.classify,
+            owners=database.owners,
+        ),
+        acquire=acquire,
+        ensure_unpack_space=ensure_unpack_space,
+        discover=make_discover_step(discovery_config, clock=clock, event_sink=render_event),
+        preflight_ownership=lambda order_id, discovered: database.preflight_ownership(
+            order_id, discovered.target_tables
+        ),
+        stage=lambda discovered: database.stage(discovered),
+        publish=lambda order_id, acquired, discovered: database.publish(
+            order_id, acquired, discovered
+        ),
+        verify_recognised=lambda proof: database.verify_reader(proof.target_tables),
+        cleanup=lambda discovered: batch_local.clean_run_directory(
+            run_root, discovered.manifest.order_id, discovered.run_timestamp
+        ),
+    )
