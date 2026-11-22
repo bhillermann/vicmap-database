@@ -13,6 +13,7 @@ import functools
 import hashlib
 import io
 import json
+import re
 import select
 import shutil
 import signal
@@ -95,9 +96,11 @@ class _FakeGraph:
         self._metadata = [metadata for metadata, _ in messages]
         self._mime = {metadata.graph_message_id: mime for metadata, mime in messages}
         self.factory_calls = 0
+        self.factory_kwargs: list[dict] = []
 
-    def factory(self, **_kwargs):
+    def factory(self, **kwargs):
         self.factory_calls += 1
+        self.factory_kwargs.append(kwargs)
         return self
 
     def iter_message_metadata(self, cutoff_utc):
@@ -1226,8 +1229,13 @@ class ProductionRuntimeTracerTest(_ProductionCase):
         # The file lock was taken on R/runs/.batch.lock and released.
         self.assertTrue((self.root / "runs" / ".batch.lock").is_file())
         self.assertTrue(self._lock_is_free())
-        # One scan plus one re-fetch of the selected ready mail.
+        # One scan plus one re-fetch of the selected ready mail, both on the
+        # configured mailbox and folder with the environment's credential.
         self.assertEqual(2, graph.factory_calls)
+        self.assertEqual(
+            [{"credentials": self.environ, "mailbox_address": MAILBOX, "folder_name": "Inbox"}] * 2,
+            graph.factory_kwargs,
+        )
         # The real downloader wrote the zip and its email sidecar.
         zip_path = self.artifacts / "Order_TRC001.zip"
         self.assertEqual(FIXTURE.read_bytes(), zip_path.read_bytes())
@@ -1974,6 +1982,724 @@ class ProductionDatabaseTest(unittest.TestCase):
                 self.assertEqual("config_invalid", caught.exception.code)
                 self.assertNotIn(DB_PASSWORD, str(caught.exception))
         self.assertEqual([], self.seen)
+
+
+
+# -- 09-08 Task 3: adapters, ownership, recognition and the ledger -----------
+
+STAGING_TABLE = "staged_layer_20261118t000000z"
+OTHER_ORDER = "OTH001"
+
+
+def _keep_list_only(run_directory: Path) -> bool:
+    return all(
+        name in batch_local.KEEP_NAMES or (name.startswith("db_load_") and name.endswith(".stderr"))
+        for name in (path.name for path in run_directory.iterdir())
+    )
+
+
+class _FakeAuditCursor:
+    """Answers the REAL audit writers' statements by verb and table."""
+
+    _TABLE = re.compile(r"Identifier\('vicmap_audit', '(\w+)'\)")
+
+    def __init__(self, store, record):
+        self.store = store
+        self.record = record
+        self.pending_artifacts: dict[str, str] = {}
+        self._row = None
+
+    def execute(self, query, params=None):
+        text = repr(query)
+        verb = text.split("SQL('", 1)[1].split()[0]
+        table = self._TABLE.search(text).group(1)
+        params = tuple(params or ())
+        self.record["statements"].append((verb, table, params))
+        key = (verb, table)
+        if key in self.store.answers:
+            self._row = self.store.answers[key]
+        elif key == ("INSERT", "artifacts"):
+            sha, order_id = params[0], params[1]
+            if sha in self.store.artifacts or sha in self.pending_artifacts:
+                self._row = None  # ON CONFLICT DO NOTHING: no row returned
+            else:
+                self.pending_artifacts[sha] = order_id
+                self._row = (sha,)
+        elif key == ("SELECT", "artifacts"):
+            owner = self.pending_artifacts.get(params[0], self.store.artifacts.get(params[0]))
+            self._row = None if owner is None else (owner,)
+        else:
+            self._row = (1,)
+
+    def fetchone(self):
+        return self._row
+
+
+class _FakeAuditStore:
+    """Stands in for vicmap_audit behind a patched ``audit.write_transaction``:
+    one record per transaction, artifacts rows kept by hash across commits,
+    and nothing kept from a transaction that rolled back."""
+
+    def __init__(self):
+        self.transactions: list[dict] = []
+        self.artifacts: dict[str, str] = {}
+        self.answers: dict[tuple[str, str], object] = {}
+        self.enter_error: BaseException | None = None
+
+    @contextlib.contextmanager
+    def write_transaction(self, policy, password):
+        record = {
+            "policy": policy,
+            "password": password,
+            "statements": [],
+            "committed": False,
+            "rolled_back": False,
+        }
+        self.transactions.append(record)
+        if self.enter_error is not None:
+            raise self.enter_error
+        cursor = _FakeAuditCursor(self, record)
+        try:
+            yield cursor
+        except BaseException:
+            record["rolled_back"] = True
+            raise
+        record["committed"] = True
+        self.artifacts.update(cursor.pending_artifacts)
+
+    def statements(self, table):
+        return [
+            params
+            for record in self.transactions
+            if record["committed"]
+            for verb, name, params in record["statements"]
+            if name == table and verb == "INSERT"
+        ]
+
+
+def _shipped_audit_policy() -> audit.AuditPolicy:
+    c = read_mailbox.load_database_config(SHIPPED_CONFIG)
+    return audit.AuditPolicy(
+        host=c.host, port=c.port, dbname=c.dbname, user=c.user,
+        publish_schema=c.publish_schema,
+        connect_timeout_seconds=c.connect_timeout_seconds,
+        statement_timeout_seconds=c.statement_timeout_seconds,
+        lock_timeout_seconds=c.lock_timeout_seconds,
+    )
+
+
+class ProductionAdapterTest(_ProductionCase):
+    """BATCH-02, D-25, D-166, D-167: each real failure is one closed outcome,
+    the next order still runs, and the zip, sidecar and run folder stay."""
+
+    def _assert_next_order_published(self):
+        outcome = self._results()["TRC001"]
+        self.assertEqual("published", outcome.status.value)
+        self.assertTrue(_keep_list_only(self.root / "runs" / "TRC001" / outcome.run_ts))
+
+    def _only_failure(self, stderr, reason):
+        (failure,) = self._lines(stderr)
+        self.assertEqual((reason, "AAA111"), (failure["reason"], failure["order_id"]))
+        return failure
+
+    def test_a_zip_no_longer_matching_its_sidecar_fails_before_any_ledger_write(self):
+        self._place_zip("AAA111")
+        zip_path = self.artifacts / "Order_AAA111.zip"
+        tampered = bytearray(zip_path.read_bytes())
+        tampered[-1] ^= 0xFF
+        zip_path.write_bytes(bytes(tampered))
+        sidecar = self.artifacts / "Order_AAA111.provenance.json"
+        sidecar_bytes = sidecar.read_bytes()
+        graph = _two_downloadable_orders()
+
+        code, _stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(1, code)
+        self._only_failure(stderr, "artifact_checksum_mismatch")
+        outcome = self._results()["AAA111"]
+        self.assertEqual(("use_zip_on_disk", "failed"), (outcome.planned_action.value, outcome.status.value))
+        self.assertIsNone(outcome.artifact_sha256)
+        self.assertEqual(
+            ["TRC001"], [c[1] for c in self.database.calls if c[0] == "record_intake"]
+        )
+        self.assertEqual(bytes(tampered), zip_path.read_bytes())
+        self.assertEqual(sidecar_bytes, sidecar.read_bytes())
+        self.assertFalse((self.root / "runs" / "AAA111").exists())
+        self.assertEqual(1, len(self.sessions))  # only TRC001 downloaded
+        self.assertEqual("published", self._results()["TRC001"].status.value)
+
+    def test_not_enough_space_to_unpack_skips_the_order_and_keeps_everything(self):
+        real = batch_local.unpack_space_ok
+        seen = []
+
+        def unpack_space_ok(run_root, byte_count, multiple, **kwargs):
+            seen.append((run_root, byte_count, multiple))
+            if len(seen) == 1:
+                return real(run_root, byte_count, multiple, disk_usage=lambda _p: mock.Mock(free=0))
+            return real(run_root, byte_count, multiple, **kwargs)
+
+        graph = _two_downloadable_orders()
+        with mock.patch.object(batch_local, "unpack_space_ok", unpack_space_ok):
+            code, stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(1, code)
+        self._only_failure(stderr, "batch_insufficient_space_for_unpack")
+        outcome = self._results()["AAA111"]
+        self.assertEqual(
+            ("skipped_disk_space", "batch_insufficient_space_for_unpack"),
+            (outcome.status.value, outcome.reason.value),
+        )
+        size = FIXTURE.stat().st_size
+        self.assertEqual(
+            [(self.root.resolve() / "runs", size, 5)] * 2, seen
+        )
+        # D-166: the zip, sidecar and intake rows stay; nothing was unpacked.
+        self.assertTrue((self.artifacts / "Order_AAA111.zip").is_file())
+        self.assertTrue((self.artifacts / "Order_AAA111.provenance.json").is_file())
+        self.assertIn(("record_intake", "AAA111"), self.database.calls)
+        self.assertIsNotNone(outcome.artifact_sha256)
+        self.assertFalse((self.root / "runs" / "AAA111").exists())
+        self.assertEqual("completed_with_failures", self._lines(stdout)[-1]["result"])
+        self._assert_next_order_published()
+
+    def test_not_enough_space_to_download_skips_the_order_before_any_contact(self):
+        real = batch_local.download_space_ok
+        seen = []
+
+        def download_space_ok(path, max_bytes, **kwargs):
+            seen.append((path, max_bytes))
+            if len(seen) == 1:
+                return real(path, max_bytes, disk_usage=lambda _p: mock.Mock(free=max_bytes - 1))
+            return real(path, max_bytes, **kwargs)
+
+        graph = _two_downloadable_orders()
+        with mock.patch.object(batch_local, "download_space_ok", download_space_ok):
+            code, _stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(1, code)
+        self._only_failure(stderr, "batch_insufficient_space_for_download")
+        outcome = self._results()["AAA111"]
+        self.assertEqual(
+            ("skipped_disk_space", "batch_insufficient_space_for_download"),
+            (outcome.status.value, outcome.download_result),
+        )
+        self.assertEqual(
+            [(self.root.resolve() / "artifacts", 10737418240)] * 2, seen
+        )
+        self.assertEqual(1, len(self.sessions))  # only TRC001 was downloaded
+        self.assertFalse((self.artifacts / "Order_AAA111.zip").exists())
+        self.assertNotIn(("record_intake", "AAA111"), self.database.calls)
+        self._assert_next_order_published()
+
+    def test_a_stage_failure_keeps_its_code_and_staging_table(self):
+        failure = staging.LoadFailed(diagnostics_file="db_load_staged_layer.stderr")
+        failure.staging_table = STAGING_TABLE
+        self.database.stage_errors["AAA111"] = failure
+        graph = _two_downloadable_orders()
+
+        code, _stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(1, code)
+        line = self._only_failure(stderr, "db_load_failed")
+        self.assertEqual(STAGING_TABLE, line["staging_table"])
+        self.assertEqual("db_load_failed", self._results()["AAA111"].reason.value)
+        self.assertNotIn(
+            "AAA111", [c[1] for c in self.database.calls if c[0] == "publish"]
+        )
+        run_directory = self.root / "runs" / "AAA111" / "20261118T000000Z"
+        self.assertFalse(_keep_list_only(run_directory))  # D-25: kept whole
+        self._assert_next_order_published()
+
+    def test_a_reader_failure_after_a_committed_publish_is_reader_verification_failed(self):
+        self.database.publish_errors["AAA111"] = publish.ReaderVerificationFailed()
+        graph = _two_downloadable_orders()
+
+        code, _stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(1, code)
+        self._only_failure(stderr, "reader_verification_failed")
+        outcome = self._results()["AAA111"]
+        self.assertEqual(("failed", "reader_verification_failed"), (outcome.status.value, outcome.reason.value))
+        self.assertNotIn(("record_published", "AAA111"), self.database.calls)
+        self.assertFalse(_keep_list_only(self.root / "runs" / "AAA111" / "20261118T000000Z"))
+        self._assert_next_order_published()
+
+    def test_a_cleanup_refusal_after_a_publish_leaves_the_order_published(self):
+        real = batch_local.clean_run_directory
+        seen = []
+
+        def clean_run_directory(run_root, order_id, run_timestamp):
+            seen.append((run_root, order_id, run_timestamp))
+            if order_id == "AAA111":
+                raise batch_local.CleanupRefused()
+            return real(run_root, order_id, run_timestamp)
+
+        graph = _two_downloadable_orders()
+        with mock.patch.object(batch_local, "clean_run_directory", clean_run_directory):
+            code, _stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(0, code, stderr)
+        self._only_failure(stderr, "batch_cleanup_failed")
+        outcome = self._results()["AAA111"]
+        self.assertEqual(("published", "batch_cleanup_failed"), (outcome.status.value, outcome.reason.value))
+        self.assertIn(("record_published", "AAA111"), self.database.calls)
+        self.assertFalse(_keep_list_only(self.root / "runs" / "AAA111" / "20261118T000000Z"))
+        runs = self.root.resolve() / "runs"
+        self.assertEqual(
+            [(runs, "AAA111", "20261118T000000Z"), (runs, "TRC001", "20261118T000001Z")], seen
+        )
+        rows = {row["order_id"]: row for row in self._batch_report()["orders"]}
+        self.assertEqual(("published", "batch_cleanup_failed"), (rows["AAA111"]["load_status"], rows["AAA111"]["reason"]))
+        self._assert_next_order_published()
+
+    def test_identical_zip_bytes_for_a_second_order_are_refused_by_the_real_ledger(self):
+        # Both orders download the same fixture bytes, so the second order's
+        # artifacts insert is a repeat under another order (RESEARCH Pitfall 7).
+        store = _FakeAuditStore()
+        self.database.ledger = batch.AuditLedger(_shipped_audit_policy(), DB_PASSWORD)
+        graph = _two_downloadable_orders()
+
+        with mock.patch.object(audit, "write_transaction", store.write_transaction):
+            code, _stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(1, code)
+        (failure,) = self._lines(stderr)
+        self.assertEqual(
+            ("batch_artifact_order_conflict", "TRC001"), (failure["reason"], failure["order_id"])
+        )
+        sha = hashlib.sha256(FIXTURE.read_bytes()).hexdigest()
+        self.assertEqual({sha: "AAA111"}, store.artifacts)  # keeps its first order
+        conflicted = [
+            record for record in store.transactions
+            if record["rolled_back"]
+        ]
+        self.assertEqual(1, len(conflicted))
+        self.assertEqual(
+            [("INSERT", "orders"), ("INSERT", "messages"), ("INSERT", "artifacts"), ("SELECT", "artifacts")],
+            [(verb, table) for verb, table, _ in conflicted[0]["statements"]],
+        )
+        run_orders = {params[1]: params for params in store.statements("run_orders")}
+        self.assertEqual("published", run_orders["AAA111"][2])
+        self.assertEqual(
+            ("failed", "batch_artifact_order_conflict", None),
+            (run_orders["TRC001"][2], run_orders["TRC001"][3], run_orders["TRC001"][4]),
+        )
+        # Refused before discovery: no run folder, never staged.
+        self.assertFalse((self.root / "runs" / "TRC001").exists())
+        self.assertNotIn("TRC001", [c[1] for c in self.database.calls if c[0] == "stage"])
+        self.assertEqual(
+            ["started", "finished"], [p[1] for p in store.statements("batch_runs")]
+        )
+
+
+class OwnershipHardStopTest(_ProductionCase):
+    """BATCH-04, D-125: a target another order owns is refused naming both
+    orders, at the read-only preflight (never staged) or at promotion."""
+
+    def _assert_named(self, stderr, targets, reason="pub_target_owned_by_other_order", owner=OTHER_ORDER):
+        (failure,) = self._lines(stderr)
+        self.assertEqual(reason, failure["reason"])
+        self.assertEqual("TRC001", failure["order_id"])
+        self.assertEqual(targets[0], failure["target_table"])
+        self.assertEqual(owner, failure.get("owner_order_id"))
+        outcome = self._results()["TRC001"]
+        self.assertEqual(("failed", reason), (outcome.status.value, outcome.reason.value))
+        self.assertEqual((targets[0], owner), (outcome.target_table, outcome.owner_order_id))
+        self.assertNotIn(("record_published", "TRC001"), self.database.calls)
+
+    def _targets(self):
+        (call,) = [c for c in self.database.calls if c[0] == "preflight_ownership"]
+        return call[2]
+
+    def test_the_preflight_refusal_names_both_orders_and_nothing_is_staged(self):
+        for decision, reason, owner in (
+            (audit.OwnershipDecision.OWNED_BY_OTHER_ORDER, "pub_target_owned_by_other_order", OTHER_ORDER),
+            (audit.OwnershipDecision.UNOWNED_LIVE, "pub_target_unowned", None),
+        ):
+            with self.subTest(decision=decision.value):
+                self.database = FakeDatabase()
+                self.database.ownership_refusal = lambda order_id, targets, d=decision, o=owner: (
+                    audit.OwnershipRefused(decision=d, target_table=targets[0], owner_order_id=o)
+                )
+                shutil.rmtree(self.root / "runs", ignore_errors=True)
+                shutil.rmtree(self.artifacts, ignore_errors=True)
+                shutil.rmtree(self.root / "reports", ignore_errors=True)
+                graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+                code, _stdout, stderr = self._run_production(graph)
+
+                self.assertEqual(1, code)
+                self._assert_named(stderr, self._targets(), reason, owner)
+                names = self.database.names()
+                self.assertNotIn("stage", names)
+                self.assertNotIn("publish", names)
+                self.assertTrue((self.root / "runs" / "TRC001" / "20261118T000000Z").is_dir())
+
+    def test_the_promotion_guard_refusal_names_both_orders_too(self):
+        self.database.publish_errors["TRC001"] = lambda targets: publish.TargetOwnedByOtherOrder(
+            target_table=targets[0], owner_order_id=OTHER_ORDER
+        )
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+        code, _stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(1, code)
+        self._assert_named(stderr, self._targets())
+        names = self.database.names()
+        self.assertLess(names.index("stage"), names.index("publish"))
+
+
+class RecognitionWiringTest(_ProductionCase):
+    """OPS-02, D-159, D-160: the REAL recognise_published over a run folder
+    real discovery made; recognised orders and published orders do no work."""
+
+    EARLIER = datetime(2026, 11, 8, 22, 50, 16, tzinfo=timezone.utc)
+
+    def setUp(self):
+        super().setUp()
+        self.sha = self._place_zip("TRC001")
+        run_config = read_mailbox.load_discovery_config(self.config_path)
+        step = batch.make_discover_step(
+            run_config, clock=lambda: self.EARLIER, event_sink=lambda _event: None
+        )
+        zip_path = self.artifacts / "Order_TRC001.zip"
+        self.earlier = step(
+            "TRC001",
+            batch_plan.AcquiredZip(
+                zip_path, self.sha, zip_path.stat().st_size, _fingerprint("TRC001"),
+                "email_download",
+            ),
+        )
+        self.targets = self.earlier.target_tables
+        self.before = self._snapshot()
+
+    def _snapshot(self):
+        return {
+            path.relative_to(self.root): path.stat().st_mtime_ns
+            for path in sorted((self.root / "runs").rglob("*"))
+            if path.name != ".batch.lock"
+        }
+
+    def _resumable(self):
+        return publish.PublicationClassification(
+            verdict=publish.PublicationVerdict.RESUME,
+            cases=(publish.LayerCase.RESUMABLE,) * len(self.targets),
+            records=(),
+        )
+
+    def test_an_earlier_publication_is_recognised_without_any_load(self):
+        self.database.classification = self._resumable()
+        self.database.owner_of = {table: "TRC001" for table in self.targets}
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+        code, _stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(0, code, stderr)
+        outcome = self._results()["TRC001"]
+        self.assertEqual(
+            ("recognise_published", "recognised", "published_by_earlier_run"),
+            (outcome.planned_action.value, outcome.status.value, outcome.reason.value),
+        )
+        self.assertEqual((self.earlier.run_timestamp, self.targets), (outcome.run_ts, outcome.target_tables))
+        self.assertEqual(self.sha, outcome.artifact_sha256)
+        self.assertIn(
+            ("classify", self.earlier.run_timestamp, self.earlier.manifest_digest, self.targets),
+            self.database.calls,
+        )
+        self.assertIn(("owners", self.targets), self.database.calls)
+        self.assertEqual(
+            ["lock", "preflight", "begin_run", "verify_reader", "record_recognised",
+             "record_order_result", "finish_run"],
+            self.database.facade_steps(),
+        )
+        self.assertIn(("verify_reader", self.targets), self.database.calls)
+        # No acquire (no re-fetch, no download), no discover, stage or publish,
+        # no cleanup: the run folders are exactly as they were.
+        self.assertEqual(1, graph.factory_calls)
+        self.assertEqual([], self.sessions)
+        self.assertEqual(self.before, self._snapshot())
+        self.assertEqual("recognised", self._batch_report()["orders"][0]["load_status"])
+
+    def test_a_publication_that_is_not_proven_is_loaded_from_the_zip_on_disk(self):
+        for classification, owner in (
+            (None, "TRC001"),  # PublicationAmbiguous: not recognised
+            (self._resumable(), OTHER_ORDER),  # owned by another order
+        ):
+            with self.subTest(owner=owner, proven=classification is not None):
+                self.database = FakeDatabase()
+                self.database.classification = classification
+                self.database.owner_of = {table: owner for table in self.targets}
+                shutil.rmtree(self.root / "reports", ignore_errors=True)
+                # Keep the earlier run; drop the one the previous subtest made.
+                shutil.rmtree(self.root / "runs" / "TRC001" / "20261118T000000Z", ignore_errors=True)
+                graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+                code, _stdout, stderr = self._run_production(graph)
+
+                self.assertEqual(0, code, stderr)
+                outcome = self._results()["TRC001"]
+                self.assertEqual(
+                    ("use_zip_on_disk", "published"),
+                    (outcome.planned_action.value, outcome.status.value),
+                )
+                self.assertNotIn("verify_reader", self.database.names())
+                self.assertIn("stage", self.database.names())
+                self.assertEqual([], self.sessions)  # the zip on disk, no download
+
+    def test_an_already_published_zip_is_skipped_with_no_step_and_no_recognition(self):
+        self.database.published_shas = {"TRC001": {self.sha}}
+        self.database.classification = self._resumable()
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+        code, _stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(0, code, stderr)
+        outcome = self._results()["TRC001"]
+        self.assertEqual(
+            ("skipped_published", "already_published"),
+            (outcome.status.value, outcome.reason.value),
+        )
+        self.assertIn(("published", "TRC001", self.sha), self.database.calls)
+        names = self.database.names()
+        for step in ("classify", "owners", "verify_reader", "record_intake",
+                     "record_recognised", "preflight_ownership", "stage", "publish",
+                     "record_published"):
+            self.assertNotIn(step, names)
+        self.assertEqual([], self.sessions)
+        self.assertEqual(1, graph.factory_calls)
+        self.assertEqual(self.before, self._snapshot())
+
+
+class AuditLedgerTest(unittest.TestCase):
+    """OPS-01, RESEARCH Pattern 11 and Pitfall 7: the REAL audit writers run
+    against a fake cursor behind a patched ``audit.write_transaction``."""
+
+    RUN_ID = "20261118T000000000000Z"
+    RUN_TS = "20261118T000000Z"
+
+    def setUp(self):
+        self.store = _FakeAuditStore()
+        patcher = mock.patch.object(audit, "write_transaction", self.store.write_transaction)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.policy = _shipped_audit_policy()
+        self.ledger = batch.AuditLedger(self.policy, DB_PASSWORD)
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+        scan = run_baseline.scan_inventory(
+            load_inventory_config(SHIPPED_CONFIG), {}, graph_factory=graph.factory,
+            clock=lambda: RUN_TIME,
+        )
+        (self.row,) = scan.orders
+        self.fp = _fingerprint("TRC001")
+        self.sha = "e" * 64
+        self.acquired = batch_plan.AcquiredZip(
+            Path("Order_TRC001.zip"), self.sha, 1234, self.fp, "email_download"
+        )
+        self.local = batch_plan.LocalZip(
+            batch_plan.LocalZipState.OK, sha256=self.sha, message_fingerprint=self.fp,
+            byte_count=1234, source="operator_zip",
+        )
+        self.proof = batch_plan.RecognitionProof("20261108T225016Z", "d" * 64, ("vmadd_address",))
+
+    def _only_transaction(self):
+        (record,) = self.store.transactions
+        self.assertEqual((self.policy, DB_PASSWORD), (record["policy"], record["password"]))
+        return record
+
+    def _delivery(self, origin):
+        return [
+            ("INSERT", "orders", ("TRC001",)),
+            ("INSERT", "messages", (self.fp, "TRC001", "ready_notification", TRC001_RECEIVED)),
+            ("INSERT", "artifacts", (self.sha, "TRC001", 1234, origin, self.fp)),
+        ]
+
+    def test_intake_writes_order_message_and_artifact_in_one_committed_transaction(self):
+        self.ledger.record_intake(self.row, self.acquired)
+
+        record = self._only_transaction()
+        self.assertEqual(self._delivery("email_download"), record["statements"])
+        self.assertTrue(record["committed"])
+
+    def test_intake_records_the_origin_the_acquired_zip_carries(self):
+        supplied = batch_plan.AcquiredZip(
+            Path("Order_TRC001.zip"), self.sha, 1234, self.fp, "operator_zip"
+        )
+
+        self.ledger.record_intake(self.row, supplied)
+
+        self.assertEqual(self._delivery("operator_zip"), self._only_transaction()["statements"])
+
+    def test_identical_bytes_under_another_order_are_refused_and_rolled_back(self):
+        self.store.artifacts[self.sha] = OTHER_ORDER
+
+        with self.assertRaises(batch_plan.StepFailure) as caught:
+            self.ledger.record_intake(self.row, self.acquired)
+
+        self.assertIs(ReasonCode.BATCH_ARTIFACT_ORDER_CONFLICT, caught.exception.reason)
+        record = self._only_transaction()
+        self.assertEqual(
+            ("SELECT", "artifacts", (self.sha,)), record["statements"][-1]
+        )
+        self.assertEqual((False, True), (record["committed"], record["rolled_back"]))
+        self.assertEqual({self.sha: OTHER_ORDER}, self.store.artifacts)
+
+    def test_the_same_order_repeating_its_zip_passes(self):
+        self.store.artifacts[self.sha] = "TRC001"
+
+        self.ledger.record_intake(self.row, self.acquired)
+
+        self.assertTrue(self._only_transaction()["committed"])
+
+    def test_the_conflict_rule_against_an_enumerated_oracle(self):
+        # Oracle, written from RESEARCH Pitfall 7 and Pattern 11 alone: a new
+        # hash is recorded; a repeat is accepted only when the existing row
+        # already names this order; anything else (another order, or a repeat
+        # whose row cannot be read back) refuses, and the transaction rolls back.
+        oracle = {
+            ("new", None): "accept",
+            ("new", "TRC001"): "accept",
+            ("new", OTHER_ORDER): "accept",
+            ("repeat", None): "refuse",
+            ("repeat", "TRC001"): "accept",
+            ("repeat", OTHER_ORDER): "refuse",
+        }
+        writers = {
+            "record_intake": lambda: self.ledger.record_intake(self.row, self.acquired),
+            "record_recognised": lambda: self.ledger.record_recognised(self.row, self.local, self.proof),
+        }
+        for (insert, owner), expected in oracle.items():
+            for writer, call in writers.items():
+                with self.subTest(insert=insert, owner=owner, writer=writer):
+                    self.store = _FakeAuditStore()
+                    self.store.answers[("INSERT", "artifacts")] = (self.sha,) if insert == "new" else None
+                    self.store.answers[("SELECT", "artifacts")] = None if owner is None else (owner,)
+                    with mock.patch.object(audit, "write_transaction", self.store.write_transaction):
+                        try:
+                            call()
+                            got = "accept"
+                        except batch_plan.StepFailure as error:
+                            self.assertIs(ReasonCode.BATCH_ARTIFACT_ORDER_CONFLICT, error.reason)
+                            got = "refuse"
+                    self.assertEqual(expected, got)
+                    (record,) = self.store.transactions
+                    self.assertEqual(expected == "accept", record["committed"])
+                    self.assertEqual(expected == "refuse", record["rolled_back"])
+
+    def test_record_published_appends_one_published_outcome(self):
+        discovered = batch.DiscoveredRun(Path("run"), self.RUN_TS, None, "d" * 64, ("vmadd_address",))
+
+        self.ledger.record_published("TRC001", self.acquired, discovered)
+
+        record = self._only_transaction()
+        self.assertEqual(
+            [("INSERT", "outcomes", ("TRC001", self.sha, self.RUN_TS, "published", None))],
+            record["statements"],
+        )
+        self.assertTrue(record["committed"])
+
+    def test_record_recognised_writes_the_delivery_and_a_recognised_outcome_together(self):
+        self.ledger.record_recognised(self.row, self.local, self.proof)
+
+        record = self._only_transaction()
+        self.assertEqual(
+            self._delivery("operator_zip")
+            + [
+                (
+                    "INSERT",
+                    "outcomes",
+                    ("TRC001", self.sha, "20261108T225016Z", "recognised", "published_by_earlier_run"),
+                )
+            ],
+            record["statements"],
+        )
+        self.assertTrue(record["committed"])
+
+    def test_the_run_orders_row_carries_the_outcome_exactly(self):
+        outcome = batch.OrderOutcome(
+            order_id="TRC001",
+            planned_action=batch_plan.PlannedAction.DOWNLOAD,
+            status=batch_plan.OrderRunStatus.FAILED,
+            reason=ReasonCode.PUB_TARGET_OWNED_BY_OTHER_ORDER,
+            failure=None,
+            artifact_sha256=self.sha,
+            message_fingerprint=self.fp,
+            run_ts=self.RUN_TS,
+            target_tables=("vmadd_address",),
+            link_age_seconds=86100,
+            download_result="downloaded",
+            target_table="vmadd_address",
+            owner_order_id=OTHER_ORDER,
+            review_ack=("a" * 16, "b" * 16),
+        )
+        bare = batch.OrderOutcome(
+            order_id="TRC001",
+            planned_action=batch_plan.PlannedAction.WAIT_FOR_ZIP,
+            status=batch_plan.OrderRunStatus.WAITING_FOR_ZIP,
+            reason=batch_plan.PlanReason.AWAITING_OPERATOR_ZIP,
+            failure=None,
+        )
+
+        self.ledger.record_order_result(self.RUN_ID, outcome)
+        self.ledger.record_order_result(self.RUN_ID, bare)
+
+        self.assertEqual(
+            [
+                (
+                    self.RUN_ID, "TRC001", "failed", "pub_target_owned_by_other_order",
+                    self.sha, self.fp, self.RUN_TS, "a" * 16 + "," + "b" * 16,
+                    "vmadd_address", OTHER_ORDER, 86100, "downloaded",
+                ),
+                (
+                    self.RUN_ID, "TRC001", "waiting_for_zip", "awaiting_operator_zip",
+                    None, None, None, None, None, None, None, None,
+                ),
+            ],
+            self.store.statements("run_orders"),
+        )
+
+    def test_begin_and_finish_record_the_two_batch_runs_rows(self):
+        self.ledger.begin_run(self.RUN_ID)
+        self.ledger.finish_run(
+            self.RUN_ID, "completed_with_failures",
+            {"order_count": 3, "published_count": 1, "failed_count": 1},
+        )
+
+        self.assertEqual(
+            [
+                (self.RUN_ID, "started", None, None, None, None),
+                (self.RUN_ID, "finished", "completed_with_failures", 3, 1, 1),
+            ],
+            self.store.statements("batch_runs"),
+        )
+
+    def test_a_batch_runs_write_failure_is_a_run_failure(self):
+        for setup in (
+            lambda: setattr(self.store, "enter_error", audit.ConnectionFailed()),
+            lambda: self.store.answers.__setitem__(("INSERT", "batch_runs"), None),
+        ):
+            with self.subTest(setup=setup):
+                self.store.enter_error = None
+                self.store.answers.clear()
+                setup()
+                with self.assertRaises(batch_plan.RunFailure) as caught:
+                    self.ledger.begin_run(self.RUN_ID)
+                self.assertIs(ReasonCode.DB_AUDIT_RECORD_FAILED, caught.exception.reason)
+                with self.assertRaises(batch_plan.RunFailure):
+                    self.ledger.finish_run(
+                        self.RUN_ID, "run_failed",
+                        {"order_count": 0, "published_count": 0, "failed_count": 0},
+                    )
+
+    def test_an_order_write_failure_keeps_its_own_code(self):
+        self.store.enter_error = audit.ConnectionFailed()
+        with self.assertRaises(audit.ConnectionFailed):
+            self.ledger.record_intake(self.row, self.acquired)
+        with self.assertRaises(audit.ConnectionFailed):
+            self.ledger.record_order_result(
+                self.RUN_ID,
+                batch.OrderOutcome("TRC001", batch_plan.PlannedAction.NOT_PROCESSED,
+                                   batch_plan.OrderRunStatus.NOT_PROCESSED, None, None),
+            )
 
 
 if __name__ == "__main__":
