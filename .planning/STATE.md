@@ -4,18 +4,18 @@ milestone: v0.2
 milestone_name: Load All Layers
 current_phase: 9 — Batch Orchestrator
 current_phase_name: Batch Orchestrator
-current_plan: 4
+current_plan: 7
 status: executing
-stopped_at: "09-04 Task 3: D-179 operator provisioning checkpoint (Tasks 1-2 committed)"
-last_updated: "2026-11-20T10:59:38.186Z"
-last_activity: 2026-11-20
-last_activity_desc: Completed 09-06 (recognition predicate, symlink-safe cleanup, leftovers walk, disk checks, [batch] config)
-state_head: b4f258b5a8a1b07962bfec90dfee9f19f6dd56fe
+stopped_at: Completed 09-04-PLAN.md
+last_updated: "2026-11-22T22:49:03.192Z"
+last_activity: 2026-11-23
+last_activity_desc: Completed 09-04 (batch_runs/run_orders ledger, advisory lock, ownership preflight; D-179 provisioned by the operator)
+state_head: 12c9dea02eeb3fe5bb11a5afad8c2b8a5f12ea5a
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 29
-  completed_plans: 23
+  completed_plans: 24
   percent: 20
 ---
 
@@ -48,20 +48,20 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 ## Current Position
 
 Phase: 9 (Batch Orchestrator) — EXECUTING
-Current Plan: 4 (09-04, the last Wave 2 plan; it ends with the BLOCKING D-179 operator checkpoint)
+Current Plan: 7 (09-07, Wave 3; Wave 2 is complete)
 Total Plans in Phase: 11
-Status: Paused at the 09-04 D-179 checkpoint (5/11 plans complete: 09-01, 09-02, 09-03, 09-05, 09-06; 09-04 Tasks 1-2 committed, Task 3 awaits the operator)
-Last activity: 2026-11-20 — Completed 09-06 (batch_local: recognise_published (D-160), clean_run_directory (D-167), leftover_run_directories (D-168), download/unpack space checks; [batch] free_space_multiple = 5; 51/51 mutants caught, 1651 tests OK)
+Status: Executing (6/11 plans complete: 09-01 to 09-06; Wave 2 complete)
+Last activity: 2026-11-23 — Completed 09-04 (batch_runs/run_orders DDL and writers, advisory lock, transaction helpers, ledger readers, read-only preflight; D-179 provisioned by the operator as gisuser, both runs exit 0, vmadd_address OID 1620821 unchanged; 113 non-equivalent mutants caught, 1686 tests OK, 0 skipped)
 
-Progress: [█████░░░░░] 5/11 Phase 9 plans; phases 1/5 ([██░░░░░░░░] 20%)
+Progress: [█████░░░░░] 6/11 Phase 9 plans; phases 1/5 ([██░░░░░░░░] 20%)
 
 ## Session
 
-**Last session:** 2026-11-20T10:59:37.057Z
-**Stopped at:** 09-04 Task 3: D-179 operator provisioning checkpoint (Tasks 1-2 committed)
-**Resume file:** .planning/phases/09-batch-orchestrator/09-04-SUMMARY.md
+**Last session:** 2026-11-22T22:49:03.071Z
+**Stopped at:** Completed 09-04-PLAN.md
+**Resume file:** None
 
-Next: operator runs db/provision_vicmap_audit_v2.sql twice as gisuser (D-179), then a continuation executor records it and closes 09-04; then Wave 3 (09-07, 09-08)
+Next: Wave 3 (09-07 show_audit.py and complete batch.json; 09-08 production_runtime wiring)
 
 ## Performance Metrics
 
@@ -124,6 +124,7 @@ Next: operator runs db/provision_vicmap_audit_v2.sql twice as gisuser (D-179), t
 | Phase 09 P03 | 21min | 2 tasks | 8 files |
 | Phase 09 P05 | 22min | 3 tasks | 4 files |
 | Phase 09 P06 | 13min | 3 tasks | 5 files |
+| Phase 09 P04 | 22min | 3 tasks | 5 files |
 
 ## Decisions
 
@@ -237,6 +238,7 @@ Next: operator runs db/provision_vicmap_audit_v2.sql twice as gisuser (D-179), t
 - [Phase 07]: audit.py is the third driver-boundary module; DriverImportPolicyTest allowlist widened in the same commit
 - [Phase 07]: claim_targets fails closed with AuditFailure if a lost race leaves no visible owner; model oracle resets every 20 ops to avoid saturation
 - [Phase 07]: 07-02: suggest_owner conflict lists only the deciding tier's orders as competing; non-conflicts list all other candidate orders
+- [Phase 9]: 09-04 D-179: operator provisioned vicmap_audit batch_runs and run_orders (gisuser, run twice, exit 0); vmadd_address OID 1620821 unchanged; live audit tests 116 OK, 0 skipped
 - [Phase 07]: 07-03 D-126: operator provisioned real vicmap_audit v2 (gisuser, run twice, exit 0); vmadd_address OID 1560522 unchanged; live audit tests unskipped
 - [Phase 07]: 07-04: ownership refusals are PublishFailure subclasses (TargetUnowned, TargetOwnedByOtherOrder), never PromotionFailed; D-92 raiser set unchanged
 - [Phase 07]: 07-04: PROMOTE precheck stays one has_table_privilege statement; order_layers guarded by coalesce over to_regclass (absent table gives false)

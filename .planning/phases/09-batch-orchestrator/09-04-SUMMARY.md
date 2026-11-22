@@ -3,7 +3,7 @@ phase: 09-batch-orchestrator
 plan: 04
 subsystem: audit
 tags: [audit, ddl, d-170, d-176, d-171, d-179, advisory-lock, batch-03, batch-04, ops-01, mutants, checkpoint]
-status: in-progress
+status: complete
 
 requires:
   - phase: 09-batch-orchestrator
@@ -21,7 +21,7 @@ affects: [09-07, 09-08, 09-09, 09-10, 09-11]
 
 actuals:
   tokens: 20100
-  tasks: 2
+  tasks: 3
   commits: 2
 
 plan_head_before: 8297610e3dc2b2f3861961930477d8cb16efd4ac
@@ -129,29 +129,34 @@ coverage:
     requirement: OPS-01
     verification:
       - kind: manual
-        ref: "Task 3 checkpoint, pending operator"
-        status: pending
+        ref: "Task 3: operator ran the script twice as gisuser, both exit 0, every verification value matched"
+        status: pass
+      - kind: integration
+        ref: "Task 3 verify: 'v2 batch tables provisioned ok' (loader, read-only); test_audit, test_audit_provision, test_batch_live 116 OK, 0 skipped"
+        status: pass
     human_judgment: true
-    rationale: "Only the operator may run superuser DDL against the real database (D-126, D-179)"
+    rationale: "Only the operator may run superuser DDL against the real database (D-126, D-179); the operator's run is recorded below"
 
 metrics:
   started: 2026-11-20T10:36:00Z
   paused_at_checkpoint: 2026-11-20T10:58:00Z
+  completed: 2026-11-23
 ---
 
 # Phase 9 Plan 04: Batch Ledger, Advisory Lock and Ownership Preflight Summary
 
-**Two append-only audit tables (`batch_runs` keyed (run_id, phase), `run_orders` keyed (run_id, order_id)) with validated writers. Also: a crash-safe advisory lock on its own autocommit session, transaction helpers, four ledger readers, and a write-free ownership preflight. The work is proven in rolled-back live transactions and is now waiting for the operator to provision the real tables (D-179).**
+**Two append-only audit tables (`batch_runs` keyed (run_id, phase), `run_orders` keyed (run_id, order_id)) with validated writers. Also: a crash-safe advisory lock on its own autocommit session, transaction helpers, four ledger readers, and a write-free ownership preflight. The work is proven in rolled-back live transactions, and the operator provisioned the real tables at the D-179 checkpoint.**
 
 ## Status
 
-Tasks 1 and 2 are done and committed. Task 3, the D-179 operator provisioning, is a `checkpoint:human-action` with `gate="blocking-human"`. The executor stopped there and did not run the superuser script.
+Complete. Tasks 1 and 2 are committed. Task 3, the D-179 operator provisioning (`checkpoint:human-action`, `gate="blocking-human"`), was done by the operator by hand; the executor never ran the superuser script.
 
 ## Performance
 
 - Started: 2026-11-20T10:36Z
 - Paused at the checkpoint: 2026-11-20T10:58Z (about 22 min)
-- Tasks: 2 of 3 (the third is the operator's)
+- Tasks: 3 of 3 (the third was the operator's)
+- Resumed and closed after provisioning: 2026-11-23
 - Files: 1 created, 4 modified
 - Full suite: **1686 tests OK, 0 skipped** (baseline 1651; +35)
 
@@ -168,7 +173,7 @@ Tasks 1 and 2 are done and committed. Task 3, the D-179 operator provisioning, i
 
 1. **Task 1 (tracer): DDL, append-only writers, rolled-back live round trip.** `81b1922` (feat). The tracer gate re-ran the verify end to end and it was green before expansion.
 2. **Task 2: advisory lock, transaction helpers, readers, preflight.** `065b1c5` (feat).
-3. **Task 3: D-179 operator provisioning.** Pending; see below.
+3. **Task 3: D-179 operator provisioning.** No code commit: the operator ran the superuser DDL, recorded below.
 
 ## Measured Mutants
 
@@ -235,22 +240,35 @@ None.
 
 ## D-179 Provisioning
 
-**Pending: the operator runs the script (Task 3, `checkpoint:human-action`, `gate="blocking-human"`).**
-
-State before provisioning (executor, read-only, as `vicmap_loader`, 2026-11-20):
+Date: the operator's run was reported on 2026-11-23, with the resume signal "provisioned".
 
 | Item | Value |
 |------|-------|
-| Plan grant check (first Task 3 verify) | Fails as expected: `AssertionError` listing exactly the 10 `batch_runs`/`run_orders` pairs (SELECT, INSERT, UPDATE, DELETE, TRUNCATE); the six Phase 7 tables pass |
-| `'vicmap.vmadd_address'::regclass::oid` | 1620821 |
-| Server / client | PostgreSQL 17.5 server; `psql` 18.6 from `nix develop path:.` |
-| Test DSN roles (names only) | loader `vicmap_loader`, superuser `gisuser`, both 127.0.0.1:5432, database `vicmap` |
+| Superuser role used | `gisuser` (role name only; no credential recorded) |
+| Script | `db/provision_vicmap_audit_v2.sql`, run with `ON_ERROR_STOP=1 --single-transaction` against database `vicmap` |
+| Run 1 exit code | 0 |
+| Run 2 exit code | 0 (idempotent) |
+| (a) eight `to_regclass` values | `true`: all eight tables exist (orders, messages, artifacts, order_layers, adoptions, outcomes, batch_runs, run_orders) |
+| (b) vicmap_loader INSERT, SELECT | `t` and `t` on all eight |
+| (c) vicmap_loader UPDATE, DELETE, TRUNCATE | `f`, `f` and `f` on all eight |
+| (d) `count(*)` batch_runs | 0 |
+| (e) `count(*)` run_orders | 0 |
+| (f) vicmap_reader USAGE on vicmap_audit | `f` |
+| `'vicmap.vmadd_address'::regclass::oid` before (operator, step 1) | 1620821 |
+| Same OID after (operator, step 5) | 1620821 (unchanged) |
 
-Still to record after the operator's resume: the date, the superuser role used, both exit codes, each verification value, the OID before and after, and the output of both Task 3 verify commands.
+Before provisioning (executor, read-only as `vicmap_loader`, 2026-11-20): the plan's grant check failed as expected. It listed exactly the 10 `batch_runs`/`run_orders` pairs, and the six Phase 7 tables passed. The server is PostgreSQL 17.5 and the client is `psql` 18.6.
+
+Executor checks after the operator's response (all read-only as `vicmap_loader`; no DSN printed):
+
+- Plan grant check (first Task 3 verify): printed `v2 batch tables provisioned ok`, with 40 table/privilege pairs and none wrong.
+- `python -m unittest tests.test_audit tests.test_audit_provision tests.test_batch_live -v`: **Ran 116 tests, OK, 0 skipped**.
+- Full suite `python -m unittest discover -s tests -p 'test_*.py'`: **Ran 1686 tests, OK, 0 skipped**.
+- After the live tests and again after the full suite: `vicmap_audit.batch_runs` 0 rows, `vicmap_audit.run_orders` 0 rows, `vicmap.vmadd_address` OID 1620821.
 
 ## Next Phase Readiness
 
-- Plans 09-07 to 09-11 can import everything listed under `provides`, but nothing can write the real ledger until D-179 is done.
+- Plans 09-07 to 09-11 can import everything listed under `provides`, and the real `batch_runs` and `run_orders` tables now exist with append-only loader grants.
 - OPS-01, BATCH-03 and BATCH-04 are not marked complete; they are marked at phase completion.
 
 ## Self-Check: PASSED
@@ -259,4 +277,5 @@ Still to record after the operator's resume: the date, the superuser role used, 
 - FOUND commits: 81b1922, 065b1c5 (ancestors of HEAD on main)
 - Measured: 2 commits from plan_head_before 8297610 to plan_head_after 065b1c5
 - Task 1 verify: 93 tests OK, 0 skipped. Task 2 verify: 116 tests OK, 0 skipped. Full suite: 1686 OK, 0 skipped.
+- Task 3: grant check `v2 batch tables provisioned ok`; live audit tests 116 OK, 0 skipped; full suite 1686 OK, 0 skipped (2026-11-23)
 - Acceptance greps: batch_runs CREATE 1, run_orders CREATE 1, forbidden words outside comments 0, `def record_run_order(` 1, `def acquire_batch_lock(` 1, `def preflight_ownership(` 1, `pg_try_advisory_lock` 2
