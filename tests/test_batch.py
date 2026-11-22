@@ -13,7 +13,11 @@ import functools
 import hashlib
 import io
 import json
+import select
 import shutil
+import signal
+import subprocess
+import sys
 import tempfile
 import unittest
 from collections import deque
@@ -1308,6 +1312,668 @@ class ProductionRuntimeTracerTest(_ProductionCase):
             ):
                 with self.subTest(forbidden=forbidden):
                     self.assertNotIn(forbidden, text)
+
+
+
+# -- 09-08 Task 2: locks, passwords and preflight ------------------------------
+
+_HOLDER_SCRIPT = (
+    "import sys, time\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "from pathlib import Path\n"
+    "from vicmap_acquire.runlock import acquire_run_lock\n"
+    "lock = acquire_run_lock(Path(sys.argv[2]))\n"
+    "print('held', flush=True)\n"
+    "time.sleep(600)\n"
+)
+
+
+class _Holder:
+    """tests/test_runlock.py's holder: a child process holding the file lock."""
+
+    def __init__(self, run_root: Path) -> None:
+        self.process = subprocess.Popen(
+            [sys.executable, "-c", _HOLDER_SCRIPT, str(PROJECT), str(run_root)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        ready, _, _ = select.select([self.process.stdout], [], [], 30.0)
+        line = self.process.stdout.readline() if ready else ""
+        if line.strip() != "held":
+            self.kill()
+            raise AssertionError(f"the holder never reported held: {line!r}")
+
+    def kill(self) -> None:
+        if self.process.poll() is None:
+            self.process.send_signal(signal.SIGKILL)
+        self.process.wait(timeout=30)
+        for stream in (self.process.stdout, self.process.stderr):
+            if stream is not None:
+                stream.close()
+
+
+def _two_downloadable_orders():
+    # AAA111 was received earlier, so its link expires sooner: first (D-158).
+    return _FakeGraph(
+        [
+            _message("TRC001", TRC001_RECEIVED),
+            _message("AAA111", TRC001_RECEIVED - timedelta(days=1)),
+        ]
+    )
+
+
+class ProductionLockTest(_ProductionCase):
+    """BATCH-03, D-171, D-177: a second run, a held database lock or a lost
+    lock session each stop the batch cleanly before or between orders."""
+
+    def test_a_held_file_lock_stops_the_run_before_the_graph_and_the_database(self):
+        holder = _Holder(self.root / "runs")
+        self.addCleanup(holder.kill)
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+        code, stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        (failure,) = self._lines(stderr)
+        self.assertEqual("batch_lock_held", failure["reason"])
+        self.assertNotIn("order_id", failure)
+        self.assertEqual(0, graph.factory_calls)
+        self.assertEqual([], self.database.calls)  # the database lock never opened
+        self.assertFalse((self.root / "reports").exists())
+        self.assertFalse(self.artifacts.exists())
+        # PROHIB-35: the holder's lock is untouched; it still holds it.
+        with self.assertRaises(runlock.RunLockHeld):
+            runlock.acquire_run_lock(self.root / "runs")
+        self.assertIsNone(holder.process.poll())
+
+    def test_a_held_database_lock_exits_1_and_releases_the_file_lock(self):
+        for error, reason in (
+            (audit.BatchLockHeld(), "batch_lock_held"),
+            (batch_plan.RunFailure(ReasonCode.BATCH_LOCK_HELD), "batch_lock_held"),
+            (audit.ConnectionFailed(), "db_connection_failed"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                self.database = FakeDatabase()
+                self.database.lock_error = error
+                graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+                code, stdout, stderr = self._run_production(graph)
+
+                self.assertEqual(1, code)
+                self.assertEqual("", stdout)
+                (failure,) = self._lines(stderr)
+                self.assertEqual(reason, failure["reason"])
+                self.assertEqual(["lock"], self.database.names())
+                self.assertEqual(0, graph.factory_calls)
+                self.assertTrue(self._lock_is_free())
+                self.assertFalse((self.root / "reports").exists())
+
+    def test_a_lost_database_lock_stops_the_run_between_orders(self):
+        self.database.alive_checks_before_loss = 1
+        graph = _two_downloadable_orders()
+
+        code, stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(1, code)
+        (failure,) = self._lines(stderr)
+        self.assertEqual("batch_lock_lost", failure["reason"])
+        self.assertNotIn("order_id", failure)
+        # AAA111 ran; TRC001 (the order the check stopped) and the rest did not.
+        self.assertEqual(["AAA111"], list(self._results()))
+        self.assertEqual(1, len(self.sessions))
+        self.assertEqual(
+            ["AAA111"], [c[1] for c in self.database.calls if c[0] == "record_intake"]
+        )
+        self.assertFalse((self.artifacts / "Order_TRC001.zip").exists())
+        self.assertEqual(
+            ("finish_run", "run_failed"),
+            [c for c in self.database.calls if c[0] == "finish_run"][-1],
+        )
+        self.assertEqual(("unlock",), self.database.calls[-1])
+        self.assertTrue(self._lock_is_free())
+        self.assertFalse((self.root / "reports").exists())
+
+    def test_a_lock_lost_before_the_first_order_processes_nothing(self):
+        self.database.alive_checks_before_loss = 0
+        graph = _two_downloadable_orders()
+
+        code, stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(1, code)
+        (failure,) = self._lines(stderr)
+        self.assertEqual("batch_lock_lost", failure["reason"])
+        self.assertEqual({}, self._results())
+        self.assertEqual([], self.sessions)
+        self.assertEqual(1, graph.factory_calls)  # the scan only, no re-fetch
+        self.assertEqual(
+            ["lock", "preflight", "begin_run", "finish_run"], self.database.facade_steps()
+        )
+        self.assertEqual(("finish_run", "run_failed"), self.database.calls[-2])
+
+
+class ProductionPreflightTest(_ProductionCase):
+    """D-157, D-177: the preflight runs inside both locks, before the scan."""
+
+    def test_a_dry_run_preflights_as_a_dry_run_and_writes_nothing(self):
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+        code, stdout, stderr = self._run_production(graph, "--dry-run")
+
+        self.assertEqual(0, code, stderr)
+        self.assertEqual([("lock",), ("preflight", True), ("unlock",)], self.database.calls)
+        self.assertEqual([], self.database.ledger.order_results)
+        self.assertEqual([], self.sessions)
+        self.assertEqual(1, graph.factory_calls)
+        self.assertFalse(self.artifacts.exists())
+        self.assertFalse((self.root / "runs" / "TRC001").exists())
+        self.assertEqual("dry_run", self._batch_report()["mode"])
+        self.assertTrue(self._lock_is_free())
+
+    def test_a_real_run_preflights_for_real_before_begin_run(self):
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+        code, _stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(0, code, stderr)
+        self.assertEqual(
+            [("lock",), ("preflight", False)], self.database.calls[:2]
+        )
+        self.assertEqual("begin_run", self.database.calls[2][0])
+
+    def test_a_preflight_failure_exits_1_before_the_scan(self):
+        self.database.preflight_error = batch_plan.RunFailure(ReasonCode.DB_PRIVILEGE_DENIED)
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+        code, stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        (failure,) = self._lines(stderr)
+        self.assertEqual("db_privilege_denied", failure["reason"])
+        self.assertEqual(0, graph.factory_calls)
+        self.assertEqual([("lock",), ("preflight", False), ("unlock",)], self.database.calls)
+        self.assertTrue(self._lock_is_free())
+        self.assertFalse((self.root / "reports").exists())
+
+
+class _FakeLockSession:
+    def __init__(self):
+        self.alive_error: BaseException | None = None
+        self.checks = 0
+        self.closed = 0
+
+    def check_alive(self):
+        self.checks += 1
+        if self.alive_error is not None:
+            raise self.alive_error
+
+    def close(self):
+        self.closed += 1
+
+
+class ProductionDatabaseTest(unittest.TestCase):
+    """Every ProductionDatabase method calls its library function, patched at
+    the module attribute, with the right policy, password and arguments."""
+
+    RUN_TS = "20261118T000000Z"
+    TARGETS = ("vmadd_address", "vmprop_parcel")
+
+    def setUp(self):
+        self.config = read_mailbox.load_database_config(SHIPPED_CONFIG)
+        c = self.config
+        connection = dict(
+            host=c.host, port=c.port, dbname=c.dbname, user=c.user,
+            connect_timeout_seconds=c.connect_timeout_seconds,
+            statement_timeout_seconds=c.statement_timeout_seconds,
+            lock_timeout_seconds=c.lock_timeout_seconds,
+        )
+        self.staging_policy = staging.StagingPolicy(
+            staging_schema=c.staging_schema, publish_schema=c.publish_schema,
+            target_srid=c.target_srid, index_columns=c.index_columns, gt=c.gt,
+            **connection,
+        )
+        self.publish_policy = publish.PublishPolicy(
+            staging_schema=c.staging_schema, publish_schema=c.publish_schema,
+            target_srid=c.target_srid, reader_user=c.reader_user, **connection,
+        )
+        self.audit_policy = audit.AuditPolicy(publish_schema=c.publish_schema, **connection)
+        self.database = batch.ProductionDatabase(
+            staging_policy=self.staging_policy,
+            publish_policy=self.publish_policy,
+            audit_policy=self.audit_policy,
+            loader_password=DB_PASSWORD,
+            reader_password=READER_PASSWORD,
+            fingerprint_hex_chars=16,
+        )
+        self.seen: list[tuple[str, tuple, dict]] = []
+        self.cursor = object()
+
+    # -- helpers ---------------------------------------------------------
+
+    def _recorder(self, name, result=None, error=None):
+        def record(*args, **kwargs):
+            self.seen.append((name, args, kwargs))
+            if error is not None:
+                raise error
+            return result
+
+        return record
+
+    def _transaction(self, name, *, enter_error=None):
+        @contextlib.contextmanager
+        def transaction(*args, **kwargs):
+            self.seen.append((name, args, kwargs))
+            if enter_error is not None:
+                raise enter_error
+            yield self.cursor
+
+        return transaction
+
+    def _patch(self, target, attribute, replacement):
+        patcher = mock.patch.object(target, attribute, replacement)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _names(self):
+        return [name for name, _, _ in self.seen]
+
+    def _discovered(self, tmp: Path):
+        return batch.DiscoveredRun(
+            run_directory=tmp / "runs" / "TRC001" / self.RUN_TS,
+            run_timestamp=self.RUN_TS,
+            manifest=None,
+            manifest_digest="d" * 64,
+            target_tables=self.TARGETS,
+        )
+
+    def _acquired(self, tmp: Path):
+        return batch_plan.AcquiredZip(
+            tmp / "artifacts" / "Order_TRC001.zip", "a" * 64, 10, "f" * 16, "email_download"
+        )
+
+    def _no_write_transaction(self):
+        self._patch(audit, "write_transaction", self._recorder(
+            "write_transaction", error=AssertionError("no write here")
+        ))
+
+    # -- lock ------------------------------------------------------------
+
+    def test_lock_uses_the_production_key_and_closes_its_session(self):
+        session = _FakeLockSession()
+        self._patch(audit, "acquire_batch_lock", self._recorder("acquire_batch_lock", session))
+
+        with self.database.lock() as held:
+            held.check_alive()
+            self.assertEqual((1, 0), (session.checks, session.closed))
+            session.alive_error = audit.BatchLockLost()
+            with self.assertRaises(batch_plan.RunFailure) as caught:
+                held.check_alive()
+            self.assertIs(ReasonCode.BATCH_LOCK_LOST, caught.exception.reason)
+
+        self.assertEqual(1, session.closed)
+        self.assertEqual(
+            [("acquire_batch_lock", (self.audit_policy, DB_PASSWORD), {"key": audit.BATCH_LOCK_KEY})],
+            self.seen,
+        )
+        # The body failing still closes the session.
+        with self.assertRaises(RuntimeError):
+            with self.database.lock():
+                raise RuntimeError("body")
+        self.assertEqual(2, session.closed)
+
+    def test_lock_failures_map_to_run_failures(self):
+        for error, reason in (
+            (audit.BatchLockHeld(), ReasonCode.BATCH_LOCK_HELD),
+            (audit.ConnectionFailed(), ReasonCode.DB_CONNECTION_FAILED),
+        ):
+            with self.subTest(error=type(error).__name__):
+                self._patch(audit, "acquire_batch_lock", self._recorder("acquire", error=error))
+                with self.assertRaises(batch_plan.RunFailure) as caught:
+                    with self.database.lock():
+                        self.fail("the body must not run")
+                self.assertIs(reason, caught.exception.reason)
+
+    # -- preflight -------------------------------------------------------
+
+    def _identity(self):
+        return staging.DatabaseIdentity(
+            host="127.0.0.1", port=5432, dbname="vicmap", role="vicmap_loader",
+            server_version="PostgreSQL 17.5", postgis_version="3.5",
+        )
+
+    def test_a_dry_run_preflight_reads_the_identity_and_probes_nothing(self):
+        self._patch(staging, "read_database_identity", self._recorder("identity", self._identity()))
+        self._patch(staging, "preflight_staging_privileges", self._recorder("probe"))
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            self.database.preflight(True)
+
+        self.assertEqual(
+            [("identity", (self.staging_policy,), {"password": DB_PASSWORD})], self.seen
+        )
+        (event,) = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        self.assertEqual(
+            ("database_identity", "vicmap", "vicmap_loader"),
+            (event["event"], event["dbname"], event["role"]),
+        )
+
+    def test_a_real_preflight_probes_privileges_after_the_identity(self):
+        self._patch(staging, "read_database_identity", self._recorder("identity", self._identity()))
+        self._patch(staging, "preflight_staging_privileges", self._recorder("probe"))
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.database.preflight(False)
+
+        self.assertEqual(
+            [
+                ("identity", (self.staging_policy,), {"password": DB_PASSWORD}),
+                ("probe", (self.staging_policy,), {"password": DB_PASSWORD}),
+            ],
+            self.seen,
+        )
+
+    def test_preflight_failures_keep_their_code_as_a_run_failure(self):
+        for patched, error, reason in (
+            ("read_database_identity", staging.DatabaseConnectionFailed(), ReasonCode.DB_CONNECTION_FAILED),
+            ("read_database_identity", staging.PostgisUnavailable(), ReasonCode.DB_POSTGIS_UNAVAILABLE),
+            ("preflight_staging_privileges", staging.PrivilegeDenied(), ReasonCode.DB_PRIVILEGE_DENIED),
+        ):
+            with self.subTest(error=type(error).__name__):
+                self._patch(staging, "read_database_identity", self._recorder("identity", self._identity()))
+                self._patch(staging, "preflight_staging_privileges", self._recorder("probe"))
+                self._patch(staging, patched, self._recorder(patched, error=error))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(batch_plan.RunFailure) as caught:
+                        self.database.preflight(False)
+                self.assertIs(reason, caught.exception.reason)
+
+    # -- reads -----------------------------------------------------------
+
+    def test_published_reads_the_published_shas_in_a_read_transaction(self):
+        self._no_write_transaction()
+        self._patch(audit, "read_transaction", self._transaction("read_transaction"))
+        self._patch(audit, "read_published_shas", self._recorder("shas", frozenset({"a" * 64})))
+
+        self.assertIs(True, self.database.published("TRC001", "a" * 64))
+        self.assertIs(False, self.database.published("TRC001", "b" * 64))
+        self.assertEqual(
+            [
+                ("read_transaction", (self.audit_policy, DB_PASSWORD), {}),
+                ("shas", (self.cursor,), {"order_id": "TRC001"}),
+            ],
+            self.seen[:2],
+        )
+
+    def test_a_published_read_failure_is_db_audit_read_failed(self):
+        for enter_error, read_error in (
+            (audit.ConnectionFailed(), None),
+            (None, audit.ReadFailed()),
+        ):
+            with self.subTest(enter=enter_error, read=read_error):
+                self._patch(audit, "read_transaction", self._transaction(
+                    "read_transaction", enter_error=enter_error
+                ))
+                self._patch(audit, "read_published_shas", self._recorder(
+                    "shas", frozenset(), error=read_error
+                ))
+                with self.assertRaises(batch_plan.StepFailure) as caught:
+                    self.database.published("TRC001", "a" * 64)
+                self.assertIs(ReasonCode.DB_AUDIT_READ_FAILED, caught.exception.reason)
+
+    def test_classify_passes_the_publish_policy_and_loader_password(self):
+        verdict = object()
+        self._patch(publish, "classify_publication_state", self._recorder("classify", verdict))
+
+        self.assertIs(verdict, self.database.classify(self.RUN_TS, "d" * 64, self.TARGETS))
+        self.assertEqual(
+            [
+                (
+                    "classify",
+                    (self.publish_policy, DB_PASSWORD),
+                    {"run_timestamp": self.RUN_TS, "manifest_digest": "d" * 64,
+                     "target_tables": self.TARGETS},
+                )
+            ],
+            self.seen,
+        )
+
+    def test_owners_reads_every_target_in_one_read_transaction(self):
+        self._no_write_transaction()
+        self._patch(audit, "read_transaction", self._transaction("read_transaction"))
+        owners = {"vmadd_address": "TRC001", "vmprop_parcel": None}
+        self._patch(audit, "read_owner", lambda cursor, *, target_table: (
+            self.seen.append(("read_owner", (cursor,), {"target_table": target_table}))
+            or owners[target_table]
+        ))
+
+        self.assertEqual(owners, self.database.owners(self.TARGETS))
+        self.assertEqual(
+            [
+                ("read_transaction", (self.audit_policy, DB_PASSWORD), {}),
+                ("read_owner", (self.cursor,), {"target_table": "vmadd_address"}),
+                ("read_owner", (self.cursor,), {"target_table": "vmprop_parcel"}),
+            ],
+            self.seen,
+        )
+
+    def test_preflight_ownership_is_read_only_and_keeps_the_refusal(self):
+        self._no_write_transaction()
+        self._patch(audit, "read_transaction", self._transaction("read_transaction"))
+        self._patch(audit, "preflight_ownership", self._recorder("preflight_ownership"))
+
+        self.database.preflight_ownership("TRC001", self.TARGETS)
+
+        self.assertEqual(
+            [
+                ("read_transaction", (self.audit_policy, DB_PASSWORD), {}),
+                (
+                    "preflight_ownership",
+                    (self.cursor,),
+                    {"order_id": "TRC001", "publish_schema": "vicmap",
+                     "target_tables": self.TARGETS},
+                ),
+            ],
+            self.seen,
+        )
+        refusal = audit.OwnershipRefused(
+            decision=audit.OwnershipDecision.OWNED_BY_OTHER_ORDER,
+            target_table="vmadd_address",
+            owner_order_id="OTH001",
+        )
+        self._patch(audit, "preflight_ownership", self._recorder("preflight_ownership", error=refusal))
+        with self.assertRaises(audit.OwnershipRefused) as caught:
+            self.database.preflight_ownership("TRC001", self.TARGETS)
+        self.assertIs(refusal, caught.exception)
+
+    # -- stage, publish and the reader -----------------------------------
+
+    def test_stage_calls_the_shared_stage_function(self):
+        import stage_order
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        self._patch(stage_order, "stage_run_directory", self._recorder("stage", ()))
+
+        self.database.stage(self._discovered(tmp))
+
+        self.assertEqual(
+            [
+                (
+                    "stage",
+                    (tmp / "runs" / "TRC001" / self.RUN_TS,),
+                    {"policy": self.staging_policy, "password": DB_PASSWORD,
+                     "event_sink": batch.render_event},
+                )
+            ],
+            self.seen,
+        )
+        failure = staging.LoadFailed(diagnostics_file="db_load_x.stderr")
+        self._patch(stage_order, "stage_run_directory", self._recorder("stage", error=failure))
+        with self.assertRaises(staging.LoadFailed) as caught:
+            self.database.stage(self._discovered(tmp))
+        self.assertIs(failure, caught.exception)
+
+    def test_publish_calls_the_shared_publish_function_and_renders_its_summary(self):
+        import publish_order
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        summary = {"order_id": "TRC001"}
+        event = object()
+        rendered = []
+        self._patch(publish_order, "publish_run_directory", self._recorder("publish", summary))
+        self._patch(publish, "summary_to_publication_event", self._recorder("to_event", event))
+        self._patch(batch, "render_event", rendered.append)
+
+        self.database.publish("TRC001", self._acquired(tmp), self._discovered(tmp))
+
+        self.assertEqual(
+            [
+                (
+                    "publish",
+                    (tmp / "runs" / "TRC001" / self.RUN_TS,),
+                    {
+                        "order_id": "TRC001",
+                        "artifact_path": tmp / "artifacts" / "Order_TRC001.zip",
+                        "policy": self.publish_policy,
+                        "loader_password": DB_PASSWORD,
+                        "reader_password": READER_PASSWORD,
+                        "fingerprint_hex_chars": 16,
+                        "event_sink": rendered.append,
+                    },
+                ),
+                ("to_event", (summary,), {}),
+            ],
+            self.seen,
+        )
+        self.assertEqual([event], rendered)
+
+    def test_verify_reader_uses_the_reader_login(self):
+        self._patch(publish, "verify_reader_access", self._recorder("verify"))
+
+        self.database.verify_reader(self.TARGETS)
+
+        self.assertEqual(
+            [
+                (
+                    "verify",
+                    (self.publish_policy,),
+                    {"reader_password": READER_PASSWORD, "published_tables": self.TARGETS},
+                )
+            ],
+            self.seen,
+        )
+
+    def test_the_reader_password_reaches_only_publication_and_reader_verification(self):
+        import publish_order
+        import stage_order
+
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp)
+        self._patch(audit, "acquire_batch_lock", self._recorder("acquire_batch_lock", _FakeLockSession()))
+        self._patch(staging, "read_database_identity", self._recorder("identity", self._identity()))
+        self._patch(staging, "preflight_staging_privileges", self._recorder("probe"))
+        self._patch(audit, "read_transaction", self._transaction("read_transaction"))
+        self._patch(audit, "write_transaction", self._transaction("write_transaction"))
+        self._patch(audit, "read_published_shas", self._recorder("shas", frozenset()))
+        self._patch(audit, "read_owner", self._recorder("read_owner", "TRC001"))
+        self._patch(audit, "preflight_ownership", self._recorder("preflight_ownership"))
+        self._patch(audit, "record_batch_run", self._recorder("record_batch_run"))
+        self._patch(publish, "classify_publication_state", self._recorder("classify"))
+        self._patch(stage_order, "stage_run_directory", self._recorder("stage"))
+        self._patch(publish_order, "publish_run_directory", self._recorder("publish", {}))
+        self._patch(publish, "summary_to_publication_event", self._recorder("to_event"))
+        self._patch(batch, "render_event", lambda event: None)
+        self._patch(publish, "verify_reader_access", self._recorder("verify"))
+
+        with self.database.lock() as held:
+            held.check_alive()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.database.preflight(False)
+        self.database.published("TRC001", "a" * 64)
+        self.database.classify(self.RUN_TS, "d" * 64, self.TARGETS)
+        self.database.owners(self.TARGETS)
+        self.database.preflight_ownership("TRC001", self.TARGETS)
+        self.database.stage(self._discovered(tmp))
+        self.database.publish("TRC001", self._acquired(tmp), self._discovered(tmp))
+        self.database.verify_reader(self.TARGETS)
+        self.database.ledger.begin_run("20261118T000000000000Z")
+
+        carrying = {
+            name
+            for name, args, kwargs in self.seen
+            if READER_PASSWORD in args or READER_PASSWORD in kwargs.values()
+        }
+        self.assertEqual({"publish", "verify"}, carrying)
+        loader = {
+            name
+            for name, args, kwargs in self.seen
+            if DB_PASSWORD in args or DB_PASSWORD in kwargs.values()
+        }
+        self.assertEqual(
+            {"acquire_batch_lock", "identity", "probe", "read_transaction",
+             "write_transaction", "classify", "stage", "publish"},
+            loader,
+        )
+
+    def test_the_ledger_is_the_audit_ledger(self):
+        self.assertIsInstance(self.database.ledger, batch.AuditLedger)
+
+    # -- production_runtime builds the real facade -----------------------
+
+    def test_production_runtime_builds_the_real_database_from_the_config(self):
+        built = []
+
+        class Recorder:
+            def __init__(self, **kwargs):
+                built.append(kwargs)
+                self.ledger = object()
+
+        self._patch(batch, "ProductionDatabase", Recorder)
+        runtime = batch.production_runtime(
+            SHIPPED_CONFIG,
+            dict(PRODUCTION_ENVIRON),
+            graph_factory=lambda **_: self.fail("no graph at build time"),
+            clock=lambda: RUN_TIME,
+        )
+
+        self.assertEqual(
+            [
+                {
+                    "staging_policy": self.staging_policy,
+                    "publish_policy": self.publish_policy,
+                    "audit_policy": self.audit_policy,
+                    "loader_password": DB_PASSWORD,
+                    "reader_password": READER_PASSWORD,
+                    "fingerprint_hex_chars": 16,
+                }
+            ],
+            built,
+        )
+        self.assertEqual(16, runtime.fingerprint_hex_chars)
+        self.assertEqual(PROJECT / "reports", runtime.report_root)
+
+    def test_production_runtime_requires_both_passwords_first(self):
+        self._patch(batch, "ProductionDatabase", self._recorder("ProductionDatabase"))
+        for environ in (
+            {},
+            {"VICMAP_DB_PASSWORD": DB_PASSWORD},
+            {"VICMAP_READER_PASSWORD": READER_PASSWORD},
+            {"VICMAP_DB_PASSWORD": "", "VICMAP_READER_PASSWORD": READER_PASSWORD},
+        ):
+            with self.subTest(environ=sorted(environ)):
+                with self.assertRaises(batch.AcquisitionFailure) as caught:
+                    batch.production_runtime(
+                        SHIPPED_CONFIG, environ,
+                        graph_factory=lambda **_: self.fail("no graph"),
+                        clock=lambda: RUN_TIME,
+                    )
+                self.assertEqual("config_invalid", caught.exception.code)
+                self.assertNotIn(DB_PASSWORD, str(caught.exception))
+        self.assertEqual([], self.seen)
 
 
 if __name__ == "__main__":
