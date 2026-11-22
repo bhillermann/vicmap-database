@@ -827,6 +827,169 @@ def read_owned_tables(cursor, *, order_id: str) -> tuple[str, ...]:
 
 
 # ---------------------------------------------------------------------------
+# Read-only inspection (D-173, D-168).
+#
+# ``show_audit.py`` renders these, and the batch report lists the staging
+# leftovers. SELECT only, on the caller's cursor; identifiers are composed with
+# ``sql.Identifier`` and a live table is counted only after ``to_regclass``
+# finds it, so a dropped table is ``None``, never an error.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TableAuditView:
+    """One table an order owns: its live exact row count (``None`` when the
+    table is gone) and its newest publication marker time (``None`` when no
+    marker names it)."""
+
+    target_table: str
+    owner_order_id: str
+    source: str
+    row_count: int | None
+    published_at: datetime | None
+
+
+@dataclass(frozen=True)
+class OrderAuditView:
+    """What the audit records say about one order (D-173)."""
+
+    order_id: str
+    last_run: RunOrderRecord | None
+    last_published: LastPublishedRecord | None
+    tables: tuple[TableAuditView, ...]
+
+
+_OWNED_ROWS_SQL = (
+    "SELECT target_table, source FROM {table} WHERE order_id = %s ORDER BY target_table"
+)
+_REGCLASS_SQL = "SELECT to_regclass(quote_ident(%s) || '.' || quote_ident(%s))"
+_NEWEST_MARKER_SQL = "SELECT max(published_at) FROM {table} WHERE target_table = %s"
+
+
+def _require_order_filter(order_ids) -> tuple[str, ...] | None:
+    if order_ids is None:
+        return None
+    if not isinstance(order_ids, tuple):
+        raise ValueError("order_ids must be a tuple or None")
+    return tuple(sorted({evidence._require_order_id(order) for order in order_ids}))
+
+
+def _audited_order_ids(cursor, run: str | None) -> tuple[str, ...]:
+    if run is None:
+        cursor.execute(
+            sql.SQL("SELECT order_id FROM {table}").format(table=_table(ORDERS_TABLE))
+        )
+    else:
+        cursor.execute(
+            sql.SQL("SELECT DISTINCT order_id FROM {table} WHERE run_id = %s").format(
+                table=_table(RUN_ORDERS_TABLE)
+            ),
+            (run,),
+        )
+    return tuple(sorted({row[0] for row in cursor.fetchall()}))
+
+
+def _table_view(cursor, *, order_id: str, target_table: str, source: str,
+                publish_schema: str) -> TableAuditView:
+    cursor.execute(_REGCLASS_SQL, (publish_schema, target_table))
+    row = cursor.fetchone()
+    row_count = None
+    if row is not None and row[0] is not None:
+        cursor.execute(
+            sql.SQL(_COUNT_SQL).format(
+                relation=sql.Identifier(publish_schema, target_table)
+            )
+        )
+        row_count = cursor.fetchone()[0]
+    cursor.execute(
+        sql.SQL(_NEWEST_MARKER_SQL).format(table=_table(PUBLICATION_TABLE)),
+        (target_table,),
+    )
+    marker = cursor.fetchone()
+    published_at = (
+        None if marker is None or marker[0] is None else marker[0].astimezone(timezone.utc)
+    )
+    return TableAuditView(
+        target_table=target_table,
+        owner_order_id=order_id,
+        source=source,
+        row_count=row_count,
+        published_at=published_at,
+    )
+
+
+def read_order_audit(
+    cursor,
+    *,
+    order_ids: tuple[str, ...] | None,
+    run_id: str | None,
+    publish_schema: str,
+) -> tuple[OrderAuditView, ...]:
+    """The audit view of each order, sorted by order ID (D-173).
+
+    With no order filter it covers every order in ``orders``, or, with
+    ``run_id``, every order that run recorded. With ``run_id`` the last run is
+    that run's row for the order (``None`` if it has none); without, it is the
+    order's newest ``run_orders`` row. The last published delivery comes from
+    ``read_last_published``. Each owned table's row count is an exact count of
+    the live table in ``publish_schema``. Read only."""
+
+    orders = _require_order_filter(order_ids)
+    run = _optional(run_id, _require_run_id)
+    schema = staging._identifier(publish_schema)
+    if orders is None:
+        orders = _audited_order_ids(cursor, run)
+
+    views = []
+    for order in orders:
+        runs = read_run_orders(cursor, order_id=order, run_id=run)
+        last_run = runs[-1] if runs else None
+        last_published = read_last_published(cursor, order_id=order)
+        cursor.execute(
+            sql.SQL(_OWNED_ROWS_SQL).format(table=_order_layers_table()), (order,)
+        )
+        owned = sorted(cursor.fetchall())
+        tables = tuple(
+            _table_view(
+                cursor,
+                order_id=order,
+                target_table=target,
+                source=source,
+                publish_schema=schema,
+            )
+            for target, source in owned
+        )
+        views.append(
+            OrderAuditView(
+                order_id=order,
+                last_run=last_run,
+                last_published=last_published,
+                tables=tables,
+            )
+        )
+    return tuple(views)
+
+
+# Ordinary tables with a target-table-shaped name only: any other name could
+# not pass the report's validator, so it is never returned.
+_STAGING_TABLES_SQL = (
+    "SELECT c.relname, pg_total_relation_size(c.oid) "
+    "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = %s AND c.relkind = 'r' "
+    "AND c.relname ~ '^[a-z][a-z0-9_]{0,62}$'"
+)
+
+
+def read_staging_tables(cursor, *, staging_schema: str) -> tuple[tuple[str, int], ...]:
+    """Every ordinary table left in the staging schema with its total size in
+    bytes, sorted by name (D-168). Read only; nothing is dropped."""
+
+    schema = staging._identifier(staging_schema)
+    cursor.execute(_STAGING_TABLES_SQL, (schema,))
+    return tuple(sorted((row[0], int(row[1])) for row in cursor.fetchall()))
+
+
+# ---------------------------------------------------------------------------
 # Adoption of legacy tables (D-118, D-120, D-121, D-122).
 #
 # A table that was published before ownership existed is live but unowned. The
