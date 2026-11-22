@@ -4,18 +4,18 @@ milestone: v0.2
 milestone_name: Load All Layers
 current_phase: 9 — Batch Orchestrator
 current_phase_name: Batch Orchestrator
-current_plan: 8
+current_plan: 9
 status: executing
-stopped_at: Completed 09-07-PLAN.md
-last_updated: "2026-11-22T23:14:46.994Z"
+stopped_at: Completed 09-08-PLAN.md
+last_updated: "2026-11-22T23:46:13.309Z"
 last_activity: 2026-11-23
-last_activity_desc: Completed 09-07 (show_audit.py read-only inspection CLI; complete batch.json with collisions, stale-action filter, drop folder, leftovers, D-169 note)
-state_head: 15e231dbb7b6cf1050bb81433b962a60e6b471d2
+last_activity_desc: Completed 09-08 (production_runtime, BatchDatabase facade, ProductionDatabase and AuditLedger; run_baseline.py runs the locked, audited batch when no runtime is injected)
+state_head: c26c4e2c03314b89a8273d63c3074ea30371669b
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 29
-  completed_plans: 25
+  completed_plans: 26
   percent: 20
 ---
 
@@ -48,20 +48,20 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 ## Current Position
 
 Phase: 9 (Batch Orchestrator) — EXECUTING
-Current Plan: 8 (09-08, Wave 3; 09-07 is complete)
+Current Plan: 9 (09-09, Wave 4; 09-08 is complete)
 Total Plans in Phase: 11
-Status: Executing (7/11 plans complete: 09-01 to 09-07; Wave 2 complete)
-Last activity: 2026-11-23 — Completed 09-07 (show_audit.py: one read-only repeatable-read transaction as the loader, closed audit_order_shown/audit_table_shown lines; read_order_audit and read_staging_tables; batch.json collisions, filtered operator actions, drop_folder, leftovers, download, review_ack, database_free_space not_checked; 84 non-equivalent mutants caught, 2 equivalent; 1727 tests OK, 0 skipped)
+Status: Executing (8/11 plans complete: 09-01 to 09-08; Wave 3 complete)
+Last activity: 2026-11-23 — Completed 09-08 (production_runtime wires both locks, the AuditLedger, the re-verified download, both disk checks, discovery, the read-only ownership preflight, staging and publication through the CLIs' shared functions, recognition and cleanup behind one BatchDatabase facade; run_baseline.py builds it when no factory is injected; 29 of 30 mutants caught, 1 equivalent; 1778 tests OK, 0 skipped)
 
-Progress: [██████░░░░] 7/11 Phase 9 plans; phases 1/5 ([██░░░░░░░░] 20%)
+Progress: [███████░░░] 8/11 Phase 9 plans; phases 1/5 ([██░░░░░░░░] 20%)
 
 ## Session
 
-**Last session:** 2026-11-22T23:14:46.866Z
-**Stopped at:** Completed 09-07-PLAN.md
+**Last session:** 2026-11-22T23:46:13.182Z
+**Stopped at:** Completed 09-08-PLAN.md
 **Resume file:** None
 
-Next: 09-08 (production_runtime wiring; completes Wave 3)
+Next: 09-09 (drop folder, --accept-review, production dry-run checks and the report's audit-sourced fields)
 
 ## Performance Metrics
 
@@ -126,6 +126,7 @@ Next: 09-08 (production_runtime wiring; completes Wave 3)
 | Phase 09 P06 | 13min | 3 tasks | 5 files |
 | Phase 09 P04 | 22min | 3 tasks | 5 files |
 | Phase 09 P07 | 45min | 2 tasks | 5 files |
+| Phase 09 P08 | 35min | 3 tasks | 4 files |
 
 ## Decisions
 
@@ -275,6 +276,9 @@ Next: 09-08 (production_runtime wiring; completes Wave 3)
 - [Phase 9]: 09-07: show_audit's sha prefix and origin come from the last published delivery; run_orders carries no origin
 - [Phase 9]: 09-07: The newer-unauthenticated review action is dropped only when every flagged message of the order is acknowledged (matches apply_acknowledgements)
 - [Phase 9]: 09-07: Stale-action filters apply in batch mode only; collision rows are appended in every mode
+- [Phase 9]: 09-08: production_runtime checks both database passwords before loading any config, so a missing one is config_invalid before any lock, graph call or report
+- [Phase 9]: 09-08: every database call of the batch goes through one BatchDatabase facade (ProductionDatabase for real), so the whole runtime runs offline against a fake with the real lock, download, discovery and cleanup
+- [Phase 9]: 09-08: AuditLedger accepts a repeat artifacts insert only when read_artifact_order names this order; another order or an unreadable row refuses with batch_artifact_order_conflict and rolls back
 
 ### Pending Todos
 
