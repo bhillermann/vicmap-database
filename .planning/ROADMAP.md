@@ -132,7 +132,7 @@ Plans:
   4. Before an order starts, insufficient free disk space (against a configured multiple of its archive size) skips the order with a recorded reason; after an order publishes successfully, its extracted run directory is removed while the checksummed zip and provenance are retained
   5. Operator can inspect durable Postgres audit records for messages, orders, artifacts, layers, and load outcomes after a run, and re-running the batch skips any order whose (order ID, artifact SHA-256) is already published while retrying orders that previously failed or were awaiting a zip
 
-**Plans**: 6/11 plans executed
+**Plans**: 7/11 plans executed
 
 Plans:
 **Wave 1**
@@ -146,7 +146,7 @@ Plans:
 - [x] 09-06-PLAN.md — Recognition predicate (D-160), symlink-safe cleanup, leftovers walk, disk checks, shipped `[batch] free_space_multiple = 5`
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 09-07-PLAN.md — `show_audit.py` (D-173) and the complete batch.json (collisions, filtered actions, drop folder, leftovers, D-169 note)
+- [x] 09-07-PLAN.md — `show_audit.py` (D-173) and the complete batch.json (collisions, filtered actions, drop folder, leftovers, D-169 note)
 - [ ] 09-08-PLAN.md — `production_runtime`: both locks, audit ledger, real steps wired; the batch runs for real
 
 **Wave 4** *(blocked on Wave 3 completion)*

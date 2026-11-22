@@ -4,18 +4,18 @@ milestone: v0.2
 milestone_name: Load All Layers
 current_phase: 9 — Batch Orchestrator
 current_phase_name: Batch Orchestrator
-current_plan: 7
+current_plan: 8
 status: executing
-stopped_at: Completed 09-04-PLAN.md
-last_updated: "2026-11-22T22:49:03.192Z"
+stopped_at: Completed 09-07-PLAN.md
+last_updated: "2026-11-22T23:14:46.994Z"
 last_activity: 2026-11-23
-last_activity_desc: Completed 09-04 (batch_runs/run_orders ledger, advisory lock, ownership preflight; D-179 provisioned by the operator)
-state_head: 12c9dea02eeb3fe5bb11a5afad8c2b8a5f12ea5a
+last_activity_desc: Completed 09-07 (show_audit.py read-only inspection CLI; complete batch.json with collisions, stale-action filter, drop folder, leftovers, D-169 note)
+state_head: 15e231dbb7b6cf1050bb81433b962a60e6b471d2
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 29
-  completed_plans: 24
+  completed_plans: 25
   percent: 20
 ---
 
@@ -48,20 +48,20 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 ## Current Position
 
 Phase: 9 (Batch Orchestrator) — EXECUTING
-Current Plan: 7 (09-07, Wave 3; Wave 2 is complete)
+Current Plan: 8 (09-08, Wave 3; 09-07 is complete)
 Total Plans in Phase: 11
-Status: Executing (6/11 plans complete: 09-01 to 09-06; Wave 2 complete)
-Last activity: 2026-11-23 — Completed 09-04 (batch_runs/run_orders DDL and writers, advisory lock, transaction helpers, ledger readers, read-only preflight; D-179 provisioned by the operator as gisuser, both runs exit 0, vmadd_address OID 1620821 unchanged; 113 non-equivalent mutants caught, 1686 tests OK, 0 skipped)
+Status: Executing (7/11 plans complete: 09-01 to 09-07; Wave 2 complete)
+Last activity: 2026-11-23 — Completed 09-07 (show_audit.py: one read-only repeatable-read transaction as the loader, closed audit_order_shown/audit_table_shown lines; read_order_audit and read_staging_tables; batch.json collisions, filtered operator actions, drop_folder, leftovers, download, review_ack, database_free_space not_checked; 84 non-equivalent mutants caught, 2 equivalent; 1727 tests OK, 0 skipped)
 
-Progress: [█████░░░░░] 6/11 Phase 9 plans; phases 1/5 ([██░░░░░░░░] 20%)
+Progress: [██████░░░░] 7/11 Phase 9 plans; phases 1/5 ([██░░░░░░░░] 20%)
 
 ## Session
 
-**Last session:** 2026-11-22T22:49:03.071Z
-**Stopped at:** Completed 09-04-PLAN.md
+**Last session:** 2026-11-22T23:14:46.866Z
+**Stopped at:** Completed 09-07-PLAN.md
 **Resume file:** None
 
-Next: Wave 3 (09-07 show_audit.py and complete batch.json; 09-08 production_runtime wiring)
+Next: 09-08 (production_runtime wiring; completes Wave 3)
 
 ## Performance Metrics
 
@@ -125,6 +125,7 @@ Next: Wave 3 (09-07 show_audit.py and complete batch.json; 09-08 production_runt
 | Phase 09 P05 | 22min | 3 tasks | 4 files |
 | Phase 09 P06 | 13min | 3 tasks | 5 files |
 | Phase 09 P04 | 22min | 3 tasks | 5 files |
+| Phase 09 P07 | 45min | 2 tasks | 5 files |
 
 ## Decisions
 
@@ -271,6 +272,9 @@ Next: Wave 3 (09-07 show_audit.py and complete batch.json; 09-08 production_runt
 - [Phase 9]: 09-04: acquire_batch_lock uses its own autocommit session, keepalives 30/10/3, pg_try_advisory_lock(int,int) on BATCH_LOCK_KEY (0x564D4150 'VMAP', 1)
 - [Phase 9]: 09-04: preflight_ownership reuses _STATE_SQL and decide_ownership, never inserts; claim_targets stays the authority
 - [Phase 9]: 09-04: read_last_published picks newest outcome by outcome_id and joins publication markers through order_layers
+- [Phase 9]: 09-07: show_audit's sha prefix and origin come from the last published delivery; run_orders carries no origin
+- [Phase 9]: 09-07: The newer-unauthenticated review action is dropped only when every flagged message of the order is acknowledged (matches apply_acknowledgements)
+- [Phase 9]: 09-07: Stale-action filters apply in batch mode only; collision rows are appended in every mode
 
 ### Pending Todos
 
