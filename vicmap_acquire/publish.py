@@ -191,6 +191,14 @@ class ReaderVerification:
     tables_discovered: tuple[str, ...]
     spatial_query_row_count: int
     write_denied: bool
+    # 09-11 Rule 1 (D-174 run 1): the published table the GiST query ran
+    # against -- the first one, in published order, with a ``geom`` geometry
+    # column -- or ``None`` when no published table is spatial. In that case
+    # no spatial query runs, a plain ``LIMIT 10`` read of
+    # ``published_tables[0]`` is the read proof, and
+    # ``spatial_query_row_count`` is recorded as 0 (the count stays an int,
+    # so summary.json and the publication_summary event keep their shape).
+    spatial_query_table: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1260,6 +1268,31 @@ def _connect_as_reader(policy: PublishPolicy, reader_password: str) -> "psycopg.
     return connection
 
 
+# 09-11 Rule 1: the reader login's own catalogue view of which published
+# tables carry the ``geom`` geometry column the GiST query reads.
+# information_schema.columns lists only columns the connected role holds a
+# privilege on, so this is the reader's view, not the loader's.
+_GEOMETRY_TABLES_SQL = (
+    "SELECT table_name FROM information_schema.columns "
+    "WHERE table_schema = %s AND column_name = 'geom' "
+    "AND udt_name = 'geometry' AND table_name = ANY(%s)"
+)
+
+
+def _spatial_probe_target(
+    published_tables: tuple[str, ...], geometry_tables
+) -> str | None:
+    """The first table in ``published_tables`` order that is in
+    ``geometry_tables``, or ``None``. The catalogue's own row order never
+    decides the probe (09-11 Rule 1)."""
+
+    spatial = frozenset(geometry_tables)
+    for table in published_tables:
+        if table in spatial:
+            return table
+    return None
+
+
 def verify_reader_access(
     policy: PublishPolicy,
     *,
@@ -1275,9 +1308,12 @@ def verify_reader_access(
     fails closed before any connection is attempted -- ``ReaderRoleUnavailable``
     and ``ReaderVerificationFailed`` respectively -- exposing no secret
     (must-have). ``published_tables[0]`` (this run's promoted target) is the
-    representative table both the spatial query and the write-denial attempt
-    run against. The reader connection is always rolled back and closed
-    before this function returns or raises, so no state is ever left behind.
+    representative table the write-denial attempt runs against. The spatial
+    query runs against the first published table with a ``geom`` geometry
+    column; with none, a plain read of ``published_tables[0]`` is the read
+    proof and the spatial count is 0 (09-11 Rule 1). The reader connection
+    is always rolled back and closed before this function returns or raises,
+    so no state is ever left behind.
 
     Discovery uses ``information_schema.tables``, which only lists objects
     the connected role holds at least one privilege on -- so the query
@@ -1319,19 +1355,46 @@ def verify_reader_access(
                 )
                 tables_discovered = tuple(row[0] for row in cursor.fetchall())
 
-                # Pattern 4/Pitfall 3: Victoria's real WGS84 extent, ST_Transform-ed
-                # into target_srid at query time -- never EPSG:7899's own
-                # advertised projected-meters "bounds" (the projection's full
-                # mathematical domain, not Victoria's actual footprint).
+                # 09-11 Rule 1 (D-174 run 1): a non-spatial table has no
+                # ``geom`` column, so the GiST query runs against the first
+                # published table that has one, never blindly against
+                # ``published_tables[0]``.
                 cursor.execute(
-                    sql.SQL(
-                        "SELECT gid FROM {table} WHERE geom && "
-                        "ST_Transform(ST_MakeEnvelope(140.96, -39.2, 150.04, -33.98, 4326), %s) "
-                        "LIMIT 10"
-                    ).format(table=sql.Identifier(policy.publish_schema, target)),
-                    (policy.target_srid,),
+                    _GEOMETRY_TABLES_SQL,
+                    (policy.publish_schema, list(published_tables)),
                 )
-                spatial_query_row_count = len(cursor.fetchall())
+                spatial_target = _spatial_probe_target(
+                    published_tables, (row[0] for row in cursor.fetchall())
+                )
+
+                if spatial_target is not None:
+                    # Pattern 4/Pitfall 3: Victoria's real WGS84 extent,
+                    # ST_Transform-ed into target_srid at query time -- never
+                    # EPSG:7899's own advertised projected-meters "bounds" (the
+                    # projection's full mathematical domain, not Victoria's
+                    # actual footprint).
+                    cursor.execute(
+                        sql.SQL(
+                            "SELECT gid FROM {table} WHERE geom && "
+                            "ST_Transform(ST_MakeEnvelope(140.96, -39.2, 150.04, -33.98, 4326), %s) "
+                            "LIMIT 10"
+                        ).format(
+                            table=sql.Identifier(policy.publish_schema, spatial_target)
+                        ),
+                        (policy.target_srid,),
+                    )
+                    spatial_query_row_count = len(cursor.fetchall())
+                else:
+                    # No published table is spatial: a real row read of the
+                    # representative table is the read proof, and the spatial
+                    # count is recorded as 0.
+                    cursor.execute(
+                        sql.SQL("SELECT * FROM {table} LIMIT 10").format(
+                            table=sql.Identifier(policy.publish_schema, target)
+                        )
+                    )
+                    cursor.fetchall()
+                    spatial_query_row_count = 0
         except Exception:
             raise ReaderVerificationFailed() from None
 
@@ -1373,6 +1436,7 @@ def verify_reader_access(
         tables_discovered=tables_discovered,
         spatial_query_row_count=spatial_query_row_count,
         write_denied=write_denied,
+        spatial_query_table=spatial_target,
     )
 
 
