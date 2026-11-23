@@ -732,5 +732,166 @@ class RecoveryTracerTest(_FaultCase):
         self.assertTrue(self.lock_is_free())
 
 
+# ======================================================================
+# Task 2: the three crash windows (OPS-02, D-160, RESEARCH Pattern 11)
+# ======================================================================
+
+
+class CrashWindowTest(_FaultCase):
+    """A crash between intake and the last ledger row is recovered by the
+    next run, and a committed promotion is never reloaded (PROHIB-33).
+
+    Each window is two runs over the same root, inbox and ledger: the crash
+    run is interrupted by a KeyboardInterrupt raised inside one facade call
+    (the call's transaction never commits), and the recovery run is a plain
+    re-run."""
+
+    def setUp(self):
+        super().setUp()
+        self.graph = _FakeGraph([_message("BBB222", DOWNLOADABLE_RECEIVED)])
+
+    def _crash(self, call: str) -> Path:
+        """Run 1, interrupted in ``call`` for BBB222; returns its run folder."""
+
+        self.database.faults[(call, "BBB222")] = KeyboardInterrupt()
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_cli(self.graph, at=FIRST)
+        run_id = report_directory_name(FIRST)
+        self.assertEqual(["interrupted"], self.database.ledger.finishes(run_id))
+        self.assertEqual({}, self.database.ledger.rows(run_id))
+        self.assertEqual(("unlock",), self.database.calls[-1])
+        self.assertTrue(self.lock_is_free())
+        self.assertFalse((self.root / "reports").exists())
+        # The intake rows were committed before the crash; the zip, its
+        # sidecar and the run folder are all still there.
+        sha = _sha256(_order_zip("BBB222"))
+        self.assertEqual({sha: "BBB222"}, self.database.ledger.artifacts)
+        self.assertEqual(_order_zip("BBB222"), self.zip_path("BBB222").read_bytes())
+        self.assertTrue(self.sidecar_path("BBB222").is_file())
+        (run_directory,) = self.run_directories("BBB222")
+        return run_directory
+
+    def _recover(self):
+        self.mark = len(self.database.calls)
+        self.graph_before = self.graph.factory_calls
+        self.requests_before = self.requests_made()
+        code, _stdout, stderr = self.run_cli(self.graph, at=SECOND)
+        self.assertEqual(0, code, stderr)
+        self.assertEqual("", stderr)
+        self.assertEqual(self.expected_exit(SECOND), code)
+        self.assertEqual(["completed"], self.database.ledger.finishes(report_directory_name(SECOND)))
+        return self.rows(SECOND)["BBB222"]
+
+    def _no_work_in_recovery(self):
+        self.assertEqual(1, self.graph.factory_calls - self.graph_before)
+        self.assertEqual(0, self.requests_made() - self.requests_before)
+        names = self.database.names(self.mark)
+        for name in STEP_CALLS:
+            self.assertNotIn(name, names)
+
+    def test_window_a_interrupt_after_intake_retries_from_the_zip_on_disk(self):
+        crashed = self._crash("stage")
+
+        # Nothing was published: no outcome, no committed promotion.
+        self.assertEqual([], self.database.ledger.published_outcomes("BBB222"))
+        self.assertEqual({}, self.database.committed)
+        self.assertNotIn("publish", self.database.names())
+        self.assertFalse(_keep_list_only(crashed))
+
+        outcome = self._recover()
+
+        self.assertEqual(
+            (PlannedAction.USE_ZIP_ON_DISK, OrderRunStatus.PUBLISHED, None),
+            (outcome.planned_action, outcome.status, outcome.reason),
+        )
+        # The zip on disk, not a new download; the scan only.
+        self.assertEqual(1, self.graph.factory_calls - self.graph_before)
+        self.assertEqual(0, self.requests_made() - self.requests_before)
+        self.assertIn(("classify", crashed.name), [c[:2] for c in self.database.calls[self.mark:]])
+        self.assertEqual(["BBB222"], self.database.order_calls("stage", self.mark))
+        self.assertEqual(["BBB222"], self.database.order_calls("publish", self.mark))
+        self.assertNotEqual(crashed.name, outcome.run_ts)
+        self.assertEqual(
+            [(_sha256(_order_zip("BBB222")), outcome.run_ts, "published")],
+            self.database.ledger.published_outcomes("BBB222"),
+        )
+        # Kept until the order's success: run 1's folder is still whole.
+        self.assertFalse(_keep_list_only(crashed))
+        self.assertTrue(_keep_list_only(self.runs / "BBB222" / outcome.run_ts))
+        self.assertTrue(self.zip_path("BBB222").is_file())
+        self.assertTrue(self.sidecar_path("BBB222").is_file())
+
+    def test_window_b_committed_promotion_is_recognised_without_a_reload(self):
+        crashed = self._crash("record_published")
+
+        # The promotion committed; the outcome row did not.
+        self.assertEqual(["BBB222"], [order for order, _ in self.database.committed.values()])
+        self.assertEqual([], self.database.ledger.published_outcomes("BBB222"))
+        self.assertEqual(["BBB222"], self.database.order_calls("record_published"))
+        self.assertFalse(_keep_list_only(crashed))  # cleanup never ran
+        before = self.runs_snapshot()
+        targets = tuple(
+            layer["target_table"]
+            for layer in json.loads((crashed / "manifest.json").read_text("utf-8"))["layers"]
+        )
+
+        outcome = self._recover()
+
+        # D-160 generalised: the REAL recognise_published over run 1's REAL
+        # run folder proved the publication; nothing was loaded again.
+        self.assertEqual(
+            (
+                PlannedAction.RECOGNISE_PUBLISHED,
+                OrderRunStatus.RECOGNISED,
+                batch_plan.PlanReason.PUBLISHED_BY_EARLIER_RUN,
+            ),
+            (outcome.planned_action, outcome.status, outcome.reason),
+        )
+        self.assertEqual((crashed.name, targets), (outcome.run_ts, outcome.target_tables))
+        calls = self.database.calls[self.mark:]
+        self.assertIn(("classify", crashed.name), [c[:2] for c in calls])
+        self.assertIn(("owners", targets), calls)
+        self.assertIn(("verify_reader", targets), calls)
+        self.assertEqual(["BBB222"], self.database.order_calls("record_recognised", self.mark))
+        self._no_work_in_recovery()
+        self.assertEqual(before, self.runs_snapshot())  # no discovery, no cleanup
+        self.assertEqual(
+            [(_sha256(_order_zip("BBB222")), crashed.name, "recognised")],
+            self.database.ledger.published_outcomes("BBB222"),
+        )
+        self.assertTrue(self.zip_path("BBB222").is_file())
+        self.assertTrue(self.sidecar_path("BBB222").is_file())
+        built = self.batch_report(SECOND)
+        self.assertEqual("recognised", self.report_row(built, "BBB222")["load_status"])
+
+    def test_window_c_outcome_written_but_run_orders_row_lost_is_skipped(self):
+        crashed = self._crash("record_order_result")
+
+        # The order published and was cleaned; only its run_orders row is missing.
+        self.assertEqual(
+            [(_sha256(_order_zip("BBB222")), crashed.name, "published")],
+            self.database.ledger.published_outcomes("BBB222"),
+        )
+        self.assertTrue(_keep_list_only(crashed))
+        before = self.runs_snapshot()
+
+        outcome = self._recover()
+
+        self.assertEqual(
+            (
+                PlannedAction.SKIP_ALREADY_PUBLISHED,
+                OrderRunStatus.SKIPPED_PUBLISHED,
+                batch_plan.PlanReason.ALREADY_PUBLISHED,
+            ),
+            (outcome.planned_action, outcome.status, outcome.reason),
+        )
+        self._no_work_in_recovery()
+        self.assertNotIn("classify", self.database.names(self.mark))
+        self.assertNotIn("verify_reader", self.database.names(self.mark))
+        self.assertEqual(before, self.runs_snapshot())
+        self.assertEqual(1, len(self.database.ledger.published_outcomes("BBB222")))
+        self.assertTrue(self.zip_path("BBB222").is_file())
+
+
 if __name__ == "__main__":
     unittest.main()
