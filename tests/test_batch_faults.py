@@ -30,7 +30,6 @@ import hashlib
 import io
 import json
 import os
-import shutil
 import tempfile
 import unittest
 import zipfile
@@ -51,7 +50,7 @@ from vicmap_acquire import (
     batch_local,
     batch_plan,
     download,
-    extraction,
+    evidence,
     manifest,
     naming,
     publish,
@@ -891,6 +890,586 @@ class CrashWindowTest(_FaultCase):
         self.assertEqual(before, self.runs_snapshot())
         self.assertEqual(1, len(self.database.ledger.published_outcomes("BBB222")))
         self.assertTrue(self.zip_path("BBB222").is_file())
+
+
+# ======================================================================
+# Task 3: the per-order fault matrix and run-level faults
+# (BATCH-02, BATCH-07, D-164, PROHIB-42)
+# ======================================================================
+
+FAULTED = "AAA111"
+HEALTHY = "TRC001"
+FAULTED_GRAPH_ID = f"graph-id-{FAULTED}"
+STAGING_TABLE = "vmadd_address_20261118t000000z"
+
+
+def _leaky() -> RuntimeError:
+    """An unexpected error whose text carries every canary: none of it may
+    reach any output (RPT-03)."""
+
+    return RuntimeError(
+        f"boom {tempfile.gettempdir()} https://{HOST}/x {FAULTED_GRAPH_ID} {DB_PASSWORD}"
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _Row:
+    """One injection point and what the faulted order must end as.
+
+    ``run_dir`` is "none" (no run folder exists), "full" (a run folder was
+    kept whole) or "any" (discovery's own cleanup decides; only cleanup by
+    the batch is ruled out). ``committed`` says the promotion committed
+    before the fault; ``recorded`` that the order has a run_orders row.
+    """
+
+    name: str
+    status: str
+    reason: str
+    arrange: Callable[["FaultMatrixTest", contextlib.ExitStack, _FakeGraph], None]
+    zip_kept: bool = True
+    sidecar_kept: bool | None = None
+    run_dir: str = "none"
+    target_table: bool = False
+    owner: str | None = None
+    staging_table: str | None = None
+    committed: bool = False
+    recorded: bool = True
+
+
+def _refetch(value):
+    def arrange(case, stack, graph):
+        graph.refetch[FAULTED_GRAPH_ID] = value
+
+    return arrange
+
+
+def _refetch_error(error_factory):
+    # Factory call 1 is the scan; call 2 is the faulted order's re-fetch.
+    def arrange(case, stack, graph):
+        graph.factory_errors[2] = error_factory()
+
+    return arrange
+
+
+def _db(call, value_factory):
+    def arrange(case, stack, graph):
+        case.database.faults[(call, FAULTED)] = value_factory()
+
+    return arrange
+
+
+def _download(fault):
+    def arrange(case, stack, graph):
+        case.download_faults[FAULTED] = fault
+
+    return arrange
+
+
+def _payload(data_factory):
+    def arrange(case, stack, graph):
+        case.payloads[FAULTED] = data_factory()
+        case.expected_zip = case.payloads[FAULTED]
+
+    return arrange
+
+
+def _first_call(module, attribute, behaviour):
+    """The first call of ``module.attribute`` (the faulted order's, as it
+    runs first) gets ``behaviour``; later calls run the real function."""
+
+    def arrange(case, stack, graph):
+        real = getattr(module, attribute)
+        seen = []
+
+        def replacement(*args, **kwargs):
+            seen.append(args)
+            if len(seen) == 1:
+                return behaviour()
+            return real(*args, **kwargs)
+
+        stack.enter_context(mock.patch.object(module, attribute, replacement))
+
+    return arrange
+
+
+def _raise(error_factory):
+    def behaviour():
+        raise error_factory()
+
+    return behaviour
+
+
+def _discovery_fails(error_factory):
+    def arrange(case, stack, graph):
+        real = discover_order.run_discovery
+
+        def run_discovery(config, *, event_sink):
+            if config.order_id == FAULTED:
+                raise error_factory()
+            return real(config, event_sink=event_sink)
+
+        stack.enter_context(mock.patch.object(discover_order, "run_discovery", run_discovery))
+
+    return arrange
+
+
+def _link_refused(name):
+    def arrange(case, stack, graph):
+        real = os.link
+
+        def link(source, destination, *args, **kwargs):
+            if Path(destination).name == name:
+                raise PermissionError(13, "Permission denied", str(destination))
+            return real(source, destination, *args, **kwargs)
+
+        stack.enter_context(mock.patch.object(os, "link", link))
+
+    return arrange
+
+
+def _archive_fails(case, stack, graph):
+    # An older delivery's pair is on disk, so the download must archive it.
+    older = _order_zip("AAA111-older")
+    case.artifacts.mkdir(exist_ok=True)
+    path = case.zip_path(FAULTED)
+    path.write_bytes(older)
+    download.write_provenance_sidecar(
+        path,
+        order_id=FAULTED,
+        message_fingerprint=_fingerprint(f"{FAULTED_GRAPH_ID}-older"),
+        sha256=_sha256(older),
+        byte_count=len(older),
+    )
+    case.expected_zip = older
+    case.expected_sidecar = case.sidecar_path(FAULTED).read_bytes()
+    real = batch_download.archive_existing_pair
+
+    def archive_existing_pair(artifacts_dir, order_id, at):
+        if order_id == FAULTED:
+            raise download.ArtifactWriteFailed()
+        return real(artifacts_dir, order_id, at)
+
+    stack.enter_context(
+        mock.patch.object(batch_download, "archive_existing_pair", archive_existing_pair)
+    )
+
+
+def _zip_owned_by_another_order(case, stack, graph):
+    case.database.ledger.artifacts[_sha256(_order_zip(FAULTED))] = OTHER_ORDER
+
+
+def _cleanup_fails(error_factory):
+    def arrange(case, stack, graph):
+        real = batch_local.clean_run_directory
+
+        def clean_run_directory(run_root, order_id, run_timestamp):
+            if order_id == FAULTED:
+                raise error_factory()
+            return real(run_root, order_id, run_timestamp)
+
+        stack.enter_context(
+            mock.patch.object(batch_local, "clean_run_directory", clean_run_directory)
+        )
+
+    return arrange
+
+
+def _refusal(decision, owner):
+    return lambda: lambda targets: audit.OwnershipRefused(
+        decision=decision, target_table=targets[0], owner_order_id=owner
+    )
+
+
+def _with_staging_table(error_factory):
+    def build():
+        error = error_factory()
+        error.staging_table = STAGING_TABLE
+        return error
+
+    return build
+
+
+def _status_404(url):
+    return _FakeResponse(b"", status_code=404)
+
+
+def _timeout(url):
+    raise requests.Timeout("timed out")
+
+
+def _too_large(url):
+    return _FakeResponse(_order_zip(FAULTED), length=str(10737418240 + 1))
+
+
+def _short_write(url):
+    payload = _order_zip(FAULTED)
+    return _FakeResponse(payload, length=str(len(payload) + 10))
+
+
+def _transport_breaks(url):
+    raise _leaky()
+
+
+_SIDECAR_NAME = f"Order_{FAULTED}{download.PROVENANCE_SIDECAR_SUFFIX}"
+
+FAULT_MATRIX = (
+    # -- the re-fetch and re-verification of the selected ready mail --
+    _Row("refetch_graph_auth_failed", "failed", "graph_auth_failed",
+         _refetch_error(GraphAuthenticationFailed), zip_kept=False),
+    _Row("refetch_mailbox_access_failed", "failed", "mailbox_access_failed",
+         _refetch_error(MailboxAccessFailed), zip_kept=False),
+    _Row("refetch_graph_scan_failed", "failed", "graph_scan_failed",
+         _refetch(GraphScanFailed()), zip_kept=False),
+    _Row("refetch_empty_mime", "failed", "graph_scan_failed",
+         _refetch(b""), zip_kept=False),
+    _Row("refetch_origin_unauthenticated", "failed", "origin_unauthenticated",
+         _refetch(_ready_mime(FAULTED, _link_body(_url(FAULTED)), AUTH_RESULTS_DKIM_FAIL)),
+         zip_kept=False),
+    _Row("refetch_zero_links", "failed", "candidate_ambiguous",
+         _refetch(_ready_mime(FAULTED, "Your order is ready.\n")), zip_kept=False),
+    _Row("refetch_two_links", "failed", "candidate_ambiguous",
+         _refetch(_ready_mime(FAULTED, _link_body(_url(FAULTED), _url(FAULTED, "other")))),
+         zip_kept=False),
+    _Row("refetch_link_names_another_order", "failed", "order_id_mismatch",
+         _refetch(_ready_mime(FAULTED, _link_body(_url("ZZZ999")))), zip_kept=False),
+    _Row("refetch_link_off_allowlist", "failed", "download_url_rejected",
+         _refetch(_ready_mime(FAULTED, _link_body(_url(FAULTED, host="evil.example.com")))),
+         zip_kept=False),
+    _Row("refetch_unexpected_error", "failed", "internal_failure",
+         _refetch_error(_leaky), zip_kept=False),
+    # -- D-166 check 1 and the older pair's archive --
+    _Row("download_space_insufficient", "skipped_disk_space",
+         "batch_insufficient_space_for_download",
+         _first_call(batch_local, "download_space_ok", lambda: False), zip_kept=False),
+    _Row("older_pair_archive_fails", "failed", "artifact_write_failed", _archive_fails),
+    # -- the download and its sidecar --
+    _Row("download_404", "failed", "download_expired_or_missing",
+         _download(_status_404), zip_kept=False),
+    _Row("download_timeout", "failed", "download_timeout",
+         _download(_timeout), zip_kept=False),
+    _Row("download_too_large", "failed", "download_too_large",
+         _download(_too_large), zip_kept=False),
+    _Row("download_short_write", "failed", "download_http_failed",
+         _download(_short_write), zip_kept=False),
+    _Row("download_link_refused", "failed", "artifact_write_failed",
+         _link_refused(f"Order_{FAULTED}.zip"), zip_kept=False),
+    _Row("download_transport_unexpected_error", "failed", "internal_failure",
+         _download(_transport_breaks), zip_kept=False),
+    _Row("sidecar_write_fails", "failed", "artifact_write_failed",
+         _link_refused(_SIDECAR_NAME), sidecar_kept=False),
+    # -- the intake rows --
+    _Row("intake_insert_fails", "failed", "db_audit_record_failed",
+         _db("record_intake", audit.RecordFailed)),
+    _Row("intake_unexpected_error", "failed", "internal_failure",
+         _db("record_intake", _leaky)),
+    _Row("zip_owned_by_another_order", "failed", "batch_artifact_order_conflict",
+         _zip_owned_by_another_order),
+    # -- D-166 check 2 --
+    _Row("unpack_space_insufficient", "skipped_disk_space",
+         "batch_insufficient_space_for_unpack",
+         _first_call(batch_local, "unpack_space_ok", lambda: False)),
+    _Row("unpack_check_unexpected_error", "failed", "internal_failure",
+         _first_call(batch_local, "unpack_space_ok", _raise(_leaky))),
+    # -- discovery (real archives where one can be built) --
+    _Row("discovery_traversal", "failed", "archive_traversal_rejected",
+         _payload(lambda: _crafted_zip([("../evil.txt", b"x")])), run_dir="any"),
+    _Row("discovery_ceiling", "failed", "archive_ceiling_exceeded",
+         _payload(lambda: _crafted_zip([(f"m{i}.txt", b"") for i in range(4097)])),
+         run_dir="any"),
+    _Row("discovery_unreadable", "failed", "archive_unreadable",
+         _payload(lambda: b"this is not a zip archive"), run_dir="any"),
+    _Row("discovery_delivery_empty", "failed", "delivery_empty",
+         _payload(lambda: _crafted_zip([("readme.txt", b"no layers here")])), run_dir="any"),
+    _Row("discovery_table_name_collision", "failed", "table_name_collision",
+         _discovery_fails(naming.TableNameCollision), run_dir="any"),
+    _Row("discovery_manifest_write", "failed", "manifest_write_failed",
+         _discovery_fails(manifest.ManifestWriteFailed), run_dir="any"),
+    _Row("discovery_unexpected_error", "failed", "internal_failure",
+         _discovery_fails(_leaky), run_dir="any"),
+    # -- the read-only ownership preflight (BATCH-04) --
+    _Row("ownership_owned_by_other_order", "failed", "pub_target_owned_by_other_order",
+         _db("preflight_ownership", _refusal(audit.OwnershipDecision.OWNED_BY_OTHER_ORDER, OTHER_ORDER)),
+         run_dir="full", target_table=True, owner=OTHER_ORDER),
+    _Row("ownership_unowned_live", "failed", "pub_target_unowned",
+         _db("preflight_ownership", _refusal(audit.OwnershipDecision.UNOWNED_LIVE, None)),
+         run_dir="full", target_table=True),
+    _Row("ownership_not_a_table", "failed", "pub_target_not_a_table",
+         _db("preflight_ownership", _refusal(audit.OwnershipDecision.LIVE_NOT_A_TABLE, None)),
+         run_dir="full", target_table=True),
+    _Row("ownership_unexpected_error", "failed", "internal_failure",
+         _db("preflight_ownership", _leaky), run_dir="full"),
+    # -- staging --
+    _Row("stage_load_failed", "failed", "db_load_failed",
+         _db("stage", _with_staging_table(
+             lambda: staging.LoadFailed(diagnostics_file="db_load_staged_layer.stderr"))),
+         run_dir="full", staging_table=STAGING_TABLE),
+    _Row("stage_row_count_mismatch", "failed", "db_row_count_mismatch",
+         _db("stage", _with_staging_table(staging.RowCountMismatch)),
+         run_dir="full", staging_table=STAGING_TABLE),
+    _Row("stage_unexpected_error", "failed", "internal_failure",
+         _db("stage", _leaky), run_dir="full"),
+    # -- publication, before its commit --
+    _Row("publish_promotion_failed", "failed", "pub_promotion_failed",
+         _db("publish", publish.PromotionFailed), run_dir="full"),
+    _Row("publish_ambiguous", "failed", "pub_generation_ambiguous",
+         _db("publish", publish.PublicationAmbiguous), run_dir="full"),
+    _Row("publish_superseded", "failed", "pub_generation_superseded",
+         _db("publish", publish.PublicationSuperseded), run_dir="full"),
+    _Row("publish_guard_owned_by_other_order", "failed", "pub_target_owned_by_other_order",
+         _db("publish", lambda: lambda targets: publish.TargetOwnedByOtherOrder(
+             target_table=targets[0], owner_order_id=OTHER_ORDER)),
+         run_dir="full", target_table=True, owner=OTHER_ORDER),
+    _Row("publish_unexpected_error", "failed", "internal_failure",
+         _db("publish", _leaky), run_dir="full"),
+    # -- after the commit: the summary and the reader proof --
+    _Row("publish_summary_failed", "failed", "pub_summary_failed",
+         _db("publish_after_commit", publish.PublicationSummaryFailed),
+         run_dir="full", committed=True),
+    _Row("reader_role_unavailable", "failed", "reader_role_unavailable",
+         _db("publish_after_commit", publish.ReaderRoleUnavailable),
+         run_dir="full", committed=True),
+    _Row("reader_verification_failed", "failed", "reader_verification_failed",
+         _db("publish_after_commit", publish.ReaderVerificationFailed),
+         run_dir="full", committed=True),
+    _Row("reader_write_not_denied", "failed", "reader_write_not_denied",
+         _db("publish_after_commit", publish.ReaderWriteNotDenied),
+         run_dir="full", committed=True),
+    # -- the outcome row, cleanup and the run_orders row --
+    _Row("outcome_insert_fails", "failed", "db_audit_record_failed",
+         _db("record_published", audit.RecordFailed), run_dir="full", committed=True),
+    _Row("outcome_unexpected_error", "failed", "internal_failure",
+         _db("record_published", _leaky), run_dir="full", committed=True),
+    _Row("cleanup_refused", "published", "batch_cleanup_failed",
+         _cleanup_fails(batch_local.CleanupRefused), run_dir="full", committed=True),
+    _Row("cleanup_unexpected_error", "published", "batch_cleanup_failed",
+         _cleanup_fails(_leaky), run_dir="full", committed=True),
+    _Row("run_orders_insert_fails", "published", "db_audit_record_failed",
+         _db("record_order_result", audit.RecordFailed),
+         run_dir="keep", committed=True, recorded=False),
+)
+
+
+class FaultMatrixTest(_FaultCase):
+    """BATCH-02, BATCH-07, D-164: every injection point is one closed outcome
+    for the faulted order, the next order still publishes, the exit code is
+    ``batch_plan.exit_code`` of the recorded statuses, the faulted order's
+    files stay, and no output carries a canary."""
+
+    def _inbox(self):
+        # FAULTED's link was received earlier, so it expires sooner and runs
+        # first (D-158); HEALTHY runs after it.
+        return _FakeGraph(
+            [
+                _message(HEALTHY, DOWNLOADABLE_RECEIVED),
+                _message(FAULTED, DOWNLOADABLE_RECEIVED - timedelta(days=1)),
+            ]
+        )
+
+    def test_the_matrix_has_at_least_forty_distinct_injection_points(self):
+        names = [row.name for row in FAULT_MATRIX]
+        self.assertGreaterEqual(len(names), 40)
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_every_injection_point(self):
+        for row in FAULT_MATRIX:
+            with self.subTest(row=row.name):
+                self.fresh()
+                self.expected_zip = _order_zip(FAULTED)
+                self.expected_sidecar = None
+                graph = self._inbox()
+                with contextlib.ExitStack() as stack:
+                    row.arrange(self, stack, graph)
+                    code, stdout, stderr = self.run_cli(graph)
+                self._check(row, code, stdout, stderr)
+
+    def _check(self, row: _Row, code: int, stdout: str, stderr: str) -> None:
+        rows = self.rows()
+        db = self.database
+
+        # The next order still finished, untouched by the fault.
+        healthy = rows[HEALTHY]
+        self.assertEqual(OrderRunStatus.PUBLISHED, healthy.status)
+        self.assertIsNone(healthy.reason)
+        self.assertTrue(_keep_list_only(self.runs / HEALTHY / healthy.run_ts))
+
+        # Exactly one failure line, the faulted order's, with its reason.
+        (line,) = self.lines(stderr)
+        self.assertEqual((row.reason, FAULTED), (line["reason"], line["order_id"]))
+        if row.target_table:
+            (call,) = [c for c in db.calls if c[0] == "preflight_ownership" and c[1] == FAULTED]
+            self.assertEqual(call[2][0], line["target_table"])
+        else:
+            self.assertNotIn("target_table", line)
+        self.assertEqual(row.owner, line.get("owner_order_id"))
+        self.assertEqual(row.staging_table, line.get("staging_table"))
+
+        # The run_orders row and the exit code (D-164).
+        expected = batch_plan.exit_code([outcome.status for outcome in rows.values()])
+        if row.recorded:
+            outcome = rows[FAULTED]
+            self.assertEqual(
+                (row.status, row.reason),
+                (outcome.status.value, None if outcome.reason is None else outcome.reason.value),
+            )
+            self.assertEqual(PlannedAction.DOWNLOAD, outcome.planned_action)
+            # The outcome names the archive only once its intake committed.
+            sha = _sha256(self.expected_zip)
+            intake_committed = db.ledger.artifacts.get(sha) == FAULTED
+            self.assertEqual(sha if intake_committed else None, outcome.artifact_sha256)
+            self.assertEqual(line.get("target_table"), outcome.target_table)
+            self.assertEqual(row.owner, outcome.owner_order_id)
+            self.assertEqual(expected, code)
+            self.assertEqual(0 if row.status == "published" else 1, code)
+        else:
+            # The order published but its row could not be written: the
+            # failure line stands and the run exits 1 (forced, D-164).
+            self.assertNotIn(FAULTED, rows)
+            self.assertEqual(0, expected)
+            self.assertEqual(1, code)
+        run_id = report_directory_name(RUN_TIME)
+        self.assertEqual(
+            ["completed_with_failures" if code else "completed"], db.ledger.finishes(run_id)
+        )
+
+        # stdout and batch.json say the same.
+        recorded = {
+            event["order_id"]: (event["status"], event.get("reason"))
+            for event in self.lines(stdout)
+            if event["event"] == "batch_order_recorded"
+        }
+        self.assertEqual(("published", None), recorded[HEALTHY])
+        status = row.status if row.recorded else "published"
+        reason = row.reason if row.recorded else None
+        self.assertEqual((status, reason), recorded[FAULTED])
+        built = self.batch_report()
+        entry = self.report_row(built, FAULTED)
+        self.assertEqual(
+            (status, reason or evidence.NOT_APPLICABLE), (entry["load_status"], entry["reason"])
+        )
+
+        # The faulted order's files stay (D-25, D-166).
+        if row.zip_kept:
+            self.assertEqual(self.expected_zip, self.zip_path(FAULTED).read_bytes())
+        else:
+            self.assertFalse(self.zip_path(FAULTED).exists())
+        sidecar_kept = row.zip_kept if row.sidecar_kept is None else row.sidecar_kept
+        self.assertEqual(sidecar_kept, self.sidecar_path(FAULTED).is_file())
+        if self.expected_sidecar is not None:
+            self.assertEqual(self.expected_sidecar, self.sidecar_path(FAULTED).read_bytes())
+        directories = self.run_directories(FAULTED)
+        if row.run_dir == "none":
+            self.assertEqual([], directories)
+        elif row.run_dir == "full":
+            (directory,) = directories
+            self.assertFalse(_keep_list_only(directory))
+        elif row.run_dir == "keep":
+            (directory,) = directories
+            self.assertTrue(_keep_list_only(directory))
+
+        # Whether the promotion committed, and that nothing else did.
+        committed_orders = sorted(order for order, _ in db.committed.values())
+        self.assertEqual(
+            sorted([HEALTHY, FAULTED] if row.committed else [HEALTHY]), committed_orders
+        )
+        published = [o for o, *_ in db.ledger.outcomes]
+        self.assertEqual(
+            sorted([HEALTHY, FAULTED] if row.status == "published" else [HEALTHY]),
+            sorted(published),
+        )
+
+
+# -- run-level faults: the run stops before any order --------------------
+
+
+def _hold_file_lock(case, graph):
+    held = runlock.acquire_run_lock(case.runs)
+    case.addCleanup(held.close)
+    case.lock_held = True
+
+
+def _db_lock_held(case, graph):
+    case.database.faults[("lock", None)] = audit.BatchLockHeld()
+
+
+def _lock_dir_unwritable(case, graph):
+    case.runs.mkdir()
+    os.chmod(case.runs, 0o500)
+    case.addCleanup(os.chmod, case.runs, 0o700)
+    case.lock_held = True  # nobody can take it, ours or not
+
+
+def _config_invalid(case, graph):
+    case.config_path.write_text("[inventory\nnot toml", "utf-8")
+
+
+def _password_missing(case, graph):
+    del case.environ["VICMAP_READER_PASSWORD"]
+
+
+def _scan_fails(case, graph):
+    graph.scan_error = GraphScanFailed()
+
+
+def _begin_run_fails(case, graph):
+    case.database.faults[("begin_run", None)] = batch_plan.RunFailure(
+        ReasonCode.DB_AUDIT_RECORD_FAILED
+    )
+
+
+# (name, reason, arrange, extra argv, begin_run recorded)
+RUN_LEVEL_FAULTS = (
+    ("file_lock_held", "batch_lock_held", _hold_file_lock, (), False),
+    ("database_lock_held", "batch_lock_held", _db_lock_held, (), False),
+    ("lock_directory_unwritable", "batch_lock_unavailable", _lock_dir_unwritable, (), False),
+    ("config_invalid", "config_invalid", _config_invalid, (), False),
+    ("reader_password_missing", "config_invalid", _password_missing, (), False),
+    ("begin_run_write_fails", "db_audit_record_failed", _begin_run_fails, (), False),
+    ("scan_fails", "graph_scan_failed", _scan_fails, (), True),
+    ("acknowledgement_unmatched", "batch_review_ack_unmatched", lambda c, g: None,
+     ("--accept-review", "ZZZ999:0123456789abcdef"), True),
+)
+
+
+class RunLevelFaultTest(_FaultCase):
+    """A fault that stops the whole run exits 1 with one failure line before
+    any order, and once begin_run is recorded its finish is ``run_failed``."""
+
+    def test_every_run_level_fault(self):
+        for name, reason, arrange, extra, began in RUN_LEVEL_FAULTS:
+            with self.subTest(fault=name):
+                self.fresh()
+                self.lock_held = False
+                graph = _FakeGraph(
+                    [
+                        _message(HEALTHY, DOWNLOADABLE_RECEIVED),
+                        _message(FAULTED, DOWNLOADABLE_RECEIVED - timedelta(days=1)),
+                    ]
+                )
+                arrange(self, graph)
+
+                code, stdout, stderr = self.run_cli(graph, *extra)
+
+                self.assertEqual(1, code)
+                (line,) = self.lines(stderr)
+                self.assertEqual(reason, line["reason"])
+                self.assertNotIn("order_id", line)
+                self.assertEqual(
+                    [],
+                    [e for e in self.lines(stdout) if e["event"].startswith("batch_order")],
+                )
+                self.assertEqual([], self.database.ledger.run_orders)
+                for step in STEP_CALLS:
+                    self.assertNotIn(step, self.database.names())
+                self.assertLessEqual(graph.factory_calls, 1)  # never a re-fetch
+                self.assertEqual([], self.sessions)
+                self.assertFalse(self.artifacts.exists())
+                self.assertFalse((self.root / "reports").exists())
+                run_id = report_directory_name(RUN_TIME)
+                self.assertEqual(
+                    ["run_failed"] if began else [], self.database.ledger.finishes(run_id)
+                )
+                if not self.lock_held:
+                    self.assertTrue(self.lock_is_free())
 
 
 if __name__ == "__main__":
