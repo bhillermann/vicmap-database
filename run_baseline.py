@@ -8,7 +8,9 @@ Two modes behind one command:
   downloads an artifact and never touches a database (INV-06).
 - Without the flag it is the batch (Phase 9, D-98): ``--dry-run`` reports
   each order's planned action and changes nothing; ``--order <ID>``
-  (repeatable) limits a real run to the named orders. The batch library,
+  (repeatable) limits a real run to the named orders; ``--accept-review
+  ORDER:FP`` (repeatable) clears one order's needs-review hold for exactly
+  that flagged message, for this run only (D-156). The batch library,
   ``vicmap_acquire.batch``, is imported lazily inside ``main`` and only on
   this path, so the inventory-only process still loads no download,
   database or process code. The runtime is ``batch.production_runtime``
@@ -148,6 +150,18 @@ def _render_failure_safely(event: SafeFailure) -> None:
 
 
 _ORDER_ID = re.compile(_ORDER_ID_PATTERN)
+_ACCEPT_REVIEW = re.compile(r"[A-Z0-9]{6}:[0-9a-f]{8,64}")
+
+
+def _accept_review(value: str) -> tuple[str, str]:
+    """``ORDER:FP`` for ``--accept-review`` (D-156); the value is never echoed."""
+
+    if not isinstance(value, str) or _ACCEPT_REVIEW.fullmatch(value) is None:
+        raise argparse.ArgumentTypeError(
+            "must be a six-character order ID, a colon and a lowercase hex message fingerprint"
+        )
+    order_id, fingerprint = value.split(":")
+    return order_id, fingerprint
 
 
 def main(
@@ -178,12 +192,24 @@ def main(
         metavar="ORDER_ID",
         help="Batch: process only this order (repeatable); never bypasses eligibility.",
     )
+    parser.add_argument(
+        "--accept-review",
+        action="append",
+        type=_accept_review,
+        metavar="ORDER:FP",
+        help=(
+            "Batch: clear this order's needs-review hold for exactly this flagged "
+            "message fingerprint, for this run only (repeatable)."
+        ),
+    )
     args = parser.parse_args(argv)
     for order_id in args.order or ():
         if _ORDER_ID.fullmatch(order_id) is None:
             parser.error("--order must be a six-character order ID")
-    if args.inventory_only and (args.dry_run or args.order):
-        parser.error("--inventory-only cannot be combined with --dry-run or --order")
+    if args.inventory_only and (args.dry_run or args.order or args.accept_review):
+        parser.error(
+            "--inventory-only cannot be combined with --dry-run, --order or --accept-review"
+        )
 
     if not args.inventory_only:
         # Lazy: only the batch path loads the batch library (INV-06).
@@ -212,7 +238,9 @@ def main(
         return batch.run_batch(
             runtime,
             batch.BatchOptions(
-                dry_run=args.dry_run, order_filter=tuple(args.order or ())
+                dry_run=args.dry_run,
+                order_filter=tuple(args.order or ()),
+                acknowledgements=tuple(args.accept_review or ()),
             ),
             clock=clock,
         )

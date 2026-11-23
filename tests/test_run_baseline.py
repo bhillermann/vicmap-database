@@ -1217,6 +1217,96 @@ class BatchCliFlagTest(_CliCase):
         self.assertIn("vicmap_acquire.batch", _imported_modules(Path(run_baseline.__file__)))
 
 
+class AcceptReviewFlagTest(_CliCase):
+    """09-09, D-156: ``--accept-review ORDER:FP`` is strictly shaped; a bad
+    value is argparse's usage error (exit 2) before any runtime is built,
+    and the value is never echoed."""
+
+    def _usage_error(self, argv):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        built = []
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as caught:
+                run_baseline.main(
+                    ["--config", str(self.config_path), *argv],
+                    graph_factory=_raising_factory,
+                    clock=lambda: RUN_TIME,
+                    environ={},
+                    batch_runtime_factory=lambda *a, **k: built.append(a),
+                )
+        self.assertEqual("", stdout.getvalue())
+        self.assertEqual([], built)
+        return caught.exception.code, stderr.getvalue()
+
+    def test_a_malformed_value_exits_2_without_echoing_it(self):
+        for value in (
+            "HLD001",
+            "hld001:0123456789abcdef",
+            "HLD001:XYZ0123456789abc",
+            "HLD001:0123456789ABCDEF",
+            "HLD001:0123456",
+            "HLD001:" + "a" * 65,
+            "HLD0011:0123456789abcdef",
+            "HLD001:0123456789abcdef:00",
+            "HLD001 :0123456789abcdef",
+            "",
+        ):
+            with self.subTest(value=value):
+                code, stderr = self._usage_error(["--accept-review", value])
+                self.assertEqual(2, code)
+                if value:
+                    self.assertNotIn(value, stderr)
+        self.assertEqual([], self._report_dirs())
+
+    def test_it_cannot_be_combined_with_inventory_only(self):
+        code, _stderr = self._usage_error(
+            ["--inventory-only", "--accept-review", "HLD001:0123456789abcdef"]
+        )
+        self.assertEqual(2, code)
+        self.assertEqual([], self._report_dirs())
+
+    def test_well_shaped_values_reach_the_batch_options_in_order(self):
+        seen = []
+
+        def factory(*_args, **_kwargs):
+            return "runtime"
+
+        def run_batch(runtime, options, *, clock):
+            seen.append(options)
+            return 0
+
+        from vicmap_acquire import batch
+
+        with mock.patch.object(batch, "run_batch", side_effect=run_batch):
+            code = run_baseline.main(
+                [
+                    "--config",
+                    str(self.config_path),
+                    "--accept-review",
+                    "HLD001:0123456789abcdef",
+                    "--accept-review",
+                    "AB12CD:" + "f" * 64,
+                    "--accept-review",
+                    "HLD001:01234567",
+                ],
+                graph_factory=_raising_factory,
+                clock=lambda: RUN_TIME,
+                environ={},
+                batch_runtime_factory=factory,
+            )
+        self.assertEqual(0, code)
+        (options,) = seen
+        self.assertEqual(
+            (
+                ("HLD001", "0123456789abcdef"),
+                ("AB12CD", "f" * 64),
+                ("HLD001", "01234567"),
+            ),
+            options.acknowledgements,
+        )
+        self.assertFalse(options.dry_run)
+
+
 class ProductionCliTest(_CliCase):
     """09-08: without --inventory-only and without an injected factory the CLI
     builds ``batch.production_runtime``. Both database passwords are required

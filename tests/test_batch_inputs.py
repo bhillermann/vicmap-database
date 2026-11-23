@@ -800,5 +800,320 @@ class DropFolderRuleOracleTest(unittest.TestCase):
         self.assertTrue(ours.run_failed)
 
 
+# ======================================================================
+# Task 2: --accept-review (D-156) and the production dry run (D-157, D-177)
+# ======================================================================
+
+HELD_GRAPH_ID = "graph-id-HLD001"
+NEWER_GRAPH_ID = "graph-id-HLD001-newer"
+OTHER_NEWER_GRAPH_ID = "graph-id-HLD002-newer"
+
+
+def _held_inbox():
+    """HLD001 and HLD002 are downloadable, each with a newer unauthenticated
+    ready mail whose link differs from the trusted one (IN-01)."""
+
+    return _FakeGraph(
+        [
+            _message("HLD001", DOWNLOADABLE_RECEIVED, graph_id=HELD_GRAPH_ID),
+            _message(
+                "HLD001",
+                DOWNLOADABLE_RECEIVED + timedelta(hours=1),
+                graph_id=NEWER_GRAPH_ID,
+                auth=AUTH_RESULTS_DKIM_FAIL,
+                url=_url("HLD001", folder="test/forged"),
+            ),
+            _message("HLD002", DOWNLOADABLE_RECEIVED, graph_id="graph-id-HLD002"),
+            _message(
+                "HLD002",
+                DOWNLOADABLE_RECEIVED + timedelta(hours=1),
+                graph_id=OTHER_NEWER_GRAPH_ID,
+                auth=AUTH_RESULTS_DKIM_FAIL,
+            ),
+        ]
+    )
+
+
+class AcceptReviewTest(_InputsCase):
+    """D-156, PROHIB-36: the exact-message acknowledgement clears one hold."""
+
+    def test_a_hold_clears_in_the_next_run_given_its_exact_fingerprint(self):
+        graph = _held_inbox()
+        flagged = _fingerprint(NEWER_GRAPH_ID)
+
+        # Run 1: held, with the review action in the report.
+        code, stdout, stderr = self.run_cli(graph)
+        self.assertEqual(0, code, stderr)
+        held = self.results()["HLD001"]
+        self.assertEqual(
+            (batch_plan.OrderRunStatus.HELD_FOR_REVIEW, batch_plan.PlanReason.NEEDS_REVIEW_NEWER_UNAUTHENTICATED),
+            (held.status, held.reason),
+        )
+        self.assertEqual((), held.review_ack)
+        first = self.batch_report()
+        review = [
+            (a["order_id"], a["action"])
+            for a in first["operator_actions"]
+            if a["action"] == "review_newer_unauthenticated_message"
+        ]
+        self.assertEqual(
+            [
+                ("HLD001", "review_newer_unauthenticated_message"),
+                ("HLD002", "review_newer_unauthenticated_message"),
+            ],
+            sorted(review),
+        )
+        self.assertEqual([], self.row(first, "HLD001")["review_ack"])
+        self.assertEqual([], self.sessions)
+
+        # Run 2, one minute later, acknowledging HLD001's flagged message.
+        later = RUN_TIME + timedelta(minutes=1)
+        self.clock = lambda: later
+        self.database = FakeDatabase()
+        code, stdout, stderr = self.run_cli(graph, "--accept-review", f"HLD001:{flagged}")
+
+        self.assertEqual(0, code, stderr)
+        outcome = self.results()["HLD001"]
+        self.assertEqual(
+            (batch_plan.PlannedAction.DOWNLOAD, batch_plan.OrderRunStatus.PUBLISHED),
+            (outcome.planned_action, outcome.status),
+        )
+        # The run_orders row carries the acknowledgement.
+        self.assertEqual((flagged,), outcome.review_ack)
+        # PROHIB-36: the trusted message is still the selected one; the
+        # unauthenticated link was never used.
+        self.assertEqual(_fingerprint(HELD_GRAPH_ID), outcome.message_fingerprint)
+        (session,) = self.sessions
+        self.assertEqual([_url("HLD001")], session.urls)
+        # HLD002 was not acknowledged: still held, no review_ack.
+        self.assertEqual(batch_plan.OrderRunStatus.HELD_FOR_REVIEW, self.results()["HLD002"].status)
+        self.assertEqual((), self.results()["HLD002"].review_ack)
+
+        second = self.batch_report(later)
+        self.assertEqual([flagged], self.row(second, "HLD001")["review_ack"])
+        self.assertEqual("published", self.row(second, "HLD001")["load_status"])
+        review = [
+            a["order_id"]
+            for a in second["operator_actions"]
+            if a["action"] == "review_newer_unauthenticated_message"
+        ]
+        self.assertEqual(["HLD002"], review)
+        # The acknowledged note stays visible in both reports (original scan).
+        notes = [n["note"] for n in self.row(second, "HLD001")["notes"]]
+        self.assertIn("newer_unauthenticated_message", notes)
+        inventory = json.loads((self.report_dir(later) / "inventory.json").read_text("utf-8"))
+        (inventory_row,) = [r for r in inventory["orders"] if r["order_id"] == "HLD001"]
+        self.assertIn("newer_unauthenticated_message", [n["note"] for n in inventory_row["notes"]])
+
+    def test_an_acknowledgement_is_recorded_in_a_dry_run_entry_too(self):
+        graph = _held_inbox()
+        flagged = _fingerprint(NEWER_GRAPH_ID)
+
+        code, stdout, stderr = self.run_cli(graph, "--dry-run", "--accept-review", f"HLD001:{flagged}")
+
+        self.assertEqual(0, code, stderr)
+        planned = {e["order_id"]: e["planned_action"] for e in self.events(stdout, "batch_order_planned")}
+        self.assertEqual({"HLD001": "download", "HLD002": "hold_for_review"}, planned)
+        self.assertEqual([flagged], self.row(self.batch_report(), "HLD001")["review_ack"])
+
+    def test_an_unmatched_acknowledgement_stops_the_run_before_any_order(self):
+        self.write_config(self.drop_dir)
+        right = _fingerprint(NEWER_GRAPH_ID)
+        for label, value in (
+            ("matches_no_note", "HLD001:0123456789abcdef"),
+            ("prefix", f"HLD001:{right[:8]}"),
+            ("another_orders_fingerprint", f"HLD001:{_fingerprint(OTHER_NEWER_GRAPH_ID)}"),
+            ("the_trusted_message", f"HLD001:{_fingerprint(HELD_GRAPH_ID)}"),
+            ("order_not_in_the_scan", f"ZZZ999:{right}"),
+        ):
+            for dry_run in (False, True):
+                with self.subTest(case=label, dry_run=dry_run):
+                    self.database = FakeDatabase()
+                    self.drop("EXP001")
+                    before = _tree(self.drop_dir)
+                    graph = _held_inbox()
+                    extra = ["--accept-review", value, "--accept-review", f"HLD001:{right}"]
+                    if dry_run:
+                        extra.append("--dry-run")
+
+                    code, stdout, stderr = self.run_cli(graph, *extra)
+
+                    self.assertEqual(1, code)
+                    (failure,) = self.lines(stderr)
+                    self.assertEqual("batch_review_ack_unmatched", failure["reason"])
+                    self.assertNotIn("order_id", failure)
+                    self.assertEqual([], self.events(stdout, "batch_order_recorded"))
+                    self.assertEqual([], self.events(stdout, "batch_order_planned"))
+                    self.assertEqual([], self.events(stdout, "zip_drop_folder_processed"))
+                    self.assertEqual([], self.database.ledger.order_results)
+                    self.assertFalse((self.root / "reports").exists())
+                    self.assertEqual(before, _tree(self.drop_dir))
+                    self.assertEqual([], self.sessions)
+                    self.assertEqual(
+                        [] if dry_run else [("finish_run", "run_failed")], self.finish()
+                    )
+
+
+class ProductionDryRunTest(_InputsCase):
+    """D-157, D-177, PROHIB-40: the dry run takes both locks, reads, plans
+    the drop folder read-only, reports, and changes nothing."""
+
+    def setUp(self):
+        super().setUp()
+        self.write_config(self.drop_dir)
+        self.drop("EXP001")  # expired: acceptable
+        self.drop("DWN002")  # downloadable: refused
+        (self.drop_dir / "notes.txt").write_text("not a zip\n", "utf-8")  # ignored
+        self.okv_sha = self.place_zip("OKV001", "graph-id-OKV001")
+        self.database.published_shas["OKV001"] = {self.okv_sha}
+        # Pre-create the lock file so runs/ can be compared before and after.
+        runlock.acquire_run_lock(self.runs).close()
+
+    def _graph(self):
+        return _FakeGraph(
+            [
+                _message("DWN001", DOWNLOADABLE_RECEIVED),
+                _message("DWN002", DOWNLOADABLE_RECEIVED - timedelta(hours=1)),
+                _message("EXP001", EXPIRED_RECEIVED),
+                _message("OKV001", EXPIRED_RECEIVED),
+            ]
+        )
+
+    def test_the_dry_run_plans_everything_and_changes_nothing(self):
+        before = {name: _tree(path) for name, path in self._trees().items()}
+        graph = self._graph()
+
+        code, stdout, stderr = self.run_cli(graph, "--dry-run")
+
+        self.assertEqual(0, code, stderr)
+        # The refused dropped zip prints its refusal line; nothing else fails.
+        (failure,) = self.lines(stderr)
+        self.assertEqual(("zip_order_downloadable", "DWN002"), (failure["reason"], failure["order_id"]))
+        (ignored,) = self.events(stdout, "zip_drop_file_ignored")
+        self.assertEqual("name_not_exact", ignored["reason"])
+        planned = {
+            e["order_id"]: e["planned_action"] for e in self.events(stdout, "batch_order_planned")
+        }
+        self.assertEqual(
+            {
+                "DWN001": "download",
+                "DWN002": "download",
+                "EXP001": "use_supplied_zip",
+                "OKV001": "skip_already_published",
+            },
+            planned,
+        )
+        self.assertEqual([], self.events(stdout, "operator_zip_ingested"))
+        self.assertEqual([], self.events(stdout, "zip_drop_folder_processed"))
+
+        # No ledger call, no step, no privilege probe, one scan, no download.
+        names = set(self.database.names())
+        self.assertEqual(set(), names & LEDGER_CALLS)
+        self.assertEqual(set(), names & STEP_CALLS)
+        self.assertEqual(
+            [("preflight", True)], [c for c in self.database.calls if c[0] == "preflight"]
+        )
+        self.assertEqual(("lock",), self.database.calls[0])
+        self.assertEqual(("unlock",), self.database.calls[-1])
+        self.assertEqual(1, graph.factory_calls)
+        self.assertEqual([], self.sessions)
+        # published is still read for the dropped zip a real run would ingest.
+        self.assertIn(("published", "EXP001", _sha256(FIXTURE)), self.database.calls)
+
+        # The drop folder, artifacts/ and runs/ are byte-for-byte unchanged.
+        after = {name: _tree(path) for name, path in self._trees().items()}
+        self.assertEqual(before, after)
+
+        self.assertEqual(
+            ["batch.json", "inventory.json"], sorted(p.name for p in self.report_dir().iterdir())
+        )
+        built = self.batch_report()
+        self.assertEqual("dry_run", built["mode"])
+        self.assertEqual(
+            {
+                "configured": True,
+                "accepted_count": 1,
+                "refused_count": 1,
+                "ignored_count": 1,
+                "not_removed_order_ids": [],
+                "run_failed": False,
+            },
+            built["drop_folder"],
+        )
+        self.assertEqual(
+            ("use_supplied_zip", "not_run"),
+            (self.row(built, "EXP001")["planned_action"], self.row(built, "EXP001")["load_status"]),
+        )
+        self.assertEqual("not_yet_known", built["collisions"])
+        self.assertTrue(self.lock_is_free())
+
+    def test_an_unwritable_drop_dir_in_a_dry_run_is_reported_and_exits_1(self):
+        before = _tree(self.drop_dir)
+        real_access = os.access
+        drop_dir = self.drop_dir
+
+        def access(path, mode, *args, **kwargs):
+            if Path(path) == drop_dir and mode & os.W_OK:
+                return False
+            return real_access(path, mode, *args, **kwargs)
+
+        with mock.patch.object(operator_zip.os, "access", side_effect=access):
+            code, stdout, stderr = self.run_cli(self._graph(), "--dry-run")
+
+        self.assertEqual(1, code)
+        (failure,) = self.lines(stderr)
+        self.assertEqual("zip_drop_dir_not_writable", failure["reason"])
+        self.assertEqual("wait_for_zip", self.row(self.batch_report(), "EXP001")["planned_action"])
+        self.assertIs(True, self.batch_report()["drop_folder"]["run_failed"])
+        self.assertEqual(before, _tree(self.drop_dir))
+
+    def test_a_drop_dir_inside_runs_stops_the_dry_run_too(self):
+        inside = self.runs / "drop"
+        inside.mkdir()
+        shutil.copyfile(FIXTURE, inside / "Order_EXP001.zip")
+        before = _tree(inside)
+        self.write_config(inside)
+
+        code, stdout, stderr = self.run_cli(self._graph(), "--dry-run")
+
+        self.assertEqual(1, code)
+        (failure,) = self.lines(stderr)
+        self.assertEqual("config_invalid", failure["reason"])
+        self.assertEqual([], self.events(stdout, "batch_order_planned"))
+        self.assertFalse((self.root / "reports").exists())
+        self.assertEqual(before, _tree(inside))
+
+    def test_a_dry_run_report_read_failure_exits_1(self):
+        self.database.read_errors["staging_tables"] = audit.ConnectionFailed()
+
+        code, stdout, stderr = self.run_cli(self._graph(), "--dry-run")
+
+        self.assertEqual(1, code)
+        failures = [f["reason"] for f in self.lines(stderr)]
+        self.assertEqual(["zip_order_downloadable", "db_audit_read_failed"], failures)
+        built = self.batch_report()
+        self.assertEqual("not_yet_known", built["leftovers"])
+        self.assertEqual("not_yet_known", self.row(built, "OKV001")["last_published_delivery"])
+        self.assertEqual(set(), set(self.database.names()) & LEDGER_CALLS)
+
+    def test_an_internal_failure_while_planning_a_dropped_zip_exits_1(self):
+        before = _tree(self.drop_dir)
+        with mock.patch.object(operator_zip, "_plan_drop_file", side_effect=RuntimeError("boom")):
+            code, stdout, stderr = self.run_cli(self._graph(), "--dry-run")
+
+        self.assertEqual(1, code)
+        reasons = sorted((f["reason"], f.get("order_id")) for f in self.lines(stderr))
+        self.assertEqual(
+            [("internal_failure", "DWN002"), ("internal_failure", "EXP001")], reasons
+        )
+        drop_row = self.batch_report()["drop_folder"]
+        self.assertEqual((0, 2, True), (drop_row["accepted_count"], drop_row["refused_count"], drop_row["run_failed"]))
+        self.assertEqual("wait_for_zip", self.row(self.batch_report(), "EXP001")["planned_action"])
+        self.assertEqual(before, _tree(self.drop_dir))
+
+    def _trees(self):
+        return {"drop": self.drop_dir, "artifacts": self.artifacts, "runs": self.runs}
+
+
 if __name__ == "__main__":
     unittest.main()
