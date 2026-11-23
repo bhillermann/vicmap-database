@@ -4,18 +4,18 @@ milestone: v0.2
 milestone_name: Load All Layers
 current_phase: 9 — Batch Orchestrator
 current_phase_name: Batch Orchestrator
-current_plan: 9
+current_plan: 10
 status: executing
-stopped_at: Completed 09-08-PLAN.md
-last_updated: "2026-11-22T23:46:13.309Z"
+stopped_at: Completed 09-09-PLAN.md
+last_updated: "2026-11-23T00:50:55.887Z"
 last_activity: 2026-11-23
-last_activity_desc: Completed 09-08 (production_runtime, BatchDatabase facade, ProductionDatabase and AuditLedger; run_baseline.py runs the locked, audited batch when no runtime is injected)
-state_head: c26c4e2c03314b89a8273d63c3074ea30371669b
+last_activity_desc: Completed 09-09 (drop folder inside the batch with IN-03/IN-06, --accept-review, production dry run with a read-only drop-folder plan, audit-sourced batch.json fields, SIGTERM recorded as interrupted)
+state_head: 16e90e02ade0da23805f5d1671704c3db820cffd
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 29
-  completed_plans: 26
+  completed_plans: 27
   percent: 20
 ---
 
@@ -48,20 +48,20 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 ## Current Position
 
 Phase: 9 (Batch Orchestrator) — EXECUTING
-Current Plan: 9 (09-09, Wave 4; 09-08 is complete)
+Current Plan: 10 (09-10, Wave 5; 09-09 is complete)
 Total Plans in Phase: 11
-Status: Executing (8/11 plans complete: 09-01 to 09-08; Wave 3 complete)
-Last activity: 2026-11-23 — Completed 09-08 (production_runtime wires both locks, the AuditLedger, the re-verified download, both disk checks, discovery, the read-only ownership preflight, staging and publication through the CLIs' shared functions, recognition and cleanup behind one BatchDatabase facade; run_baseline.py builds it when no factory is injected; 29 of 30 mutants caught, 1 equivalent; 1778 tests OK, 0 skipped)
+Status: Executing (9/11 plans complete: 09-01 to 09-09; Wave 4 complete)
+Last activity: 2026-11-23 — Completed 09-09 (the real run processes the drop folder once with its own scan, drop_dir only through load_operator_zip_config, and a kept drop file fails the run while its orders still run; --accept-review clears exactly one flagged message through apply_acknowledgements; --dry-run plans the drop folder read-only and changes nothing; batch.json fills last published delivery, owned tables, collisions and leftovers from the audit; SIGTERM records interrupted; 46 of 46 mutants killed; 1816 tests OK, 0 skipped)
 
-Progress: [███████░░░] 8/11 Phase 9 plans; phases 1/5 ([██░░░░░░░░] 20%)
+Progress: [████████░░] 9/11 Phase 9 plans; phases 1/5 ([██░░░░░░░░] 20%)
 
 ## Session
 
-**Last session:** 2026-11-22T23:46:13.182Z
-**Stopped at:** Completed 09-08-PLAN.md
+**Last session:** 2026-11-23T00:50:55.767Z
+**Stopped at:** Completed 09-09-PLAN.md
 **Resume file:** None
 
-Next: 09-09 (drop folder, --accept-review, production dry-run checks and the report's audit-sourced fields)
+Next: 09-10 (two-run recovery, the three crash windows and the per-order fault-injection matrix)
 
 ## Performance Metrics
 
@@ -127,6 +127,7 @@ Next: 09-09 (drop folder, --accept-review, production dry-run checks and the rep
 | Phase 09 P04 | 22min | 3 tasks | 5 files |
 | Phase 09 P07 | 45min | 2 tasks | 5 files |
 | Phase 09 P08 | 35min | 3 tasks | 4 files |
+| Phase 09 P09 | 68min | 3 tasks | 5 files |
 
 ## Decisions
 
@@ -279,6 +280,9 @@ Next: 09-09 (drop folder, --accept-review, production dry-run checks and the rep
 - [Phase 9]: 09-08: production_runtime checks both database passwords before loading any config, so a missing one is config_invalid before any lock, graph call or report
 - [Phase 9]: 09-08: every database call of the batch goes through one BatchDatabase facade (ProductionDatabase for real), so the whole runtime runs offline against a fake with the real lock, download, discovery and cleanup
 - [Phase 9]: 09-08: AuditLedger accepts a repeat artifacts insert only when read_artifact_order names this order; another order or an unreadable row refuses with batch_artifact_order_conflict and rolls back
+- [Phase 9]: 09-09: the batch reads [operator_zips] at its drop-folder step via load_operator_zip_config (IN-03); a kept drop file, an artifact_write_failed or internal_failure refusal, or an unusable drop folder exits 1 while the orders still run (IN-06)
+- [Phase 9]: 09-09: any failure or malformed value in the report reads (last published, owned tables, leftovers) is one db_audit_read_failed line, leaves those fields not_yet_known and exits 1
+- [Phase 9]: 09-09: dry runs keep collisions not_yet_known (no ownership check runs) and apply the same drop-folder run-failure rule to the read-only plan
 
 ### Pending Todos
 
