@@ -1156,6 +1156,20 @@ class FakeDatabase:
         if self.verify_error is not None:
             raise self.verify_error
 
+    # 09-09: the report's audit-sourced reads; an empty ledger by default.
+
+    def last_published(self, order_id):
+        self.calls.append(("last_published", order_id))
+        return None
+
+    def owned_tables(self, order_id):
+        self.calls.append(("owned_tables", order_id))
+        return ()
+
+    def staging_tables(self):
+        self.calls.append(("staging_tables",))
+        return ()
+
 
 class _ProductionCase(_BatchCase):
     """R with the shipped config, FakeDatabase and a fake download session."""
@@ -1470,7 +1484,18 @@ class ProductionPreflightTest(_ProductionCase):
         code, stdout, stderr = self._run_production(graph, "--dry-run")
 
         self.assertEqual(0, code, stderr)
-        self.assertEqual([("lock",), ("preflight", True), ("unlock",)], self.database.calls)
+        # 09-09: only the read-only report reads follow the preflight (D-177).
+        self.assertEqual(
+            [
+                ("lock",),
+                ("preflight", True),
+                ("last_published", "TRC001"),
+                ("owned_tables", "TRC001"),
+                ("staging_tables",),
+                ("unlock",),
+            ],
+            self.database.calls,
+        )
         self.assertEqual([], self.database.ledger.order_results)
         self.assertEqual([], self.sessions)
         self.assertEqual(1, graph.factory_calls)

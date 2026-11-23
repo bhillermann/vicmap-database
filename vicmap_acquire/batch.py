@@ -17,6 +17,19 @@ ownership preflight, staging and publication through the single-order CLIs'
 shared functions, recognition and cleanup. Every database call it makes goes
 through one ``BatchDatabase`` facade, and every library function is reached
 as a module attribute, so the whole runtime runs offline with a fake facade.
+
+Plan 09-09 adds the operator's inputs. The ``--accept-review`` pre-pass
+(D-156) runs on the scan in both modes. A real run processes the drop folder
+once, after the scan and before any order, with that scan as its inventory
+(D-154, D-139); ``drop_dir`` is loaded only through
+``load_operator_zip_config`` (IN-03), and a kept drop file, like an
+``artifact_write_failed`` or ``internal_failure`` refusal, makes the run exit
+1 while its orders still run (IN-06, D-164). A dry run plans the drop folder
+read-only (D-157). After the orders, the report's audit-sourced fields are
+read (last published delivery, owned tables, leftovers; RPT-01b, D-168) and
+this run's ownership refusals become its collisions (RPT-02b). SIGTERM
+raises ``SystemExit`` for the run's duration, so a plain ``kill`` records an
+interrupted run (D-25).
 Output is closed-vocabulary only: ``SuccessEvent``/``ProgressEvent`` lines
 on stdout, ``SafeFailure`` lines on stderr, and the two redacted report
 files. No path, URL, subject, message ID or credential is ever printed or
@@ -27,9 +40,10 @@ from __future__ import annotations
 
 import contextlib
 import os
+import signal
 import stat
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
@@ -46,7 +60,9 @@ from vicmap_acquire import (
     batch_plan,
     evidence,
     extraction,
+    operator_zip,
     publish,
+    report,
     runlock,
     staging,
 )
@@ -68,6 +84,7 @@ from vicmap_acquire.config import (
     load_batch_config,
     load_config,
     load_inventory_config,
+    load_operator_zip_config,
 )
 from vicmap_acquire.discovery import DiscoveryPolicy
 from vicmap_acquire.download import (
@@ -89,9 +106,15 @@ from vicmap_acquire.graph import GraphFailure
 from vicmap_acquire.inventory import InventoryResult, MessageRef, OrderInventory
 from vicmap_acquire.manifest import ImportManifest, manifest_digest
 from vicmap_acquire.report import (
+    NONE,
     NOT_RUN,
     NOT_SELECTED,
+    NOT_YET_KNOWN,
     BatchOrderEntry,
+    CollisionEntry,
+    DropFolderSummary,
+    LastPublishedEntry,
+    LeftoverEntry,
     InventoryReportWriteFailed,
     assemble_batch_report,
     assemble_inventory_report,
@@ -155,6 +178,39 @@ def _emit_success(event_factory: Callable[[], SuccessEvent]) -> bool:
 class BatchOptions:
     dry_run: bool = False
     order_filter: tuple[str, ...] = ()
+    # D-156: ``--accept-review ORDER:FP`` pairs, applied by the pre-pass.
+    acknowledgements: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class DropFolderStep:
+    """What a real run's drop-folder step did (D-154, D-164, IN-06).
+
+    ``supplied_order_ids`` are the orders whose zip the drop folder accepted
+    in this run; ``run_failed`` makes the run exit 1 while its orders still
+    run.
+    """
+
+    summary: DropFolderSummary
+    supplied_order_ids: frozenset[str] = frozenset()
+    run_failed: bool = False
+
+
+@dataclass(frozen=True)
+class DropFolderPreview:
+    """The dry run's read-only view of the drop folder (D-157): the summary
+    and, per acceptable dropped zip, the ``LocalZip`` a real run would see."""
+
+    summary: DropFolderSummary
+    local_zips: Mapping[str, LocalZip] = field(default_factory=dict)
+
+
+def _no_drop_folder(scan: InventoryResult) -> DropFolderStep:
+    return DropFolderStep(DropFolderSummary(configured=False))
+
+
+def _no_drop_folder_plan(scan: InventoryResult) -> DropFolderPreview:
+    return DropFolderPreview(DropFolderSummary(configured=False))
 
 
 @dataclass(frozen=True)
@@ -232,6 +288,17 @@ class BatchRuntime:
     publish: Callable[[str, AcquiredZip, DiscoveredRun], None]
     verify_recognised: Callable[[RecognitionProof], None]
     cleanup: Callable[[DiscoveredRun], int]
+    # Plan 09-09. The drop folder (real run) and its read-only plan (dry
+    # run) take the acknowledged scan; the defaults report it unconfigured.
+    drop_folder: Callable[[InventoryResult], DropFolderStep] = _no_drop_folder
+    plan_drop_folder: Callable[[InventoryResult], DropFolderPreview] = _no_drop_folder_plan
+    # The report's audit-sourced fields; None leaves them not_yet_known.
+    # ``last_published`` returns a LastPublishedEntry, ``none`` or
+    # ``not_yet_known``; ``owned_tables`` the order's tables; ``leftovers``
+    # every leftover run directory and staging table (D-168).
+    last_published: Callable[[str], object] | None = None
+    owned_tables: Callable[[str], tuple[str, ...]] | None = None
+    leftovers: Callable[[], tuple[LeftoverEntry, ...]] | None = None
 
 
 # ------------------------------------------------------------ local state
@@ -571,7 +638,12 @@ class _Planned:
 
 
 def _gather(
-    runtime: BatchRuntime, scan: InventoryResult, *, dry_run: bool
+    runtime: BatchRuntime,
+    scan: InventoryResult,
+    *,
+    dry_run: bool,
+    supplied: frozenset[str] = frozenset(),
+    previews: Mapping[str, LocalZip] | None = None,
 ) -> dict[str, _Planned]:
     """Read each order's local and ledger state and decide its action.
 
@@ -579,7 +651,15 @@ def _gather(
     disk belongs to the selected delivery, i.e. one ``decide_action`` would
     otherwise load from disk. A ``StepFailure`` from these reads fails that
     one order in a real run; in a dry run it propagates (no report).
+
+    ``supplied`` names the orders the drop folder accepted in this run: their
+    zip on disk, whose sidecar now says ``operator_zip``, is marked
+    ``supplied_this_run`` (D-154). ``previews`` (dry run only) replaces an
+    order's local zip with the one a real run's drop folder would accept;
+    ``published`` is still read for it, so a loaded zip is still skipped.
     """
+
+    previews = {} if previews is None else previews
 
     n = runtime.fingerprint_hex_chars
     planned: dict[str, _Planned] = {}
@@ -596,9 +676,18 @@ def _gather(
             row, fp_selected=fp_selected, local=local, published=False, recognisable=False
         )
         try:
-            local = runtime.local_zip(row.order_id)
+            if row.order_id in previews:
+                local = previews[row.order_id]
+            else:
+                local = runtime.local_zip(row.order_id)
             if type(local) is not LocalZip:
                 raise StepFailure(ReasonCode.INTERNAL_FAILURE)
+            if (
+                row.order_id in supplied
+                and local.state is LocalZipState.OK
+                and local.source == "operator_zip"
+            ):
+                local = replace(local, supplied_this_run=True)
             decision = batch_plan.decide_action(
                 row, fp_selected=fp_selected, local=local, published=False, recognisable=False
             )
@@ -665,17 +754,28 @@ def _write_reports(
     run_id: str,
     started_at: datetime,
     entries: Mapping[str, BatchOrderEntry],
+    collisions: tuple[CollisionEntry, ...] | None = None,
+    drop_folder: DropFolderSummary | None = None,
+    leftovers: tuple[LeftoverEntry, ...] | None = None,
 ) -> None:
     """inventory.json then batch.json, in ``reports/<run_id>/`` (D-157).
 
     Both are assembled before either is written, so an unsafe value never
-    leaves a half-written report directory.
+    leaves a half-written report directory. ``scan`` is the scan as read,
+    before any acknowledgement, so an acknowledged note stays visible.
     """
 
     n = runtime.fingerprint_hex_chars
     inventory_report = assemble_inventory_report(scan, fingerprint_hex_chars=n)
     batch_report = assemble_batch_report(
-        scan, mode=mode, run_id=run_id, entries=entries, fingerprint_hex_chars=n
+        scan,
+        mode=mode,
+        run_id=run_id,
+        entries=entries,
+        fingerprint_hex_chars=n,
+        collisions=collisions,
+        drop_folder=drop_folder,
+        leftovers=leftovers,
     )
     try:
         inventory_path = write_inventory_report(
@@ -694,38 +794,191 @@ def _reason_value(reason: object) -> str | None:
     return reason.value if isinstance(reason, Enum) else str(reason)
 
 
+# ------------------------------------------------------------ report data
+
+
+@dataclass(frozen=True)
+class _ReportData:
+    """The report's audit-sourced fields (RPT-01b, D-168); ``None`` renders
+    ``not_yet_known``."""
+
+    last_published: Mapping[str, object] | None = None
+    owned: Mapping[str, tuple[str, ...]] | None = None
+    leftovers: tuple[LeftoverEntry, ...] | None = None
+    failed: bool = False
+
+    def last_published_for(self, order_id: str) -> object:
+        if self.last_published is None:
+            return NOT_YET_KNOWN
+        return self.last_published[order_id]
+
+    def target_tables_for(
+        self, order_id: str, loaded: tuple[str, ...]
+    ) -> tuple[str, ...] | None:
+        """This run's tables when it reached discovery, else the tables the
+        order owns; owning none says nothing about its tables."""
+
+        if loaded:
+            return loaded
+        if self.owned is None:
+            return None
+        return self.owned.get(order_id) or None
+
+
+def _read_report_data(
+    runtime: BatchRuntime,
+    order_ids: tuple[str, ...],
+    *,
+    loaded: Mapping[str, tuple[str, ...]],
+) -> _ReportData:
+    """Read every audit-sourced report field, all or nothing.
+
+    Owned tables are read only for an order that did not reach discovery in
+    this run. Every value is validated here, so a malformed record is a
+    failed read, never a report that cannot be assembled. Any failure
+    renders one ``db_audit_read_failed`` line and leaves every one of these
+    fields ``not_yet_known``; the caller makes the run exit 1.
+    """
+
+    n = runtime.fingerprint_hex_chars
+    last_published: dict[str, object] | None = None
+    owned: dict[str, tuple[str, ...]] | None = None
+    leftovers: tuple[LeftoverEntry, ...] | None = None
+    try:
+        if runtime.last_published is not None:
+            last_published = {}
+            for order_id in order_ids:
+                value = runtime.last_published(order_id)
+                report._last_published_row(value, n)
+                last_published[order_id] = value
+        if runtime.owned_tables is not None:
+            owned = {}
+            for order_id in order_ids:
+                if loaded.get(order_id):
+                    continue
+                tables = runtime.owned_tables(order_id)
+                if not isinstance(tables, tuple):
+                    raise ValueError("owned tables must be a tuple")
+                for table in tables:
+                    evidence._require_target_table(table)
+                owned[order_id] = tables
+        if runtime.leftovers is not None:
+            found = runtime.leftovers()
+            if not isinstance(found, tuple):
+                raise ValueError("leftovers must be a tuple")
+            report._leftovers_row(found)
+            leftovers = found
+    except RunFailure:
+        raise
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception:
+        _render_failure_safely(SafeFailure(ReasonCode.DB_AUDIT_READ_FAILED))
+        return _ReportData(failed=True)
+    return _ReportData(last_published, owned, leftovers)
+
+
+_COLLISION_REASONS = frozenset(
+    {
+        ReasonCode.PUB_TARGET_OWNED_BY_OTHER_ORDER,
+        ReasonCode.PUB_TARGET_UNOWNED,
+        ReasonCode.PUB_TARGET_NOT_A_TABLE,
+    }
+)
+
+
+def _collisions(outcomes) -> tuple[CollisionEntry, ...]:
+    """RPT-02b: one entry per order refused because a target table is not
+    its to replace, naming the owner for an owned-by-other-order refusal."""
+
+    found: list[CollisionEntry] = []
+    for outcome in outcomes:
+        if (
+            outcome.status is not OrderRunStatus.FAILED
+            or outcome.reason not in _COLLISION_REASONS
+            or outcome.target_table is None
+        ):
+            continue
+        if outcome.reason is ReasonCode.PUB_TARGET_OWNED_BY_OTHER_ORDER:
+            owner = outcome.owner_order_id
+            if owner is None or owner == outcome.order_id:
+                continue
+        else:
+            owner = None
+        found.append(
+            CollisionEntry(
+                target_table=outcome.target_table,
+                order_id=outcome.order_id,
+                owner_order_id=owner,
+                reason=outcome.reason.value,
+            )
+        )
+    return tuple(found)
+
+
+# ------------------------------------------------------------ entry point
+
+
+def _raise_terminated(signum, frame) -> None:
+    raise SystemExit(143)
+
+
+@contextlib.contextmanager
+def _sigterm_as_exit():
+    """D-25: a plain ``kill`` raises ``SystemExit`` in the run, so the run's
+    finish is recorded as ``interrupted`` and its zip and run folder stay.
+    The previous handler is restored on the way out. Off the main thread no
+    handler can be installed, and none is."""
+
+    try:
+        previous = signal.signal(signal.SIGTERM, _raise_terminated)
+    except ValueError:
+        installed = False
+    else:
+        installed = True
+    try:
+        yield
+    finally:
+        if installed:
+            signal.signal(
+                signal.SIGTERM, signal.SIG_DFL if previous is None else previous
+            )
+
+
 def run_batch(
     runtime: BatchRuntime, options: BatchOptions, *, clock: Callable[[], datetime]
 ) -> int:
     """Run one batch (or ``--dry-run``) and return its exit code (D-164).
 
-    Locks are taken before the scan (D-171/D-177). A dry run reads, decides
-    and reports only: no ledger call and no step call (D-157). A real run
-    processes the plan in D-158 order with per-order isolation, writes
-    inventory.json and batch.json, records the finish, and exits 1 when any
-    order failed or was skipped for disk space. A failure that stops the
-    whole run renders one failure line and returns 1; once ``begin_run``
-    has been recorded, the run's finish is recorded (while the locks are
-    still held) as ``run_failed`` or ``interrupted`` however it ends.
+    Locks are taken before the scan (D-171/D-177). The ``--accept-review``
+    pre-pass (D-156) runs right after the scan in both modes; an unmatched
+    acknowledgement stops the run before the drop folder, any order or any
+    report. A dry run reads, plans the drop folder read-only and reports: no
+    ledger call and no step call (D-157). A real run processes the drop
+    folder once, with the run's own scan, then the plan in D-158 order with
+    per-order isolation, writes inventory.json and batch.json, records the
+    finish, and exits 1 when any order failed or was skipped for disk space,
+    the drop folder failed (IN-06), or the report data could not be read.
+    A failure that stops the whole run renders one failure line and returns
+    1; once ``begin_run`` has been recorded, the run's finish is recorded
+    (while the locks are still held) as ``run_failed`` or ``interrupted``
+    however it ends. SIGTERM raises ``SystemExit`` for the run's duration.
     """
 
+    with _sigterm_as_exit():
+        return _run_batch(runtime, options, clock=clock)
+
+
+def _run_batch(
+    runtime: BatchRuntime, options: BatchOptions, *, clock: Callable[[], datetime]
+) -> int:
     started_at = clock()
     run_id = report_directory_name(started_at)
     try:
         with runtime.locks():
             runtime.preflight(options.dry_run)
             if options.dry_run:
-                scan = runtime.scan()
-                planned = _gather(runtime, scan, dry_run=True)
-                selected = batch_plan.select_orders(
-                    batch_plan.order_plan(
-                        (item.row, item.decision) for item in planned.values()
-                    ),
-                    frozenset(options.order_filter),
-                )
-                return _finish_dry_run(
-                    runtime, scan, planned, selected, run_id=run_id, started_at=started_at
-                )
+                return _run_dry(runtime, options, run_id=run_id, started_at=started_at)
             return _run_recorded(runtime, options, run_id=run_id, started_at=started_at)
     except _DryRunReadFailed as error:
         _render_failure_safely(error.failure.failure(error.order_id))
@@ -748,6 +1001,45 @@ def run_batch(
         return 1
 
 
+def _acknowledge(
+    runtime: BatchRuntime, scan: InventoryResult, options: BatchOptions
+) -> tuple[InventoryResult, dict[str, tuple[str, ...]]]:
+    """D-156: the acknowledged scan and each order's matched fingerprints.
+    Raises ``RunFailure(batch_review_ack_unmatched)``."""
+
+    acknowledged, matched = batch_plan.apply_acknowledgements(
+        scan,
+        options.acknowledgements,
+        fingerprint_hex_chars=runtime.fingerprint_hex_chars,
+    )
+    return acknowledged, dict(matched)
+
+
+def _run_dry(
+    runtime: BatchRuntime, options: BatchOptions, *, run_id: str, started_at: datetime
+) -> int:
+    scan = runtime.scan()
+    acknowledged, review_acks = _acknowledge(runtime, scan, options)
+    preview = runtime.plan_drop_folder(acknowledged)
+    if type(preview) is not DropFolderPreview:
+        raise RunFailure(ReasonCode.INTERNAL_FAILURE)
+    planned = _gather(runtime, acknowledged, dry_run=True, previews=preview.local_zips)
+    selected = batch_plan.select_orders(
+        batch_plan.order_plan((item.row, item.decision) for item in planned.values()),
+        frozenset(options.order_filter),
+    )
+    return _finish_dry_run(
+        runtime,
+        scan,
+        planned,
+        selected,
+        run_id=run_id,
+        started_at=started_at,
+        drop_folder=preview.summary,
+        review_acks=review_acks,
+    )
+
+
 def _run_recorded(
     runtime: BatchRuntime, options: BatchOptions, *, run_id: str, started_at: datetime
 ) -> int:
@@ -759,7 +1051,15 @@ def _run_recorded(
     counts: dict[str, int] = {"order_count": 0, "published_count": 0, "failed_count": 0}
     try:
         scan = runtime.scan()
-        planned = _gather(runtime, scan, dry_run=False)
+        acknowledged, review_acks = _acknowledge(runtime, scan, options)
+        # D-154: the drop folder once, after the scan and before any order,
+        # with this run's acknowledged scan as its inventory (D-139).
+        drop = runtime.drop_folder(acknowledged)
+        if type(drop) is not DropFolderStep or type(drop.run_failed) is not bool:
+            raise RunFailure(ReasonCode.INTERNAL_FAILURE)
+        planned = _gather(
+            runtime, acknowledged, dry_run=False, supplied=drop.supplied_order_ids
+        )
         selected = batch_plan.select_orders(
             batch_plan.order_plan((item.row, item.decision) for item in planned.values()),
             frozenset(options.order_filter),
@@ -779,6 +1079,7 @@ def _run_recorded(
                 outcome = process_order(
                     runtime, row, decision, item.local, item.proof, run_id=run_id
                 )
+            outcome = replace(outcome, review_ack=review_acks.get(row.order_id, ()))
             outcomes[row.order_id] = outcome
             counts = _ledger_counts(outcomes.values())
             if not _emit_success(
@@ -802,6 +1103,14 @@ def _run_recorded(
                     SafeFailure(ReasonCode.DB_AUDIT_RECORD_FAILED, order_id=row.order_id)
                 )
 
+        data = _read_report_data(
+            runtime,
+            tuple(planned),
+            loaded={
+                order_id: outcome.target_tables
+                for order_id, outcome in outcomes.items()
+            },
+        )
         entries: dict[str, BatchOrderEntry] = {}
         for order_id, item in planned.items():
             if order_id not in selected_ids:
@@ -810,6 +1119,9 @@ def _run_recorded(
                     planned_action=item.decision.action.value,
                     load_status=NOT_SELECTED,
                     reason=_reason_value(item.decision.reason),
+                    target_tables=data.target_tables_for(order_id, ()),
+                    last_published=data.last_published_for(order_id),
+                    review_ack=review_acks.get(order_id, ()),
                 )
                 continue
             outcome = outcomes[order_id]
@@ -818,19 +1130,27 @@ def _run_recorded(
                 planned_action=outcome.planned_action.value,
                 load_status=outcome.status.value,
                 reason=_reason_value(outcome.reason),
-                target_tables=outcome.target_tables or None,
+                target_tables=data.target_tables_for(order_id, outcome.target_tables),
+                last_published=data.last_published_for(order_id),
                 link_age_seconds=outcome.link_age_seconds,
                 download_result=outcome.download_result,
                 review_ack=outcome.review_ack,
             )
         _write_reports(
-            runtime, scan, mode="batch", run_id=run_id, started_at=started_at,
+            runtime,
+            scan,
+            mode="batch",
+            run_id=run_id,
+            started_at=started_at,
             entries=entries,
+            collisions=_collisions(outcomes.values()),
+            drop_folder=drop.summary,
+            leftovers=data.leftovers,
         )
 
         statuses = [outcome.status for outcome in outcomes.values()]
-        code = batch_plan.exit_code(statuses)
-        if forced_failure:
+        code = batch_plan.exit_code(statuses, drop_folder_failed=drop.run_failed)
+        if forced_failure or data.failed:
             code = 1
         result = "completed_with_failures" if code else "completed"
         status_counts = {
@@ -881,20 +1201,34 @@ def _finish_dry_run(
     *,
     run_id: str,
     started_at: datetime,
+    drop_folder: DropFolderSummary | None = None,
+    review_acks: Mapping[str, tuple[str, ...]] | None = None,
 ) -> int:
-    """D-157: report what a real run would do; touch nothing."""
+    """D-157: report what a real run would do; touch nothing.
 
+    Collisions stay ``not_yet_known``: no ownership check runs in a dry run.
+    Exits 1 when the drop-folder plan hit a run failure or the report data
+    could not be read.
+    """
+
+    review_acks = {} if review_acks is None else review_acks
     selected_ids = {row.order_id for row, _ in selected}
+    data = _read_report_data(runtime, tuple(planned), loaded={})
     entries = {
         order_id: BatchOrderEntry(
             order_id=order_id,
             planned_action=item.decision.action.value,
             load_status=NOT_RUN if order_id in selected_ids else NOT_SELECTED,
             reason=_reason_value(item.decision.reason),
+            target_tables=data.target_tables_for(order_id, ()),
+            last_published=data.last_published_for(order_id),
+            review_ack=review_acks.get(order_id, ()),
         )
         for order_id, item in planned.items()
     }
     code = 0
+    if data.failed or (drop_folder is not None and drop_folder.run_failed is not False):
+        code = 1
     for row, decision in selected:
         if not _emit_success(
             lambda: SuccessEvent.batch_order_planned(
@@ -905,8 +1239,14 @@ def _finish_dry_run(
         ):
             code = 1
     _write_reports(
-        runtime, scan, mode="dry_run", run_id=run_id, started_at=started_at,
+        runtime,
+        scan,
+        mode="dry_run",
+        run_id=run_id,
+        started_at=started_at,
         entries=entries,
+        drop_folder=drop_folder,
+        leftovers=data.leftovers,
     )
     actionable = sum(
         1
@@ -923,6 +1263,144 @@ def _finish_dry_run(
     ):
         code = 1
     return code
+
+
+# ------------------------------------------------------- drop folder (D-154)
+
+
+_DROP_RUN_FAILURES = frozenset(
+    {ReasonCode.ARTIFACT_WRITE_FAILED, ReasonCode.INTERNAL_FAILURE}
+)
+
+
+class _DropFolderRenderer:
+    """The batch's copy of ``ingest_zip``'s drop-folder renderer (IN-06).
+
+    ``process_drop_folder`` calls it once per entry as soon as that entry is
+    final, so a file already committed and deleted is on stdout even if a
+    later one fails. An ``artifact_write_failed`` or ``internal_failure``
+    refusal is a run failure. So is a file that was ingested but is still in
+    the drop folder (``zip_drop_file_not_removed``, D-178): its success line
+    stands, its order is still processed, and the run exits 1, because the
+    next run would ingest the file again. A line that cannot be rendered is a
+    run failure too.
+    """
+
+    def __init__(self) -> None:
+        self.accepted: list[str] = []
+        self.not_removed: list[str] = []
+        self.refused_count = 0
+        self.ignored_count = 0
+        self.run_failed = False
+
+    def __call__(self, result: object) -> None:
+        try:
+            if isinstance(result, operator_zip.ZipRefused):
+                self.refused_count += 1
+                if result.reason in _DROP_RUN_FAILURES:
+                    self.run_failed = True
+                _render_failure_safely(result.failure())
+            elif isinstance(result, operator_zip.ZipIngested):
+                self.accepted.append(result.order_id)
+                if not _emit_success(result.event):
+                    self.run_failed = True
+                if result.drop_file_removed is not True:
+                    self.run_failed = True
+                    self.not_removed.append(result.order_id)
+                    _render_failure_safely(
+                        SafeFailure(
+                            ReasonCode.ZIP_DROP_FILE_NOT_REMOVED,
+                            order_id=result.order_id,
+                        )
+                    )
+            elif isinstance(result, operator_zip.ZipIgnored):
+                self.ignored_count += 1
+                if not _emit_success(result.event):
+                    self.run_failed = True
+            else:
+                self.run_failed = True
+                _render_failure_safely(SafeFailure(ReasonCode.INTERNAL_FAILURE))
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:
+            # One result that cannot be handled must not stop the files after it.
+            self.run_failed = True
+
+    def step(self) -> DropFolderStep:
+        return DropFolderStep(
+            summary=DropFolderSummary(
+                configured=True,
+                accepted_count=len(self.accepted),
+                refused_count=self.refused_count,
+                ignored_count=self.ignored_count,
+                not_removed_order_ids=tuple(self.not_removed),
+                run_failed=self.run_failed,
+            ),
+            supplied_order_ids=frozenset(self.accepted),
+            run_failed=self.run_failed,
+        )
+
+
+def _preview_drop_folder(plan: operator_zip.DropFolderPlan) -> DropFolderPreview:
+    """D-157: render the plan's ignored and refused entries and turn each
+    acceptable zip into the ``LocalZip`` a real run would read after the
+    move. The same run-failure rule as the real step applies."""
+
+    run_failed = False
+    local_zips: dict[str, LocalZip] = {}
+    for result in plan.results:
+        if isinstance(result, operator_zip.ZipIgnored):
+            if not _emit_success(result.event):
+                run_failed = True
+        elif isinstance(result, operator_zip.ZipRefused):
+            if result.reason in _DROP_RUN_FAILURES:
+                run_failed = True
+            _render_failure_safely(result.failure())
+        elif isinstance(result, operator_zip.PlannedDropZip):
+            local_zips[result.order_id] = LocalZip(
+                LocalZipState.OK,
+                sha256=result.sha256,
+                message_fingerprint=result.message_fingerprint,
+                byte_count=result.byte_count,
+                source="operator_zip",
+                supplied_this_run=True,
+            )
+        else:
+            run_failed = True
+            _render_failure_safely(SafeFailure(ReasonCode.INTERNAL_FAILURE))
+    return DropFolderPreview(
+        summary=DropFolderSummary(
+            configured=True,
+            accepted_count=plan.accepted_count,
+            refused_count=plan.refused_count,
+            ignored_count=plan.ignored_count,
+            run_failed=run_failed,
+        ),
+        local_zips=local_zips,
+    )
+
+
+def _last_published_entry(record: object) -> object:
+    """RPT-01b: the report's view of ``audit.read_last_published``.
+
+    No record is ``none``. A record with no publication time (no marker for
+    a table the order owns) or no message fingerprint cannot be stated
+    honestly, so it is ``not_yet_known``; nothing is guessed.
+    """
+
+    if record is None:
+        return NONE
+    if not isinstance(record, audit.LastPublishedRecord):
+        raise ValueError("not a LastPublishedRecord")
+    if record.published_at is None or record.message_fingerprint is None:
+        return NOT_YET_KNOWN
+    return LastPublishedEntry(
+        artifact_sha256=record.artifact_sha256,
+        message_fingerprint=record.message_fingerprint,
+        run_ts=record.run_ts,
+        published_at=record.published_at,
+        origin=record.origin,
+    )
 
 
 # ------------------------------------------------------- production runtime
@@ -961,6 +1439,12 @@ class BatchDatabase(Protocol):
     ) -> None: ...
 
     def verify_reader(self, target_tables: tuple[str, ...]) -> None: ...
+
+    def last_published(self, order_id: str) -> audit.LastPublishedRecord | None: ...
+
+    def owned_tables(self, order_id: str) -> tuple[str, ...]: ...
+
+    def staging_tables(self) -> tuple[tuple[str, int], ...]: ...
 
 
 _READY_NOTIFICATION = "ready_notification"
@@ -1278,6 +1762,23 @@ class ProductionDatabase:
             published_tables=tuple(target_tables),
         )
 
+    # RPT-01b, D-168: the report's audit-sourced fields, each one read-only
+    # transaction.
+
+    def last_published(self, order_id: str) -> audit.LastPublishedRecord | None:
+        with audit.read_transaction(self._audit_policy, self._loader_password) as cursor:
+            return audit.read_last_published(cursor, order_id=order_id)
+
+    def owned_tables(self, order_id: str) -> tuple[str, ...]:
+        with audit.read_transaction(self._audit_policy, self._loader_password) as cursor:
+            return audit.read_owned_tables(cursor, order_id=order_id)
+
+    def staging_tables(self) -> tuple[tuple[str, int], ...]:
+        with audit.read_transaction(self._audit_policy, self._loader_password) as cursor:
+            return audit.read_staging_tables(
+                cursor, staging_schema=self._staging_policy.staging_schema
+            )
+
 
 class _RunLocks:
     """D-171/D-177: the file lock on ``runs/.batch.lock`` first, then the
@@ -1356,6 +1857,10 @@ def production_runtime(
     fail every reader check (RESEARCH Pitfall 6). The O365 credential in
     ``environ`` (read-only but tenant-wide) is only handed to the graph
     factory; no secret is ever rendered.
+
+    The drop folder's intake policy is built exactly as ``ingest_zip.py``
+    builds it; the optional ``[operator_zips]`` table is read when the run
+    reaches its drop-folder step (Plan 09-09).
     """
 
     # run_baseline imports this module lazily; importing it back here, at
@@ -1413,6 +1918,17 @@ def production_runtime(
         )
         download_policy = batch_download.download_policy_from_config(acquisition_config)
         origin_policy = batch_download.origin_policy_from_config(inventory_config)
+        # Exactly as ingest_zip.py builds it, so the batch and the CLI share
+        # one intake policy (D-151).
+        zip_policy = operator_zip.ZipIntakePolicy(
+            artifacts_dir=discovery_config.artifacts_dir,
+            max_archive_bytes=acquisition_config.max_bytes,
+            max_total_bytes=discovery_config.max_total_bytes,
+            max_member_bytes=discovery_config.max_member_bytes,
+            max_member_count=discovery_config.max_member_count,
+            max_compression_ratio=discovery_config.max_compression_ratio,
+            fingerprint_hex_chars=discovery_config.fingerprint_hex_chars,
+        )
     except (ValueError, TypeError):
         raise AcquisitionFailure("config_invalid") from None
 
@@ -1499,6 +2015,79 @@ def production_runtime(
                 status=OrderRunStatus.SKIPPED_DISK_SPACE,
             )
 
+    def load_drop_dir() -> Path | None:
+        """IN-03: ``drop_dir`` only through ``load_operator_zip_config``, whose
+        overlap rule covers artifacts/, runs/ and reports/. No table is an
+        unconfigured drop folder; anything else stops the run."""
+
+        try:
+            zip_config = load_operator_zip_config(
+                config_path,
+                artifacts_dir=artifacts_dir,
+                run_root=run_root,
+                report_root=inventory_config.report_root,
+            )
+        except AcquisitionFailure as error:
+            if error.failure.reason is ReasonCode.ZIP_DROP_DIR_NOT_CONFIGURED:
+                return None
+            raise RunFailure(ReasonCode.CONFIG_INVALID) from None
+        return zip_config.drop_dir
+
+    def drop_folder(scan: InventoryResult) -> DropFolderStep:
+        """D-154: ZIP-02 through the batch, with the run's own scan (D-139)."""
+
+        drop_dir = load_drop_dir()
+        if drop_dir is None:
+            return DropFolderStep(DropFolderSummary(configured=False))
+        renderer = _DropFolderRenderer()
+        try:
+            outcome = operator_zip.process_drop_folder(
+                drop_dir,
+                inventory_source=lambda: scan,
+                policy=zip_policy,
+                clock=clock,
+                on_result=renderer,
+            )
+        except operator_zip.OperatorZipRunFailure as error:
+            renderer.run_failed = True
+            _render_failure_safely(error.failure())
+        else:
+            if not _emit_success(outcome.summary_event):
+                renderer.run_failed = True
+        return renderer.step()
+
+    def plan_drop_folder(scan: InventoryResult) -> DropFolderPreview:
+        """D-157: the read-only plan; nothing is copied, moved or deleted."""
+
+        drop_dir = load_drop_dir()
+        if drop_dir is None:
+            return DropFolderPreview(DropFolderSummary(configured=False))
+        try:
+            plan = operator_zip.plan_drop_folder(drop_dir, inventory=scan, policy=zip_policy)
+        except operator_zip.OperatorZipRunFailure as error:
+            _render_failure_safely(error.failure())
+            return DropFolderPreview(DropFolderSummary(configured=True, run_failed=True))
+        return _preview_drop_folder(plan)
+
+    def leftovers() -> tuple[LeftoverEntry, ...]:
+        """D-168: run folders a cleanup did not empty (a cleaned one holds
+        only its proof files and is not listed) and staging tables."""
+
+        found = [
+            LeftoverEntry(
+                kind=directory.kind,
+                byte_count=directory.byte_count,
+                order_id=directory.order_id,
+                run_ts=directory.run_ts,
+            )
+            for directory in batch_local.leftover_run_directories(run_root)
+        ]
+        found.extend(
+            LeftoverEntry(kind="staging_table", byte_count=size, staging_table=name)
+            for name, size in database.staging_tables()
+        )
+        return tuple(found)
+
     return BatchRuntime(
         scan=scan,
         fingerprint_hex_chars=n,
@@ -1533,4 +2122,11 @@ def production_runtime(
         cleanup=lambda discovered: batch_local.clean_run_directory(
             run_root, discovered.manifest.order_id, discovered.run_timestamp
         ),
+        drop_folder=drop_folder,
+        plan_drop_folder=plan_drop_folder,
+        last_published=lambda order_id: _last_published_entry(
+            database.last_published(order_id)
+        ),
+        owned_tables=lambda order_id: tuple(database.owned_tables(order_id)),
+        leftovers=leftovers,
     )
