@@ -646,6 +646,76 @@ class ReaderVerificationFailureTest(unittest.TestCase):
         _forbidden_text_absent(self, stdout, stderr)
 
 
+class _NonSpatialReaderCursor:
+    """The reader login's view of an order whose only published table has
+    no geometry column: the catalogue lookup finds no ``geom`` column, a
+    plain read returns rows, any GiST query raises as the real server does
+    (``column "geom" does not exist``), and the write probe is denied."""
+
+    def __init__(self, connection):
+        self._connection = connection
+        self._rows = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def execute(self, query, params=None):
+        text = query if isinstance(query, str) else query.as_string(None)
+        self._connection.executed.append(text)
+        self._rows = []
+        if "INSERT INTO" in text:
+            raise publish.pg_errors.InsufficientPrivilege("denied")
+        if "geom &&" in text:
+            raise publish.pg_errors.UndefinedColumn('column "geom" does not exist')
+        if "information_schema.tables" in text:
+            self._rows = [("vmadd_address",)]
+        elif "LIMIT 10" in text:
+            self._rows = [(1,), (2,)]
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+class _NonSpatialReaderConnection:
+    def __init__(self):
+        self.executed = []
+        self.closed = False
+
+    def cursor(self):
+        return _NonSpatialReaderCursor(self)
+
+    def rollback(self):
+        pass
+
+    def commit(self):
+        pass
+
+    def close(self):
+        self.closed = True
+
+
+class NonSpatialReaderVerificationTest(unittest.TestCase):
+    """No database. 09-11 Rule 1 (D-174 run 1): ``publish_order.main``
+    composes the REAL ``verify_reader_access``; an order whose only
+    published table is non-spatial now publishes (exit 0) instead of
+    failing ``reader_verification_failed`` on a GiST query against a table
+    with no ``geom`` column."""
+
+    def test_non_spatial_only_order_publishes(self):
+        connection = _NonSpatialReaderConnection()
+        with _patched_pipeline(verify_reader_access=publish.verify_reader_access), patch.object(
+            publish.psycopg, "connect", return_value=connection
+        ):
+            exit_code, stdout, stderr = _run_main_capturing_output()
+        self.assertEqual(0, exit_code, stderr)
+        self.assertEqual("", stderr)
+        self.assertFalse([s for s in connection.executed if "geom &&" in s])
+        self.assertTrue(connection.closed)
+
+
 class InternalFailureTest(unittest.TestCase):
     """No database. Any unanticipated exception -- never a typed closed
     failure -- maps to the one fixed ``INTERNAL_FAILURE``, with no

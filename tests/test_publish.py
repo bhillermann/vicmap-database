@@ -1889,6 +1889,7 @@ class _FakeReaderCursor:
     def execute(self, query, params=None):
         text = query if isinstance(query, str) else query.as_string(None)
         self._connection.executed.append(text)
+        self._connection.executed_params.append(params)
         if "SET statement_timeout" in text or "SET lock_timeout" in text:
             return
         if "INSERT INTO" in text:
@@ -1905,6 +1906,12 @@ class _FakeReaderCursor:
             if self._connection.discovery_error is not None:
                 raise self._connection.discovery_error
             self._rows = list(self._connection.discovered_rows)
+        elif "information_schema.columns" in text:
+            self._rows = list(self._connection.geometry_rows)
+        elif "LIMIT 10" in text and "ST_Transform" not in text:
+            if self._connection.read_error is not None:
+                raise self._connection.read_error
+            self._rows = list(self._connection.read_rows)
         elif "ST_Transform" in text:
             self._rows = list(self._connection.spatial_rows)
         else:
@@ -1928,9 +1935,18 @@ class _FakeReaderConnection:
         deny_write=True,
         discovery_error=None,
         write_error=None,
+        geometry_rows=(),
+        read_rows=(),
+        read_error=None,
     ):
         self.executed: list[str] = []
+        self.executed_params: list = []
         self.discovered_rows = discovered_rows
+        # 09-11 Rule 1: the tables the reader's catalogue query reports as
+        # having a ``geom`` geometry column, and the plain read proof's rows.
+        self.geometry_rows = geometry_rows
+        self.read_rows = read_rows
+        self.read_error = read_error
         self.spatial_rows = spatial_rows
         self.deny_write = deny_write
         self.discovery_error = discovery_error
@@ -1964,6 +1980,7 @@ class ReaderVerificationTest(unittest.TestCase):
             discovered_rows=[("vmadd_address",)],
             spatial_rows=[(1,), (2,)],
             deny_write=True,
+            geometry_rows=[("vmadd_address",)],
         )
         params.update(overrides)
         return _FakeReaderConnection(**params)
@@ -2101,6 +2118,153 @@ class ReaderVerificationTest(unittest.TestCase):
                     published_tables=("vmadd_address",),
                 )
         self.assertTrue(connection.closed)
+
+
+class SpatialProbeTargetTest(unittest.TestCase):
+    """No database. 09-11 Rule 1 (D-174 run 1): the GiST query runs against
+    the first published table, in published order, that has a geometry
+    column; ``None`` when no published table has one."""
+
+    def test_first_published_spatial_table_wins(self):
+        self.assertEqual(
+            "b",
+            publish._spatial_probe_target(("a", "b", "c"), ("c", "b")),
+        )
+
+    def test_all_spatial_picks_the_first_published(self):
+        self.assertEqual(
+            "a",
+            publish._spatial_probe_target(("a", "b"), ("b", "a")),
+        )
+
+    def test_no_spatial_table_is_none(self):
+        self.assertIsNone(publish._spatial_probe_target(("a", "b"), ()))
+
+    def test_a_geometry_table_outside_the_published_set_is_ignored(self):
+        self.assertIsNone(publish._spatial_probe_target(("a",), ("z",)))
+
+
+class ReaderVerificationSpatialSelectionTest(unittest.TestCase):
+    """No database. 09-11 Rule 1 (D-174 run 1): an order whose published
+    tables are all non-spatial failed ``reader_verification_failed``, because
+    the GiST query always ran against ``published_tables[0]`` and a table
+    with no ``geom`` column raises. The spatial query now runs against the
+    first spatial published table; with none, a plain ``LIMIT 10`` read of
+    ``published_tables[0]`` is the read proof and ``spatial_query_row_count``
+    is 0. Discovery and the write-denial probe are unchanged."""
+
+    def _verify(self, connection, tables):
+        with patch.object(publish.psycopg, "connect", return_value=connection):
+            return publish.verify_reader_access(
+                _publish_policy(),
+                reader_password="sentinel-secret",
+                published_tables=tables,
+            )
+
+    @staticmethod
+    def _statements(connection, marker):
+        return [s for s in connection.executed if marker in s]
+
+    def test_non_spatial_only_order_passes_with_a_plain_read_proof(self):
+        connection = _FakeReaderConnection(
+            discovered_rows=[("vmprop_parcel",)],
+            spatial_rows=[(1,)],
+            geometry_rows=[],
+            read_rows=[(1,), (2,), (3,)],
+        )
+        result = self._verify(connection, ("vmprop_parcel",))
+
+        self.assertEqual(0, result.spatial_query_row_count)
+        self.assertIsNone(result.spatial_query_table)
+        self.assertTrue(result.write_denied)
+        self.assertEqual([], self._statements(connection, "ST_Transform"))
+        reads = [
+            s
+            for s in connection.executed
+            if "LIMIT 10" in s and "ST_Transform" not in s
+        ]
+        self.assertEqual(1, len(reads))
+        self.assertIn('"vicmap"."vmprop_parcel"', reads[0])
+        inserts = self._statements(connection, "INSERT INTO")
+        self.assertEqual(1, len(inserts))
+        self.assertIn('"vicmap"."vmprop_parcel"', inserts[0])
+        self.assertTrue(connection.closed)
+
+    def test_mixed_order_with_a_non_spatial_first_table_queries_the_spatial_one(self):
+        connection = _FakeReaderConnection(
+            discovered_rows=[("vmprop_parcel",), ("vmprop_parcel_view",)],
+            spatial_rows=[(1,), (2,), (3,), (4,)],
+            geometry_rows=[("vmprop_parcel_view",)],
+        )
+        result = self._verify(connection, ("vmprop_parcel", "vmprop_parcel_view"))
+
+        self.assertEqual(4, result.spatial_query_row_count)
+        self.assertEqual("vmprop_parcel_view", result.spatial_query_table)
+        spatial = self._statements(connection, "ST_Transform")
+        self.assertEqual(1, len(spatial))
+        self.assertIn('"vicmap"."vmprop_parcel_view"', spatial[0])
+        self.assertNotIn('"vicmap"."vmprop_parcel" ', spatial[0])
+        # The write-denial probe still targets published_tables[0].
+        inserts = self._statements(connection, "INSERT INTO")
+        self.assertEqual(1, len(inserts))
+        self.assertIn('INSERT INTO "vicmap"."vmprop_parcel" ', inserts[0])
+        self.assertTrue(result.write_denied)
+
+    def test_all_spatial_order_queries_the_first_published_table(self):
+        connection = _FakeReaderConnection(
+            discovered_rows=[("hy_a",), ("hy_b",)],
+            spatial_rows=[(1,), (2,)],
+            # The catalogue's own order must not decide the probe.
+            geometry_rows=[("hy_b",), ("hy_a",)],
+        )
+        result = self._verify(connection, ("hy_a", "hy_b"))
+
+        self.assertEqual(2, result.spatial_query_row_count)
+        self.assertEqual("hy_a", result.spatial_query_table)
+        spatial = self._statements(connection, "ST_Transform")
+        self.assertEqual(1, len(spatial))
+        self.assertIn('"vicmap"."hy_a"', spatial[0])
+        self.assertEqual(
+            [],
+            [s for s in connection.executed if "LIMIT 10" in s and "ST_Transform" not in s],
+        )
+
+    def test_geometry_lookup_is_scoped_to_the_schema_and_the_published_tables(self):
+        connection = _FakeReaderConnection(
+            discovered_rows=[("a",)], geometry_rows=[("a",)], spatial_rows=[(1,)]
+        )
+        self._verify(connection, ("a", "b"))
+
+        lookups = [
+            (text, params)
+            for text, params in zip(connection.executed, connection.executed_params)
+            if "information_schema.columns" in text
+        ]
+        self.assertEqual(1, len(lookups))
+        text, params = lookups[0]
+        self.assertIn("column_name = 'geom'", text)
+        self.assertIn("udt_name = 'geometry'", text)
+        self.assertEqual(("vicmap", ["a", "b"]), tuple(params))
+
+    def test_a_failing_plain_read_proof_is_reader_verification_failed(self):
+        connection = _FakeReaderConnection(
+            discovered_rows=[("vmprop_parcel",)],
+            geometry_rows=[],
+            read_error=RuntimeError("permission denied"),
+        )
+        with self.assertRaises(publish.ReaderVerificationFailed):
+            self._verify(connection, ("vmprop_parcel",))
+        self.assertEqual([], self._statements(connection, "INSERT INTO"))
+        self.assertTrue(connection.closed)
+
+    def test_a_writable_reader_is_still_caught_on_a_non_spatial_order(self):
+        connection = _FakeReaderConnection(
+            discovered_rows=[("vmprop_parcel",)],
+            geometry_rows=[],
+            deny_write=False,
+        )
+        with self.assertRaises(publish.ReaderWriteNotDenied):
+            self._verify(connection, ("vmprop_parcel",))
 
 
 class ReadLayerValidationsTest(unittest.TestCase):
@@ -3464,6 +3628,106 @@ class LiveReaderVerificationTest(_LivePublishMixin, unittest.TestCase):
 
         self.assertEqual((target,), verification.tables_discovered)
         # Only the in-Victoria rows fall inside the transformed envelope.
+        self.assertEqual(len(self._VICTORIA_POINTS), verification.spatial_query_row_count)
+        self.assertIs(True, verification.write_denied)
+
+    def _mixed_fixture(self, *, with_spatial):
+        """09-11 Rule 1: a published schema holding a non-spatial
+        ``(gid, name)`` table and, when ``with_spatial``, a point table, both
+        selectable by a fresh reader login. Returns (policy, plain, spatial)."""
+
+        self._require_live()
+        connection = self._open_superuser()
+        self.addCleanup(connection.close)
+        sql = publish.sql
+
+        pid = os.getpid()
+        tag = "m" if with_spatial else "n"
+        pub_schema = f"livetest_rv{tag}pub_{pid}"
+        stg_schema = f"livetest_rv{tag}stg_{pid}"
+        reader_role = f"livetest_rv{tag}rdr_{pid}"
+        plain = f"livetest_rv{tag}plain_{pid}"
+        spatial = f"livetest_rv{tag}geo_{pid}"
+
+        self._register_fixture_cleanup(
+            connection,
+            schemas=(pub_schema,),
+            roles=(reader_role,),
+            owned_targets=(plain, spatial),
+        )
+
+        with connection.cursor() as cursor:
+            cursor.execute(
+                sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(
+                    sql.Identifier(pub_schema)
+                )
+            )
+            cursor.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(pub_schema)))
+            cursor.execute(
+                sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+                    sql.Identifier(reader_role), sql.Literal(self._READER_PASSWORD)
+                )
+            )
+            cursor.execute(
+                sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(
+                    sql.Identifier(pub_schema), sql.Identifier(reader_role)
+                )
+            )
+            cursor.execute(
+                sql.SQL("CREATE TABLE {} (gid bigint PRIMARY KEY, name text)").format(
+                    sql.Identifier(pub_schema, plain)
+                )
+            )
+            cursor.execute(
+                sql.SQL("INSERT INTO {} (gid, name) VALUES (1, 'a'), (2, 'b')").format(
+                    sql.Identifier(pub_schema, plain)
+                )
+            )
+            granted = [plain]
+            if with_spatial:
+                self._create_point_table(
+                    cursor,
+                    pub_schema,
+                    spatial,
+                    gist_index=f"livetest_rv{tag}_gix_{pid}",
+                    points=self._VICTORIA_POINTS + (self._OUTSIDE_POINT,),
+                )
+                granted.append(spatial)
+            for table in granted:
+                cursor.execute(
+                    sql.SQL("GRANT SELECT ON {} TO {}").format(
+                        sql.Identifier(pub_schema, table), sql.Identifier(reader_role)
+                    )
+                )
+
+        policy = self._superuser_loader_policy(
+            stg_schema=stg_schema, pub_schema=pub_schema, reader_role=reader_role
+        )
+        return policy, plain, spatial
+
+    def test_non_spatial_only_order_passes_with_a_plain_read_proof(self):
+        policy, plain, _ = self._mixed_fixture(with_spatial=False)
+
+        verification = publish.verify_reader_access(
+            policy, reader_password=self._READER_PASSWORD, published_tables=(plain,)
+        )
+
+        self.assertEqual((plain,), verification.tables_discovered)
+        self.assertEqual(0, verification.spatial_query_row_count)
+        self.assertIsNone(verification.spatial_query_table)
+        self.assertIs(True, verification.write_denied)
+
+    def test_mixed_order_with_non_spatial_first_queries_the_spatial_table(self):
+        policy, plain, spatial = self._mixed_fixture(with_spatial=True)
+
+        verification = publish.verify_reader_access(
+            policy,
+            reader_password=self._READER_PASSWORD,
+            published_tables=(plain, spatial),
+        )
+
+        self.assertEqual(tuple(sorted((plain, spatial))), verification.tables_discovered)
+        self.assertEqual(spatial, verification.spatial_query_table)
         self.assertEqual(len(self._VICTORIA_POINTS), verification.spatial_query_row_count)
         self.assertIs(True, verification.write_denied)
 
