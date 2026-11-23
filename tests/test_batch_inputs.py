@@ -1115,5 +1115,440 @@ class ProductionDryRunTest(_InputsCase):
         return {"drop": self.drop_dir, "artifacts": self.artifacts, "runs": self.runs}
 
 
+# ======================================================================
+# Task 3: audit-sourced report data (RPT-01b, RPT-02b, D-163, D-168, D-169)
+# and SIGTERM (D-25)
+# ======================================================================
+
+OKV_TABLES = ("okv_layer_b", "okv_layer_a")
+LEFTOVER_STAGING = "staged_layer_20261001t000000z"
+EARLIER_RUN_TS = "20261001T000000Z"
+OTHER_ORDER = "OTH001"
+
+
+class BatchReportDataTest(_InputsCase):
+    """batch.json's audit-sourced fields from real records, through the
+    production runtime."""
+
+    def setUp(self):
+        super().setUp()
+        self.okv_sha = self.place_zip("OKV001", "graph-id-OKV001")
+        self.database.published_shas["OKV001"] = {self.okv_sha}
+        self.database.last_published_records["OKV001"] = audit.LastPublishedRecord(
+            artifact_sha256=self.okv_sha,
+            message_fingerprint=_fingerprint("graph-id-OKV001"),
+            origin="email_download",
+            run_ts=EARLIER_RUN_TS,
+            status="published",
+            published_at=datetime(2026, 10, 1, 0, 10, tzinfo=timezone.utc),
+        )
+        self.database.owned["OKV001"] = OKV_TABLES
+        self.database.staging = ((LEFTOVER_STAGING, 8192),)
+        # An earlier failed run directory still holding its unpacked delivery.
+        self.earlier = self.runs / "AAA111" / EARLIER_RUN_TS
+        (self.earlier / "delivery").mkdir(parents=True)
+        (self.earlier / "delivery" / "layer.dat").write_bytes(b"x" * 1234)
+
+    def _earlier_bytes(self):
+        # The run directory, its one sub-directory and its one file, lstat-sized.
+        return (
+            os.lstat(self.earlier).st_size
+            + os.lstat(self.earlier / "delivery").st_size
+            + 1234
+        )
+
+    def _graph(self, *extra):
+        return _FakeGraph(
+            [
+                _message("DWN001", DOWNLOADABLE_RECEIVED),
+                _message("OKV001", EXPIRED_RECEIVED),
+                _message("WAI001", EXPIRED_RECEIVED),
+                *extra,
+            ]
+        )
+
+    def test_the_report_fields_come_from_the_audit_records(self):
+        code, stdout, stderr = self.run_cli(self._graph())
+
+        self.assertEqual(0, code, stderr)
+        self.assertEqual("", stderr)
+        built = self.batch_report()
+
+        okv = self.row(built, "OKV001")
+        self.assertEqual("skipped_published", okv["load_status"])
+        self.assertEqual(
+            {
+                "artifact_sha256_prefix": self.okv_sha[:16],
+                "message_fingerprint": _fingerprint("graph-id-OKV001"),
+                "run_ts": "20261001T000000Z",
+                "published_at": "2026-10-01T00:10:00.000000+00:00",
+                "origin": "email_download",
+            },
+            okv["last_published_delivery"],
+        )
+        # Not loaded this run: the tables it owns, sorted.
+        self.assertEqual(["okv_layer_a", "okv_layer_b"], okv["target_tables"])
+        self.assertEqual(2, okv["layers"])
+        self.assertEqual("not_applicable", okv["download"])
+
+        dwn = self.row(built, "DWN001")
+        self.assertEqual("published", dwn["load_status"])
+        self.assertEqual("none", dwn["last_published_delivery"])
+        self.assertEqual({"link_age_seconds": 86100, "result": "downloaded"}, dwn["download"])
+        run_directory = self.runs / "DWN001" / "20261118T000000Z"
+        manifest = json.loads((run_directory / "manifest.json").read_text("utf-8"))
+        self.assertEqual(
+            sorted(layer["target_table"] for layer in manifest["layers"]), dwn["target_tables"]
+        )
+
+        wai = self.row(built, "WAI001")
+        self.assertEqual("waiting_for_zip", wai["load_status"])
+        # Owning nothing says nothing about an order's tables.
+        self.assertEqual("not_yet_known", wai["target_tables"])
+        self.assertEqual("none", wai["last_published_delivery"])
+
+        # Owned tables are read only for orders that did not reach discovery.
+        owned_reads = sorted(c[1] for c in self.database.calls if c[0] == "owned_tables")
+        self.assertEqual(["OKV001", "WAI001"], owned_reads)
+
+        self.assertEqual(
+            {
+                "run_directories": [
+                    {
+                        "order_id": "AAA111",
+                        "run_ts": "20261001T000000Z",
+                        "kind": "run",
+                        "byte_count": self._earlier_bytes(),
+                    }
+                ],
+                "staging_tables": [{"name": LEFTOVER_STAGING, "byte_count": 8192}],
+                "totals": {
+                    "run_directories": 1,
+                    "run_directory_bytes": self._earlier_bytes(),
+                    "staging_tables": 1,
+                    "staging_table_bytes": 8192,
+                },
+            },
+            built["leftovers"],
+        )
+        self.assertEqual([], built["collisions"])
+        self.assertEqual(0, built["totals"]["collisions"])
+        self.assertEqual("not_checked", built["database_free_space"])
+        # The reads came after the last order and before the finish.
+        names = self.database.names()
+        self.assertLess(
+            max(i for i, n in enumerate(names) if n == "record_order_result"),
+            names.index("staging_tables"),
+        )
+        self.assertLess(names.index("staging_tables"), names.index("finish_run"))
+
+    def test_an_ownership_refusal_is_one_collision_and_one_action(self):
+        def refuse(order_id, targets):
+            if order_id != "TRC001":
+                return None
+            return audit.OwnershipRefused(
+                decision=audit.OwnershipDecision.OWNED_BY_OTHER_ORDER,
+                target_table=targets[0],
+                owner_order_id=OTHER_ORDER,
+            )
+
+        self.database.ownership_refusal = refuse
+        graph = self._graph(_message("TRC001", DOWNLOADABLE_RECEIVED + timedelta(minutes=1)))
+
+        code, stdout, stderr = self.run_cli(graph)
+
+        self.assertEqual(1, code)
+        (call,) = [c for c in self.database.calls if c[0] == "preflight_ownership" and c[1] == "TRC001"]
+        table = call[2][0]
+        built = self.batch_report()
+        expected = {
+            "target_table": table,
+            "order_id": "TRC001",
+            "owner_order_id": OTHER_ORDER,
+            "reason": "pub_target_owned_by_other_order",
+        }
+        self.assertEqual([expected], built["collisions"])
+        self.assertEqual(1, built["totals"]["collisions"])
+        actions = [a for a in built["operator_actions"] if a["action"] == "resolve_target_table_collision"]
+        self.assertEqual([{"action": "resolve_target_table_collision", **expected}], actions)
+        self.assertEqual("failed", self.row(built, "TRC001")["load_status"])
+        # D-25: the refused order's run directory is kept and listed.
+        listed = [
+            (row["order_id"], row["kind"]) for row in built["leftovers"]["run_directories"]
+        ]
+        self.assertEqual([("AAA111", "run"), ("TRC001", "run")], listed)
+
+    def test_the_unowned_and_not_a_table_refusals_name_no_owner(self):
+        for decision, reason in (
+            (audit.OwnershipDecision.UNOWNED_LIVE, "pub_target_unowned"),
+        ):
+            with self.subTest(reason=reason):
+                self.database.ownership_refusal = lambda order_id, targets, d=decision: (
+                    audit.OwnershipRefused(decision=d, target_table=targets[0], owner_order_id=None)
+                    if order_id == "DWN001"
+                    else None
+                )
+                code, _stdout, _stderr = self.run_cli(self._graph())
+                self.assertEqual(1, code)
+                (collision,) = self.batch_report()["collisions"]
+                self.assertEqual(
+                    ("DWN001", "not_applicable", reason),
+                    (collision["order_id"], collision["owner_order_id"], collision["reason"]),
+                )
+
+    def test_a_failed_report_read_is_db_audit_read_failed_and_exit_1(self):
+        for read in ("last_published", "owned_tables", "staging_tables"):
+            with self.subTest(read=read):
+                self.database = FakeDatabase()
+                self.database.published_shas["OKV001"] = {self.okv_sha}
+                self.database.read_errors[read] = audit.ConnectionFailed()
+                shutil.rmtree(self.root / "reports", ignore_errors=True)
+                shutil.rmtree(self.runs / "DWN001", ignore_errors=True)
+
+                code, stdout, stderr = self.run_cli(self._graph())
+
+                self.assertEqual(1, code)
+                (failure,) = self.lines(stderr)
+                self.assertEqual("db_audit_read_failed", failure["reason"])
+                self.assertNotIn("order_id", failure)
+                built = self.batch_report()
+                for order_id in ("DWN001", "OKV001", "WAI001"):
+                    self.assertEqual(
+                        "not_yet_known", self.row(built, order_id)["last_published_delivery"]
+                    )
+                self.assertEqual("not_yet_known", self.row(built, "OKV001")["target_tables"])
+                self.assertEqual("not_yet_known", built["leftovers"])
+                # This run's own facts are still reported.
+                self.assertEqual("published", self.row(built, "DWN001")["load_status"])
+                self.assertNotEqual("not_yet_known", self.row(built, "DWN001")["target_tables"])
+                self.assertEqual([], built["collisions"])
+                self.assertEqual([("finish_run", "completed_with_failures")], self.finish())
+
+    def test_a_malformed_record_is_a_failed_read_not_a_broken_report(self):
+        for label, change in (
+            ("bad_origin", {"last_published": "origin"}),
+            ("bad_table", {"owned": ("Not A Table",)}),
+        ):
+            with self.subTest(case=label):
+                self.database = FakeDatabase()
+                self.database.published_shas["OKV001"] = {self.okv_sha}
+                if "owned" in change:
+                    self.database.owned["OKV001"] = change["owned"]
+                else:
+                    self.database.last_published_records["OKV001"] = audit.LastPublishedRecord(
+                        artifact_sha256=self.okv_sha,
+                        message_fingerprint=_fingerprint("graph-id-OKV001"),
+                        origin="carrier_pigeon",
+                        run_ts=EARLIER_RUN_TS,
+                        status="published",
+                        published_at=datetime(2026, 10, 1, tzinfo=timezone.utc),
+                    )
+                shutil.rmtree(self.root / "reports", ignore_errors=True)
+                shutil.rmtree(self.runs / "DWN001", ignore_errors=True)
+
+                code, _stdout, stderr = self.run_cli(self._graph())
+
+                self.assertEqual(1, code)
+                self.assertEqual(["db_audit_read_failed"], [f["reason"] for f in self.lines(stderr)])
+                self.assertEqual("not_yet_known", self.batch_report()["leftovers"])
+
+    def test_the_dry_run_reports_the_audit_fields_too(self):
+        code, _stdout, stderr = self.run_cli(self._graph(), "--dry-run")
+
+        self.assertEqual(0, code, stderr)
+        built = self.batch_report()
+        okv = self.row(built, "OKV001")
+        self.assertEqual("20261001T000000Z", okv["last_published_delivery"]["run_ts"])
+        self.assertEqual(["okv_layer_a", "okv_layer_b"], okv["target_tables"])
+        self.assertEqual(1, built["leftovers"]["totals"]["staging_tables"])
+
+
+class LastPublishedEntryTest(unittest.TestCase):
+    """RPT-01b: the report's view of one audit record; nothing guessed."""
+
+    SHA = "a" * 64
+
+    def _record(self, **changes):
+        fields = {
+            "artifact_sha256": self.SHA,
+            "message_fingerprint": "b" * 16,
+            "origin": "operator_zip",
+            "run_ts": EARLIER_RUN_TS,
+            "status": "recognised",
+            "published_at": datetime(2026, 10, 1, tzinfo=timezone.utc),
+        }
+        fields.update(changes)
+        return audit.LastPublishedRecord(**fields)
+
+    def test_no_record_is_none(self):
+        self.assertEqual(report.NONE, batch._last_published_entry(None))
+
+    def test_a_full_record_maps_field_for_field(self):
+        self.assertEqual(
+            report.LastPublishedEntry(
+                artifact_sha256=self.SHA,
+                message_fingerprint="b" * 16,
+                run_ts=EARLIER_RUN_TS,
+                published_at=datetime(2026, 10, 1, tzinfo=timezone.utc),
+                origin="operator_zip",
+            ),
+            batch._last_published_entry(self._record()),
+        )
+
+    def test_a_record_with_no_time_or_fingerprint_is_not_yet_known(self):
+        for change in ({"published_at": None}, {"message_fingerprint": None}):
+            with self.subTest(change=change):
+                self.assertEqual(
+                    report.NOT_YET_KNOWN, batch._last_published_entry(self._record(**change))
+                )
+
+    def test_anything_else_is_refused(self):
+        with self.assertRaises(ValueError):
+            batch._last_published_entry({"artifact_sha256": self.SHA})
+
+
+class ProductionReportReadsTest(unittest.TestCase):
+    """Each new ProductionDatabase read is one read transaction calling its
+    audit reader with the loader password and the right arguments."""
+
+    def setUp(self):
+        policy = audit.AuditPolicy(
+            host="db.invalid",
+            port=5432,
+            dbname="gis",
+            user="loader",
+            publish_schema="vicmap",
+            connect_timeout_seconds=5,
+            statement_timeout_seconds=60,
+            lock_timeout_seconds=5,
+        )
+        staging_policy = mock.Mock(spec=batch.staging.StagingPolicy)
+        staging_policy.staging_schema = "vicmap_staging"
+        publish_policy = mock.Mock(spec=batch.publish.PublishPolicy)
+        self.audit_policy = policy
+        with mock.patch.object(batch.staging, "StagingPolicy", mock.Mock), mock.patch.object(
+            batch.publish, "PublishPolicy", mock.Mock
+        ):
+            self.database = batch.ProductionDatabase(
+                staging_policy=staging_policy,
+                publish_policy=publish_policy,
+                audit_policy=policy,
+                loader_password=DB_PASSWORD,
+                reader_password=READER_PASSWORD,
+                fingerprint_hex_chars=16,
+            )
+        self.cursor = object()
+        self.transactions: list = []
+
+        @contextlib.contextmanager
+        def read_transaction(policy, password):
+            self.transactions.append((policy, password))
+            yield self.cursor
+
+        patcher = mock.patch.object(audit, "read_transaction", side_effect=read_transaction)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_last_published(self):
+        record = object()
+        with mock.patch.object(audit, "read_last_published", return_value=record) as reader:
+            self.assertIs(record, self.database.last_published("OKV001"))
+        reader.assert_called_once_with(self.cursor, order_id="OKV001")
+        self.assertEqual([(self.audit_policy, DB_PASSWORD)], self.transactions)
+
+    def test_owned_tables(self):
+        with mock.patch.object(audit, "read_owned_tables", return_value=("t_a",)) as reader:
+            self.assertEqual(("t_a",), self.database.owned_tables("OKV001"))
+        reader.assert_called_once_with(self.cursor, order_id="OKV001")
+        self.assertEqual([(self.audit_policy, DB_PASSWORD)], self.transactions)
+
+    def test_staging_tables(self):
+        with mock.patch.object(audit, "read_staging_tables", return_value=(("s", 1),)) as reader:
+            self.assertEqual((("s", 1),), self.database.staging_tables())
+        reader.assert_called_once_with(self.cursor, staging_schema="vicmap_staging")
+        self.assertEqual([(self.audit_policy, DB_PASSWORD)], self.transactions)
+
+
+class _Terminated(Exception):
+    """Raised by the test's own SIGTERM guard: reaching it means the batch
+    installed no handler of its own (and the test process survives)."""
+
+
+def _guard(signum, frame):
+    raise _Terminated()
+
+
+class _TerminatingDatabase(FakeDatabase):
+    """Sends SIGTERM to this very process from inside the stage step."""
+
+    def __init__(self):
+        super().__init__()
+        self.handler_during_stage = None
+
+    def stage(self, discovered):
+        super().stage(discovered)
+        self.handler_during_stage = signal.getsignal(signal.SIGTERM)
+        os.kill(os.getpid(), signal.SIGTERM)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            time.sleep(0.01)  # the Python-level handler runs here
+        raise AssertionError("SIGTERM was never delivered")
+
+
+class SignalTest(_InputsCase):
+    """D-25: a plain ``kill`` records an interrupted run and keeps its files."""
+
+    def setUp(self):
+        super().setUp()
+        previous = signal.signal(signal.SIGTERM, _guard)
+        self.addCleanup(signal.signal, signal.SIGTERM, previous)
+
+    def test_sigterm_during_an_order_records_interrupted_and_keeps_the_files(self):
+        self.database = _TerminatingDatabase()
+        graph = _FakeGraph([_message("DWN001", DOWNLOADABLE_RECEIVED)])
+
+        with self.assertRaises(SystemExit) as caught:
+            self.run_cli(graph)
+
+        self.assertEqual(143, caught.exception.code)
+        self.assertIs(batch._raise_terminated, self.database.handler_during_stage)
+        self.assertEqual([("finish_run", "interrupted")], self.finish())
+        self.assertNotIn("publish", self.database.names())
+        self.assertNotIn("record_order_result", self.database.names())
+        # The previous handler is back.
+        self.assertIs(_guard, signal.getsignal(signal.SIGTERM))
+        # The zip and the whole run directory are kept.
+        self.assertTrue((self.artifacts / "Order_DWN001.zip").is_file())
+        run_directory = self.runs / "DWN001" / "20261118T000000Z"
+        kept = {path.name for path in run_directory.iterdir()}
+        self.assertTrue(kept > {"manifest.json", "manifest.json.sha256", "db_load_staged_layer.stderr"})
+        self.assertEqual(("unlock",), self.database.calls[-1])
+        self.assertTrue(self.lock_is_free())
+        self.assertFalse((self.root / "reports").exists())
+
+    def test_a_normal_run_and_a_failed_run_restore_the_previous_handler(self):
+        for extra in ((), ("--dry-run",), ("--accept-review", "ZZZ999:0123456789abcdef")):
+            with self.subTest(extra=extra):
+                self.database = FakeDatabase()
+                shutil.rmtree(self.root / "reports", ignore_errors=True)
+                shutil.rmtree(self.runs, ignore_errors=True)
+                shutil.rmtree(self.artifacts, ignore_errors=True)
+                self.run_cli(_FakeGraph([_message("DWN001", DOWNLOADABLE_RECEIVED)]), *extra)
+                self.assertIs(_guard, signal.getsignal(signal.SIGTERM))
+
+    def test_off_the_main_thread_no_handler_is_installed_and_nothing_fails(self):
+        seen: list = []
+
+        def run():
+            with batch._sigterm_as_exit():
+                seen.append(signal.getsignal(signal.SIGTERM))
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join(timeout=30)
+        self.assertEqual([_guard], seen)
+        self.assertIs(_guard, signal.getsignal(signal.SIGTERM))
+
+
 if __name__ == "__main__":
     unittest.main()
