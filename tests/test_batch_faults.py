@@ -919,7 +919,9 @@ class _Row:
     ``run_dir`` is "none" (no run folder exists), "full" (a run folder was
     kept whole) or "any" (discovery's own cleanup decides; only cleanup by
     the batch is ruled out). ``committed`` says the promotion committed
-    before the fault; ``recorded`` that the order has a run_orders row.
+    before the fault; ``recorded`` that the order has a run_orders row;
+    ``transport`` that a download session was opened for the order (a
+    refusal before the download must never reach the transport).
     """
 
     name: str
@@ -934,6 +936,7 @@ class _Row:
     staging_table: str | None = None
     committed: bool = False
     recorded: bool = True
+    transport: bool = True
 
 
 def _refetch(value):
@@ -1115,33 +1118,34 @@ _SIDECAR_NAME = f"Order_{FAULTED}{download.PROVENANCE_SIDECAR_SUFFIX}"
 FAULT_MATRIX = (
     # -- the re-fetch and re-verification of the selected ready mail --
     _Row("refetch_graph_auth_failed", "failed", "graph_auth_failed",
-         _refetch_error(GraphAuthenticationFailed), zip_kept=False),
+         _refetch_error(GraphAuthenticationFailed), zip_kept=False, transport=False),
     _Row("refetch_mailbox_access_failed", "failed", "mailbox_access_failed",
-         _refetch_error(MailboxAccessFailed), zip_kept=False),
+         _refetch_error(MailboxAccessFailed), zip_kept=False, transport=False),
     _Row("refetch_graph_scan_failed", "failed", "graph_scan_failed",
-         _refetch(GraphScanFailed()), zip_kept=False),
+         _refetch(GraphScanFailed()), zip_kept=False, transport=False),
     _Row("refetch_empty_mime", "failed", "graph_scan_failed",
-         _refetch(b""), zip_kept=False),
+         _refetch(b""), zip_kept=False, transport=False),
     _Row("refetch_origin_unauthenticated", "failed", "origin_unauthenticated",
          _refetch(_ready_mime(FAULTED, _link_body(_url(FAULTED)), AUTH_RESULTS_DKIM_FAIL)),
-         zip_kept=False),
+         zip_kept=False, transport=False),
     _Row("refetch_zero_links", "failed", "candidate_ambiguous",
-         _refetch(_ready_mime(FAULTED, "Your order is ready.\n")), zip_kept=False),
+         _refetch(_ready_mime(FAULTED, "Your order is ready.\n")), zip_kept=False, transport=False),
     _Row("refetch_two_links", "failed", "candidate_ambiguous",
          _refetch(_ready_mime(FAULTED, _link_body(_url(FAULTED), _url(FAULTED, "other")))),
-         zip_kept=False),
+         zip_kept=False, transport=False),
     _Row("refetch_link_names_another_order", "failed", "order_id_mismatch",
-         _refetch(_ready_mime(FAULTED, _link_body(_url("ZZZ999")))), zip_kept=False),
+         _refetch(_ready_mime(FAULTED, _link_body(_url("ZZZ999")))), zip_kept=False, transport=False),
     _Row("refetch_link_off_allowlist", "failed", "download_url_rejected",
          _refetch(_ready_mime(FAULTED, _link_body(_url(FAULTED, host="evil.example.com")))),
-         zip_kept=False),
+         zip_kept=False, transport=False),
     _Row("refetch_unexpected_error", "failed", "internal_failure",
-         _refetch_error(_leaky), zip_kept=False),
+         _refetch_error(_leaky), zip_kept=False, transport=False),
     # -- D-166 check 1 and the older pair's archive --
     _Row("download_space_insufficient", "skipped_disk_space",
          "batch_insufficient_space_for_download",
-         _first_call(batch_local, "download_space_ok", lambda: False), zip_kept=False),
-    _Row("older_pair_archive_fails", "failed", "artifact_write_failed", _archive_fails),
+         _first_call(batch_local, "download_space_ok", lambda: False), zip_kept=False, transport=False),
+    _Row("older_pair_archive_fails", "failed", "artifact_write_failed", _archive_fails,
+         transport=False),
     # -- the download and its sidecar --
     _Row("download_404", "failed", "download_expired_or_missing",
          _download(_status_404), zip_kept=False),
@@ -1345,6 +1349,13 @@ class FaultMatrixTest(_FaultCase):
         entry = self.report_row(built, FAULTED)
         self.assertEqual(
             (status, reason or evidence.NOT_APPLICABLE), (entry["load_status"], entry["reason"])
+        )
+
+        # One download session per order that reached the transport.
+        self.assertEqual(2 if row.transport else 1, len(self.sessions))
+        self.assertEqual(
+            [HEALTHY] + ([FAULTED] if row.transport else []),
+            sorted({_order_from_url(url) for s in self.sessions for url in s.urls}, reverse=True),
         )
 
         # The faulted order's files stay (D-25, D-166).
