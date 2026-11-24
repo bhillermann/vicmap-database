@@ -132,7 +132,7 @@ Plans:
   4. Before an order starts, insufficient free disk space (against a configured multiple of its archive size) skips the order with a recorded reason; after an order publishes successfully, its extracted run directory is removed while the checksummed zip and provenance are retained
   5. Operator can inspect durable Postgres audit records for messages, orders, artifacts, layers, and load outcomes after a run, and re-running the batch skips any order whose (order ID, artifact SHA-256) is already published while retrying orders that previously failed or were awaiting a zip
 
-**Plans**: 10/11 plans executed
+**Plans**: 11/11 plans executed
 
 Plans:
 **Wave 1**
@@ -156,7 +156,7 @@ Plans:
 - [x] 09-10-PLAN.md — Two-run recovery, three crash windows and the per-order fault-injection matrix
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 09-11-PLAN.md — BLOCKING D-174 live proof: reviewed dry run, one full real run checked in QGIS, immediate re-run plus a concurrent invocation
+- [x] 09-11-PLAN.md — BLOCKING D-174 live proof: reviewed dry run, one full real run checked in QGIS, immediate re-run plus a concurrent invocation
 
 ### Phase 10: Baseline Completion Report
 

@@ -5,17 +5,17 @@ milestone_name: Load All Layers
 current_phase: 9 — Batch Orchestrator
 current_phase_name: Batch Orchestrator
 current_plan: 11
-status: executing
-stopped_at: Completed 09-10-PLAN.md
-last_updated: "2026-11-23T01:46:33.308Z"
-last_activity: 2026-11-23
-last_activity_desc: Completed 09-10 (two-run recovery tracer, the three crash windows and a 52-row per-order fault matrix plus 8 run-level faults through the production runtime; no batch.py fix needed)
-state_head: ee856e3c28cfa2f52a6de703ad98f59ed3f38f1d
+status: verifying
+stopped_at: Completed 09-11-PLAN.md
+last_updated: "2026-11-24T01:56:15.629Z"
+last_activity: 2026-11-24
+last_activity_desc: Completed 09-11 (D-174 proven on the work server: 28 orders and 78 tables published, the re-run skips all 28, a concurrent invocation is refused with batch_lock_held; Rule 1 fix to the reader proof for non-spatial tables; follow-up: the batch-lock keepalive window is too tight for VPN)
+state_head: d3e6083f0acdd55a0fbabc1d0a7e3d308151ff6f
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 29
-  completed_plans: 28
+  completed_plans: 29
   percent: 20
 ---
 
@@ -32,7 +32,7 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 
 **Milestone:** v0.2 Load All Layers
 **Current phase:** 9 — Batch Orchestrator
-**Status:** Ready to execute
+**Status:** Phase complete — ready for verification
 
 ## Session Log
 
@@ -47,21 +47,21 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 
 ## Current Position
 
-Phase: 9 (Batch Orchestrator) — EXECUTING
-Current Plan: 11 (09-11, Wave 6; 09-10 is complete)
+Phase: 9 (Batch Orchestrator) — ALL PLANS EXECUTED, READY FOR VERIFICATION
+Current Plan: 11 (09-11, Wave 6; complete)
 Total Plans in Phase: 11
-Status: Executing (10/11 plans complete: 09-01 to 09-10; Wave 5 complete)
-Last activity: 2026-11-23 — Completed 09-10 (re-runs skip published orders, retry failed ones from the zip on disk and keep waiting for missing zips; crash windows (a) intake, (b) committed promotion and (c) lost run_orders row each recover on the next run, (b) through the real recognise_published with no reload; 52 per-order injection points each give one closed outcome, the next order still publishes, the exit follows D-164 and outputs stay redacted; 8 run-level faults exit 1 before any order; 35 of 35 mutants killed; 1823 tests OK, 0 skipped)
+Status: All 11 plans executed (09-01 to 09-11); phase verification pending
+Last activity: 2026-11-24 — Completed 09-11 (D-174 proven on the work server: 28 orders and 78 tables published, the re-run skips all 28, a concurrent invocation is refused with batch_lock_held; Rule 1 fix to the reader proof for non-spatial tables; follow-up: the batch-lock keepalive window is too tight for VPN)
 
-Progress: [█████████░] 10/11 Phase 9 plans; phases 1/5 ([██░░░░░░░░] 20%)
+Progress: [██████████] 11/11 Phase 9 plans; phases 1/5 ([██░░░░░░░░] 20%)
 
 ## Session
 
-**Last session:** 2026-11-23T01:46:33.199Z
-**Stopped at:** Completed 09-10-PLAN.md
+**Last session:** 2026-11-24T01:56:15.504Z
+**Stopped at:** Completed 09-11-PLAN.md
 **Resume file:** None
 
-Next: 09-11 (BLOCKING D-174 live proof at the operator's checkpoints: reviewed dry run, one full real run checked in QGIS, immediate re-run plus a concurrent invocation)
+Next: verify Phase 9 (/gsd-verify-work 9); follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space, D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB)
 
 ## Performance Metrics
 
@@ -129,6 +129,7 @@ Next: 09-11 (BLOCKING D-174 live proof at the operator's checkpoints: reviewed d
 | Phase 09 P08 | 35min | 3 tasks | 4 files |
 | Phase 09 P09 | 68min | 3 tasks | 5 files |
 | Phase 09 P10 | 58min | 3 tasks | 1 files |
+| Phase 09 P11 | 2 days (operator-paced) | 3 tasks | 4 files |
 
 ## Decisions
 
@@ -286,6 +287,8 @@ Next: 09-11 (BLOCKING D-174 live proof at the operator's checkpoints: reviewed d
 - [Phase 9]: 09-09: dry runs keep collisions not_yet_known (no ownership check runs) and apply the same drop-folder run-failure rule to the read-only plan
 - [Phase 09]: 09-10: fault matrix (52 injection points), 8 run-level faults, the two-run recovery tracer and all three crash windows passed against the 09-09 batch.py; no production fix was needed
 - [Phase 09]: 09-10: crash window (b) recovery goes through the real recognise_published over the crashed run's real run directory; a committed promotion is recognised, never reloaded
+- [Phase 09]: 09-11 Rule 1: the reader GiST probe runs on the first published table with a geom geometry column; with none, a plain LIMIT 10 read is the proof and the spatial count is 0
+- [Phase 09]: 09-11: D-174 proven on the work server; vicmap.local.toml stays untracked and points there
 
 ### Pending Todos
 

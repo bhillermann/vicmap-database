@@ -2,8 +2,8 @@
 phase: 09-batch-orchestrator
 plan: 11
 subsystem: batch-orchestrator
-tags: [live-proof, d-174, d-175, d-177, d-180, checkpoint]
-status: in-progress
+tags: [live-proof, d-174, d-175, d-177, d-180, d-163, d-169, checkpoint, rule-1]
+status: complete
 
 requires:
   - phase: 09-batch-orchestrator
@@ -14,20 +14,48 @@ requires:
     provides: the finished batch (1823 tests, OK)
 provides:
   - "Task 1: the read-only readiness slice and the pre-run snapshot"
-affects: []
+  - "Task 2: the operator's dry runs (local database, then the work server)"
+  - "Task 3: D-174 proven on the work server -- 28 orders published, re-run skips all 28, a concurrent invocation refused with batch_lock_held"
+  - "Rule 1 fix: verify_reader_access probes the first spatial published table; a non-spatial-only order passes on a plain read proof"
+affects: [phase-09-verification]
+
+actuals:
+  tokens: 13400
+  tasks: 3
+  commits: 5
 
 plan_head_before: f3e9722d7478a7864d1279c573d3e474c67ea55a
+plan_head_after: d3e6083f0acdd55a0fbabc1d0a7e3d308151ff6f
+commits: 5
 
 key-files:
   created:
     - .planning/phases/09-batch-orchestrator/09-11-SUMMARY.md
-  modified: []
+  modified:
+    - vicmap_acquire/publish.py
+    - tests/test_publish.py
+    - tests/test_publish_order.py
+
+key-decisions:
+  - "Rule 1 (D-174 run 1): the reader GiST probe runs on the first published table with a geom geometry column; with none, a plain LIMIT 10 read is the proof and spatial_query_row_count is 0"
+  - "The live proof was retargeted from the dropped local database to the work server; vicmap.local.toml stays untracked"
+  - "Finding, follow-up only: the batch-lock keepalive window (about 60 s, server-side) is too tight for VPN use, and lock loss is detected only at order boundaries"
+
+metrics:
+  completed: 2026-11-24
+  started: 2026-11-23
 ---
 
-# Phase 9 Plan 11: D-174 Live Proof Summary (in progress)
+# Phase 9 Plan 11: D-174 Live Proof Summary
 
-**Status:** Task 1 is done. Execution is paused at Task 2, the blocking operator dry run.
-Tasks 2 and 3 are run by the operator, and this file is completed after each of them.
+**D-174 proven on the work database server.** After a Rule 1 fix to the reader proof, 28 orders (78 tables) were published. The immediate re-run skipped all 28, and a concurrent invocation was refused with `batch_lock_held`.
+
+**Status:** complete. All three tasks are done; Tasks 2 and 3 were run by the operator.
+- Task 1, the read-only readiness slice: `## Pre-run snapshot`.
+- Task 2, the dry runs: `## D-174 Dry Run`, plus the dry run on the work server in `## D-174 Live Run`.
+- Task 3, the live proof:
+  - `## D-174 Run 1`: run 1 on the old local database, and the reader-proof fix;
+  - `## D-174 Live Run`: the work server.
 
 ## Pre-run snapshot
 
@@ -337,4 +365,190 @@ The seven not-processed orders are the same as in the dry run: six with no_ready
 
 ## D-174 Live Run
 
-Pending: Task 3 on the retargeted server, run by the operator.
+**What happened, in short.** D-174 is proven on the work database server.
+- **Dry run:** exit 0.
+- **Run 2 (over VPN):** published 6 orders, then lost the batch lock at an order boundary and stopped, exit 1.
+- **Run 2b:** completed the rest, exit 0.
+- **Run 3:** the immediate re-run skipped all 28 published orders, exit 0.
+- **A second invocation during run 3** was refused with `batch_lock_held`, exit 1.
+- **Run 1's reader-proof fix is proven live:** the five non-spatial orders that failed in run 1 all published on the server.
+- **QGIS:** the operator reports it looks good.
+
+**Who ran what.**
+- The operator ran every command against the mailbox and the server: the dry run, both real runs, the re-run, the concurrent invocation and the QGIS check.
+- The executor read the operator's logs and the three newest reports, and ran read-only queries as the loader role in a forced read-only session. It wrote nothing to the server.
+
+**The runs and their exit codes.**
+
+| Run | Report | Mode | Exit | Result |
+|-----|--------|------|------|--------|
+| Dry run 2 | 20261123T081723673356Z | dry_run | 0 | 28 use_zip_on_disk, 7 not_processed |
+| Run 2 (from home, over VPN) | none written | batch | 1 | `batch_lock_lost` after 6 published |
+| Run 2b (in the office) | 20261124T002734219671Z | batch | 0 | completed: published 22, skipped_published 6, not_processed 7, failed 0 |
+| Run 3 (immediate re-run) | 20261124T013245960749Z | batch | 0 | completed: skipped_published 28, published 0, not_processed 7, failed 0 |
+| Concurrent `--dry-run` during run 3 | none | dry_run | 1 | refused: `batch_lock_held` |
+
+- Run 2's failure line: `{"event":"failure","hint":"check_the_database_connection_then_rerun","reason":"batch_lock_lost","stage":"batch"}`.
+- **The lock refusal line,** from the second terminal during run 3: `{"event":"failure","hint":"wait_for_the_running_batch_to_finish_then_rerun","reason":"batch_lock_held","stage":"batch"}`, then `exit 1`.
+  - This line comes from the operator's pasted terminal output. It is not in the saved log files.
+  - The optional `ingest_zip.py --drop-folder` refusal was not reported.
+- **In both completed runs (2b and 3):**
+  - recognised, held_for_review, skipped_disk_space and waiting_for_zip were all 0;
+  - drop folder: configured, accepted 0, refused 0, ignored 0, no file left behind;
+  - collisions: 0. Both reports list `collisions: []`, so no `resolve_target_table_collision` action arose.
+
+**Audit rows on the server (read-only, as the loader).**
+- **batch_runs:** three runs, each with a `started` row and a `finished` row.
+
+| Run id | Started (UTC) | Finished (UTC) | Result | Orders | Published | Failed |
+|--------|---------------|----------------|--------|--------|-----------|--------|
+| 20261123T091302026417Z (run 2) | 09:13:06 | 11:02:04 | run_failed | 6 | 6 | 0 |
+| 20261124T002734219671Z (run 2b) | 00:27:34 | 00:40:51 | completed | 35 | 22 | 0 |
+| 20261124T013245960749Z (run 3) | 01:32:46 | 01:34:31 | completed | 35 | 0 | 0 |
+
+- **run_orders:**
+  - run 2: published 6;
+  - run 2b: published 22, skipped_published 6, not_processed 7;
+  - run 3: skipped_published 28, not_processed 7.
+- **outcomes:** 28 rows, every one `published`.
+- **order_layers:** 78 rows, which is 78 distinct tables owned by 28 orders.
+- **adoptions:** 0.
+- **Tables:** 78 in the `vicmap` schema, 0 in `vicmap_staging`. 78 is exactly the sum of the 28 orders' target tables.
+
+**Per-order statuses on the server.**
+- Run 2 wrote no report. Its column comes from run_orders.
+- In every run the planned action was `use_zip_on_disk`. Run 2b planned `skip_already_published` for the six orders run 2 had published.
+
+| Order | Run 2 | Run 2b | Run 3 | Tables |
+|-------|-------|--------|-------|--------|
+| 1MJGW0 | not reached | published | skipped_published | 1 |
+| 29HCC2 | not reached | published | skipped_published | 1 (non-spatial) |
+| 2LOGVX | published | skipped_published | skipped_published | 9 |
+| 3PVF04 | not reached | published | skipped_published | 1 |
+| 4GIQ8P | not reached | published | skipped_published | 1 |
+| 93UG5K | not reached | published | skipped_published | 1 |
+| 9MR244 | not reached | published | skipped_published | 1 |
+| A90ZDU | not reached | published | skipped_published | 1 |
+| AB34GQ | published | skipped_published | skipped_published | 1 (non-spatial) |
+| AOO7CK | not reached | published | skipped_published | 11 |
+| C7K9XG | not reached | published | skipped_published | 1 (non-spatial) |
+| D0DKRL | published | skipped_published | skipped_published | 1 |
+| D0TXIT | not reached | published | skipped_published | 1 |
+| FGR5VO | not reached | published | skipped_published | 1 (non-spatial) |
+| FN31CO | published | skipped_published | skipped_published | 22 |
+| H05IWG | published | skipped_published | skipped_published | 1 |
+| J4DHTP | published | skipped_published | skipped_published | 1 |
+| JDOV8L | not reached | published | skipped_published | 1 |
+| L58GWV | not reached | published | skipped_published | 1 |
+| L6FDRA | not reached | published | skipped_published | 1 |
+| NV0EFW | not reached | published | skipped_published | 1 |
+| OE8FWD | not reached | published | skipped_published | 1 |
+| OK0VUZ | not reached | published | skipped_published | 1 (vmadd_address) |
+| PFYVKJ | not reached | published | skipped_published | 1 (non-spatial) |
+| RJQ9XM | not reached | published | skipped_published | 1 |
+| RWF5Z3 | not reached | published | skipped_published | 1 |
+| S57L1Q | not reached | published | skipped_published | 12 |
+| ZALMZM | not reached | published | skipped_published | 1 |
+
+- **The 7 not-processed orders** are the same in every run: 1WE8VC, CQG0IV, EL490I, KR5EWW, L8I5KJ and SFVT7C with `no_ready_notification`, and E5H4XZ with `order_issue`.
+- **The five non-spatial orders** (29HCC2, AB34GQ, C7K9XG, FGR5VO, PFYVKJ) each have a `published` outcome. The fixed reader proof (a9b58b8) passed on the server, so run 1's root cause is closed.
+
+**OK0VUZ on the server (D-180).**
+- Run 2b used the zip on disk, the one run 1 downloaded for the selected ready mail. It published it as a brand-new `vmadd_address`, outcome recorded 00:36:47 UTC.
+- It was not reloaded because of a newer delivery. It loaded because the fresh server had no outcome, owner or marker for it.
+- Run 3 skipped it as `skipped_published`.
+
+**Link life (D-109, D-163).**
+- No run on the server downloaded anything. All 28 orders used the zip on disk, and `link_age_seconds` is null in all 76 run_orders rows.
+- So the server runs add no link-age data. Run 1's 19 downloads, at link ages of 4.0 to 5.3 days and all successful, remain the only measured data: a lower bound only.
+
+**QGIS.**
+- The operator reports it looks good from the QGIS side. The tables are present, and feature counts were spot-checked against show_audit with no mismatch reported.
+- The operator did not list which tables were spot-checked or their row counts, so this record cannot name them.
+
+**Leftovers (D-168).**
+- **0 staging tables.**
+- **7 run folders,** 5,331,532,956 bytes (about 5.0 GB), all left in runs/ and none deleted:
+  - run 1's five failed orders: 29HCC2 251,963,185 bytes; AB34GQ 542,402,809; C7K9XG 1,154,605,615; FGR5VO 1,161,160,891; PFYVKJ 269,656,058;
+  - OK0VUZ's two earlier folders from before run 1: 974,635,717 and 977,108,681 bytes.
+- The run folders for orders published on the server were cleaned up after publishing (D-167), so none of them remain.
+- The seven leftovers are the operator's to prune.
+
+**Finding: the batch lock was lost over VPN (run 2).**
+- **What happened, from the audit rows:**
+  - Run 2 started at 09:13:06 UTC.
+  - It recorded six orders between 09:28:46 and 10:45:38; 2LOGVX was the last.
+  - It wrote its `finished` row, result `run_failed`, at 11:02:04.
+
+  That is 16m26s after the last order, and about 1h49m after the start. The coordinator's estimate was about 55 minutes; the audit timestamps are the measured times.
+- **It failed safe.**
+  - The lock is checked at order boundaries, so no order was cut mid-way.
+  - The six published orders each have an outcome.
+  - Run 2b skipped them as `skipped_published` and finished the rest.
+  - No report was written for run 2, as designed.
+- **Probable cause** (inferred, not measured): a VPN drop longer than the lock session's keepalive window.
+  - `_LOCK_KEEPALIVES` sets `tcp_keepalives_idle` 30, `tcp_keepalives_interval` 10 and `tcp_keepalives_count` 3. These are server-side settings applied with `SET`, so the server ends the idle lock session after roughly 60 s with no reply. That releases the advisory lock.
+- **Two things follow from this (also inferred):**
+  - **Detection can be slow.** The client's lock connection has no client-side keepalive or user timeout. On a dead link, the boundary check's `SELECT 1` can wait until the kernel stops retransmitting, typically about 15 minutes on Linux. That fits the 16m26s gap.
+  - **The lock may be gone before the run notices.** Between the server dropping the session and the next boundary check, the lock no longer kept a second batch out. No second batch was started during that window.
+- **Recommended follow-up (not done here; no code changed):**
+  - Widen the lock keepalive window, or make it configurable, so that a short VPN drop does not end the run.
+  - Bound client-side detection on the lock connection (client keepalives or `tcp_user_timeout`).
+  - Consider re-checking the lock just before each promotion, not only at order boundaries.
+- **Until then:** run long batches from the office network, not over VPN.
+
+**Known gap: the database server's free space is not checked (D-169).**
+- Every report records `database_free_space: not_checked`.
+- The batch checked local free space only. Run 1 showed what this gap costs.
+
+**Credential.** The O365 credential used for these runs is read-only but tenant-wide.
+
+**Task 3 verify (adapted).**
+- **How it was adapted:**
+  - It runs with direnv's python instead of `nix develop path:.`.
+  - It connects to the server named in the untracked local config's `[database]` section, as its configured loader role, with the password from `VICMAP_DB_PASSWORD`, instead of `VICMAP_TEST_POSTGRES_DSN`. That variable names the dropped local database.
+  - The session is forced read-only.
+  - The assertions are the plan's, unchanged.
+- **An added stronger check:** the plan's check compares the two newest real-run reports (run 2b, then run 3), so it covers the 22 orders run 2b published. The added check also requires every order published or skipped_published in run 2b (all 28) to be `skipped_published` in run 3.
+- **Output:**
+
+```text
+d174 live ok 22 orders skipped on re-run
+reports 20261124T002734219671Z 20261124T013245960749Z | finished batch_runs 3 | live after run 2b 28 all skipped on re-run
+exit 0
+```
+
+**Local config.** `vicmap.local.toml` stays untracked and excluded. It points at the work server, which the operator keeps using.
+
+## Deviations from Plan
+
+### Auto-fixed Issues
+
+**1. [Rule 1 - Bug] The reader proof's spatial query failed on non-spatial published tables**
+- **Found during:** Task 3, D-174 run 1. Five non-spatial orders failed with `reader_verification_failed`.
+- **Issue:** `verify_reader_access` always ran its GiST query against `published_tables[0]`, so a table with no `geom` column raised.
+- **Fix:** the query now runs on the first published table that has a `geom` geometry column. With no such table, a plain read is the proof and the spatial count is 0.
+- **Files modified:** vicmap_acquire/publish.py, tests/test_publish.py, tests/test_publish_order.py
+- **Commits:** da465d5 (RED) and a9b58b8 (GREEN). The fix is proven live: all five orders published on the work server.
+
+### Other deviations
+- **The live proof moved to the work server.** The local database was dropped after the disk-full events, so D-174 steps 2-4 were repeated on the work server (see `## D-174 Run 1`).
+- **Run 2 lost the batch lock over VPN,** and run 2b finished the work. So the plan's "first real run" is run 2 plus run 2b, and the plan's "re-run" is run 3.
+- **The verify commands ran without `nix develop path:.`,** because it copies the git-ignored data into the Nix store. The Task 3 verify connected through the local config instead of `VICMAP_TEST_POSTGRES_DSN`; the adaptation is described in `## D-174 Live Run`.
+- **The QGIS confirmation is general:** "looks good", with counts spot-checked and no mismatch reported. It does not list the tables and row counts as the acceptance criterion asks.
+
+## Deferred Issues (follow-ups, not done here)
+- **The batch lock over VPN:** the keepalive window is about 60 s, server-side, and lock loss is detected only at order boundaries and possibly slowly. See the finding in `## D-174 Live Run`.
+- **D-169:** the database server's free space is not checked.
+- **D-166:** the free-space check reads WSL's virtual disk, not the host's C: drive.
+- **Leftovers:** seven run folders, about 5.0 GB, await the operator's pruning.
+
+## Known Stubs
+
+None.
+
+## Self-Check: PASSED
+- Files exist: 09-11-SUMMARY.md, vicmap_acquire/publish.py, tests/test_publish.py and tests/test_publish_order.py.
+- Commits are on main: cceb2fd, ad54dad, da465d5, a9b58b8 and d3e6083.
+- The Task 3 verify (adapted) printed `d174 live ok 22 orders skipped on re-run` and exited 0.
+- The term the plan forbids for the credential appears 0 times in this file (checked with `grep -c`).
