@@ -100,8 +100,9 @@ report_dir = "reports"
 # a check before every download and unpack: each listed directory (absolute,
 # existing, measured as given) must have at least min_free_bytes free. The
 # database server's own disk is never checked from here (D-169); the report
-# says database_free_space "not_checked". For example:
-#   free_space_check_paths = ["/mnt/c"]
-#   min_free_bytes = 53687091200
+# says database_free_space "not_checked". To turn it on, uncomment the two
+# lines at the end of this file (keep them below free_space_multiple).
 [batch]
 free_space_multiple = 5
+# free_space_check_paths = ["/mnt/c"]
+# min_free_bytes = 53687091200
