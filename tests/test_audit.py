@@ -2679,18 +2679,23 @@ class _FakeLockConnection:
         self.statements: list[tuple[str, object]] = []
         self.closed = 0
         self.alive = True
+        # What the pg_locks probe answers: the lock row, or no row at all.
+        self.held_row = (True,)
 
     def execute(self, query, params=None):
         text = query if isinstance(query, str) else query.as_string(None)
         self.statements.append((text, params))
         if self.setup_error is not None and text.startswith("SET"):
             raise self.setup_error
-        if text == "SELECT 1" and not self.alive:
+        if "pg_locks" in text and not self.alive:
             raise pg_errors.AdminShutdown("terminating connection due to administrator command")
         result = mock.Mock()
-        result.fetchone.return_value = (
-            (self.lock_result,) if "pg_try_advisory_lock" in text else (1,)
-        )
+        if "pg_try_advisory_lock" in text:
+            result.fetchone.return_value = (self.lock_result,)
+        elif "pg_locks" in text:
+            result.fetchone.return_value = self.held_row
+        else:
+            result.fetchone.return_value = (1,)
         return result
 
     def close(self):
@@ -2722,11 +2727,33 @@ class BatchLockCompositionTest(unittest.TestCase):
         self.assertEqual(5, kwargs["connect_timeout"])
         self.assertEqual(("127.0.0.1", 5432, "vicmap", "vicmap_loader"),
                          (kwargs["host"], kwargs["port"], kwargs["dbname"], kwargs["user"]))
+        # Review CR-01: client-side liveness on the lock socket, tolerant of
+        # the same ~6 minutes of silence the server allows, with a dead peer
+        # an error after 5 minutes rather than a ~15-minute stall.
+        self.assertEqual(
+            {
+                "keepalives": 1,
+                "keepalives_idle": 60,
+                "keepalives_interval": 30,
+                "keepalives_count": 10,
+                "tcp_user_timeout": 300_000,
+            },
+            {
+                name: kwargs[name]
+                for name in (
+                    "keepalives",
+                    "keepalives_idle",
+                    "keepalives_interval",
+                    "keepalives_count",
+                    "tcp_user_timeout",
+                )
+            },
+        )
         self.assertEqual(
             [
-                ("SET tcp_keepalives_idle = 30", None),
-                ("SET tcp_keepalives_interval = 10", None),
-                ("SET tcp_keepalives_count = 3", None),
+                ("SET tcp_keepalives_idle = 60", None),
+                ("SET tcp_keepalives_interval = 30", None),
+                ("SET tcp_keepalives_count = 10", None),
                 ("SELECT pg_try_advisory_lock(%s::integer, %s::integer)", (7, -8)),
             ],
             connection.statements,
@@ -2788,11 +2815,47 @@ class BatchLockCompositionTest(unittest.TestCase):
                 audit.acquire_batch_lock(object(), "pw", key=(1, 2))
             connect.assert_not_called()
 
+    def test_server_side_keepalives_tolerate_minutes_of_silence(self):
+        # Review CR-01: about 60 s of silence used to end the lock session.
+        settings = dict(audit._LOCK_KEEPALIVES)
+        tolerated = (
+            settings["tcp_keepalives_idle"]
+            + settings["tcp_keepalives_interval"] * settings["tcp_keepalives_count"]
+        )
+        self.assertGreaterEqual(tolerated, 300)
+        client = audit._LOCK_CLIENT_KEEPALIVES
+        self.assertLessEqual(client["tcp_user_timeout"], tolerated * 1000)
+        self.assertGreaterEqual(client["tcp_user_timeout"], 300_000)
+
+    def test_check_alive_reads_this_sessions_own_lock_from_pg_locks(self):
+        connection = _FakeLockConnection()
+        session, _connect = self._acquire(connection, key=(7, -8))
+        session.check_alive()
+        text, params = connection.statements[-1]
+        self.assertEqual(audit._LOCK_HELD_SQL, text)
+        self.assertEqual((7, -8), params)
+        for fragment in (
+            "locktype = 'advisory'",
+            "pid = pg_backend_pid()",
+            "objsubid = 2",
+            "granted",
+        ):
+            self.assertIn(fragment, text)
+
+    def test_a_live_session_without_the_lock_is_a_lost_lock(self):
+        for row in ((False,), None, (None,)):
+            with self.subTest(row=row):
+                connection = _FakeLockConnection()
+                session, _connect = self._acquire(connection, key=(1, 2))
+                connection.held_row = row
+                with self.assertRaises(audit.BatchLockLost):
+                    session.check_alive()
+
     def test_check_alive_and_an_idempotent_close(self):
         connection = _FakeLockConnection()
         session, _connect = self._acquire(connection, key=(1, 2))
         session.check_alive()
-        self.assertEqual(("SELECT 1", None), connection.statements[-1])
+        self.assertEqual((audit._LOCK_HELD_SQL, (1, 2)), connection.statements[-1])
         connection.alive = False
         with self.assertRaises(audit.BatchLockLost) as raised:
             session.check_alive()

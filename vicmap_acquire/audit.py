@@ -1158,10 +1158,19 @@ def read_transaction(policy: AuditPolicy, password: str):
 # A session-level advisory lock on its own autocommit connection, held for the
 # whole run. The server releases it when the session ends, so a killed batch
 # leaves no stale lock to clean up. Autocommit keeps the session out of an open
-# transaction while it idles. Keepalives bound how long a vanished client (a
-# power loss, not a crash) keeps the session; the file lock is the primary
-# guard for that case (RESEARCH A1). Nothing here ever releases, breaks or
-# takes over a lock another session holds (PROHIB-35).
+# transaction while it idles. Nothing here ever releases, breaks or takes over
+# a lock another session holds (PROHIB-35).
+#
+# Keepalives on both ends (review CR-01). The server-side settings decide when
+# the server gives up on a silent client and releases the lock; they tolerate
+# about six minutes of silence (60 s idle, then 10 probes 30 s apart), so a
+# VPN stall, a re-key or a short laptop sleep does not drop the lock of a live
+# run. The client-side libpq settings mirror that tolerance, and
+# tcp_user_timeout turns a dead peer into a connection error after five
+# minutes, so ``check_alive`` fails cleanly instead of blocking for the
+# kernel's ~15-minute retransmission timeout. A vanished client (a power loss)
+# keeps the session for the same six minutes; the file lock is the primary
+# guard for that case (RESEARCH A1).
 # ---------------------------------------------------------------------------
 
 # classid 0x564D4150 is the ASCII bytes "VMAP", so this project's key is
@@ -1172,9 +1181,25 @@ _INT32_MIN = -(2**31)
 _INT32_MAX = 2**31 - 1
 _APPLICATION_NAME = re.compile(r"[A-Za-z0-9_]{1,63}")
 _LOCK_KEEPALIVES = (
-    ("tcp_keepalives_idle", 30),
-    ("tcp_keepalives_interval", 10),
-    ("tcp_keepalives_count", 3),
+    ("tcp_keepalives_idle", 60),
+    ("tcp_keepalives_interval", 30),
+    ("tcp_keepalives_count", 10),
+)
+# libpq connection parameters for the lock connection's own socket.
+_LOCK_CLIENT_KEEPALIVES = {
+    "keepalives": 1,
+    "keepalives_idle": 60,
+    "keepalives_interval": 30,
+    "keepalives_count": 10,
+    "tcp_user_timeout": 300_000,
+}
+# The lock itself, not just a live socket: a two-int advisory lock appears in
+# pg_locks with objsubid 2. The int4-to-oid cast keeps a negative key part's
+# bit pattern, which is how pg_locks shows it.
+_LOCK_HELD_SQL = (
+    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
+    "AND pid = pg_backend_pid() AND classid = %s::integer::oid "
+    "AND objid = %s::integer::oid AND objsubid = 2 AND granted)"
 )
 
 
@@ -1206,7 +1231,8 @@ def _require_lock_key(key) -> tuple[int, int]:
 
 class BatchLockSession:
     """The connection holding the batch lock. ``check_alive`` at each order
-    boundary; ``close`` (idempotent) ends the session, which releases it."""
+    boundary and before each stage and publish; ``close`` (idempotent) ends
+    the session, which releases it."""
 
     def __init__(self, connection, key: tuple[int, int]) -> None:
         self._connection = connection
@@ -1214,12 +1240,20 @@ class BatchLockSession:
         self._closed = False
 
     def check_alive(self) -> None:
+        """``BatchLockLost`` unless this session still holds the lock.
+
+        Reads ``pg_locks`` on the lock connection itself, so a live socket
+        whose session no longer holds the lock is not mistaken for a held
+        lock. Any driver error is a lost lock."""
+
         if self._closed:
             raise BatchLockLost()
         try:
-            self._connection.execute("SELECT 1").fetchone()
+            row = self._connection.execute(_LOCK_HELD_SQL, self.key).fetchone()
         except Exception:
             raise BatchLockLost() from None
+        if row is None or row[0] is not True:
+            raise BatchLockLost()
 
     def close(self) -> None:
         if self._closed:
@@ -1262,6 +1296,7 @@ def acquire_batch_lock(
             connect_timeout=policy.connect_timeout_seconds,
             autocommit=True,
             application_name=name,
+            **_LOCK_CLIENT_KEEPALIVES,
         )
     except Exception:
         raise ConnectionFailed() from None

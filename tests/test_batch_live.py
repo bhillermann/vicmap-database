@@ -211,6 +211,25 @@ class LiveBatchLockTest(unittest.TestCase):
         replacement, _at = self._poll_acquire(self._name("replacement"))
         replacement.check_alive()
 
+    def test_check_alive_raises_lost_when_the_live_session_no_longer_holds_the_lock(self):
+        # Review CR-01: a live socket is not a held lock. The test releases
+        # its own pid-derived lock on its own session; no other lock is read
+        # or touched.
+        session = self._acquire(self._name("released"))
+        session.check_alive()
+        released = session._connection.execute(
+            "SELECT pg_advisory_unlock(%s::integer, %s::integer)", self.key
+        ).fetchone()
+        self.assertEqual((True,), released)
+        with self.assertRaises(audit.BatchLockLost):
+            session.check_alive()
+
+    def test_check_alive_sees_a_negative_key_part(self):
+        # The int4-to-oid cast keeps the bit pattern pg_locks shows.
+        self.key = (0x4C495645, -self.pid)
+        session = self._acquire(self._name("negative"))
+        session.check_alive()
+
 
 if __name__ == "__main__":
     unittest.main()

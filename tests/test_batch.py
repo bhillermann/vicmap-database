@@ -392,7 +392,9 @@ class BatchTracerTest(_BatchCase):
                 "ensure_unpack_space",
                 "discover",
                 "preflight_ownership",
+                "check_alive",
                 "stage",
+                "check_alive",
                 "publish",
                 "record_published",
                 "cleanup",
@@ -749,7 +751,8 @@ class BatchSkeletonTest(_BatchCase):
                 _message("AAA111", TRC001_RECEIVED - timedelta(days=1)),
             ]
         )
-        alive = iter([None])
+        # AAA111's boundary, pre-stage and pre-publish checks pass (CR-01).
+        alive = iter([None, None, None])
 
         def check_alive():
             self.calls.append(("check_alive",))
@@ -1433,7 +1436,8 @@ class ProductionLockTest(_ProductionCase):
                 self.assertFalse((self.root / "reports").exists())
 
     def test_a_lost_database_lock_stops_the_run_between_orders(self):
-        self.database.alive_checks_before_loss = 1
+        # AAA111's boundary, pre-stage and pre-publish checks pass (CR-01).
+        self.database.alive_checks_before_loss = 3
         graph = _two_downloadable_orders()
 
         code, stdout, stderr = self._run_production(graph)
@@ -1456,6 +1460,50 @@ class ProductionLockTest(_ProductionCase):
         self.assertEqual(("unlock",), self.database.calls[-1])
         self.assertTrue(self._lock_is_free())
         self.assertFalse((self.root / "reports").exists())
+
+    def test_a_lock_lost_before_stage_stops_the_run_before_any_mutation(self):
+        # Review CR-01: only the order-boundary check passes; the lock is
+        # gone by the time AAA111 would be staged.
+        self.database.alive_checks_before_loss = 1
+        graph = _two_downloadable_orders()
+
+        code, stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(1, code)
+        (failure,) = self._lines(stderr)
+        self.assertEqual("batch_lock_lost", failure["reason"])
+        names = self.database.names()
+        self.assertIn("preflight_ownership", names)
+        self.assertNotIn("stage", names)
+        self.assertNotIn("publish", names)
+        self.assertNotIn("record_published", names)
+        self.assertEqual({}, self._results())
+        self.assertEqual(
+            ("finish_run", "run_failed"),
+            [c for c in self.database.calls if c[0] == "finish_run"][-1],
+        )
+        self.assertTrue(self._lock_is_free())
+
+    def test_a_lock_lost_after_stage_stops_the_run_before_publish(self):
+        # Review CR-01: the lock is gone between the stage and the commit
+        # point; the publish never runs and the staged table stays (D-168).
+        self.database.alive_checks_before_loss = 2
+        graph = _two_downloadable_orders()
+
+        code, stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(1, code)
+        (failure,) = self._lines(stderr)
+        self.assertEqual("batch_lock_lost", failure["reason"])
+        names = self.database.names()
+        self.assertEqual(1, names.count("stage"))
+        self.assertNotIn("publish", names)
+        self.assertNotIn("record_published", names)
+        self.assertEqual({}, self._results())
+        # The order's unpacked delivery stays for the leftover report.
+        run_directory = self.root / "runs" / "AAA111"
+        self.assertTrue(any(run_directory.iterdir()))
+        self.assertTrue(self._lock_is_free())
 
     def test_a_lock_lost_before_the_first_order_processes_nothing(self):
         self.database.alive_checks_before_loss = 0

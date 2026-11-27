@@ -547,7 +547,14 @@ def process_order(
             progress.run_ts = discovered.run_timestamp
             progress.target_tables = discovered.target_tables
             runtime.preflight_ownership(order_id, discovered)
+            # Review CR-01: the lock is re-checked before each mutating step,
+            # not only at the order boundary, because an order can run for a
+            # long time (download, unpack, stage). A lost lock is a
+            # RunFailure, so the run stops before the stage or the publish;
+            # a table already staged stays for the D-168 leftover report.
+            runtime.check_alive()
             runtime.stage(discovered)
+            runtime.check_alive()
             runtime.publish(order_id, acquired, discovered)
             runtime.ledger.record_published(order_id, acquired, discovered)
         except RunFailure:
