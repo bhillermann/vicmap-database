@@ -266,6 +266,10 @@ def _table_reason(
         return CompletionReason.READER_LOGIN_FAILED
     if proof is None:
         return CompletionReason.READER_QUERY_FAILED
+    if login is not ReaderLogin.OK:
+        # A proof handed over without a successful reader login in this run is
+        # not a proof (D-183, D-184): never complete.
+        return CompletionReason.READER_LOGIN_FAILED
     if proof.failure is not None:
         if proof.failure == "select_denied":
             return CompletionReason.SELECT_DENIED
