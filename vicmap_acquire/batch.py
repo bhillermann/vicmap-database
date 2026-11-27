@@ -2085,13 +2085,21 @@ def production_runtime(
             fingerprint_hex_chars=n,
         )
 
+    def extra_space_ok() -> bool:
+        # Review WR-02: the operator's extra mount points (for example the
+        # Windows drive behind WSL's virtual disk); none configured passes.
+        return batch_local.extra_space_ok(
+            batch_config.free_space_check_paths, batch_config.min_free_bytes
+        )
+
     def acquire(row: OrderInventory, local: LocalZip, decision: Decision) -> AcquiredZip:
         if decision.action is PlannedAction.DOWNLOAD:
             return batch_download.acquire_by_download(
                 row,
                 resolve_target=resolve_target,
-                space_ok=lambda: batch_local.download_space_ok(
-                    artifacts_dir, acquisition_config.max_bytes
+                space_ok=lambda: (
+                    batch_local.download_space_ok(artifacts_dir, acquisition_config.max_bytes)
+                    and extra_space_ok()
                 ),
                 artifacts_dir=artifacts_dir,
                 policy=download_policy,
@@ -2125,7 +2133,7 @@ def production_runtime(
         # D-166 check 2; the zip, sidecar and intake rows stay.
         if not batch_local.unpack_space_ok(
             run_root, acquired.byte_count, batch_config.free_space_multiple
-        ):
+        ) or not extra_space_ok():
             raise StepFailure(
                 ReasonCode.BATCH_INSUFFICIENT_SPACE_FOR_UNPACK,
                 status=OrderRunStatus.SKIPPED_DISK_SPACE,

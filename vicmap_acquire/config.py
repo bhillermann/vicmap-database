@@ -57,8 +57,14 @@ _INVENTORY_KEYS = {"expiry_margin_seconds", "link_retention_days", "report_dir"}
 _OPTIONAL_SECTIONS = frozenset({"inventory", "operator_zips", "batch"})
 _OPERATOR_ZIP_KEYS = frozenset({"drop_dir"})
 # D-165: the batch's unpack check; 1..100 is a typo guard (OK0VUZ measured 4.18).
-_BATCH_KEYS = frozenset({"free_space_multiple"})
+_BATCH_REQUIRED_KEYS = frozenset({"free_space_multiple"})
+# Review WR-02/IN-03: optional keys, so a new knob never breaks an existing
+# vicmap.toml. The two extra free-space keys come together or not at all.
+_BATCH_FREE_SPACE_KEYS = frozenset({"free_space_check_paths", "min_free_bytes"})
+_BATCH_OPTIONAL_KEYS = _BATCH_FREE_SPACE_KEYS
 _FREE_SPACE_MULTIPLE_BOUNDS = (1, 100)
+# 1 byte to 1 PiB; the upper bound is a typo guard.
+_MIN_FREE_BYTES_BOUNDS = (1, 1024**5)
 # D-107: link_retention_days is bounded 1..90. The upper bound is a typo guard,
 # not a claim about the vendor's real retention (measured in Phase 9).
 _LINK_RETENTION_DAYS_BOUNDS = (1, 90)
@@ -650,30 +656,77 @@ def load_operator_zip_config(
 
 @dataclass(frozen=True)
 class BatchConfig:
-    """D-165: the batch's own settings."""
+    """D-165: the batch's own settings.
+
+    ``free_space_check_paths`` and ``min_free_bytes`` (review WR-02) are the
+    optional extra free-space checks: before each download and each unpack,
+    the filesystem holding every listed directory must have at least
+    ``min_free_bytes`` free. Empty and ``None`` when not configured.
+    """
 
     free_space_multiple: int
+    free_space_check_paths: tuple[Path, ...] = ()
+    min_free_bytes: int | None = None
+
+
+def _free_space_check_paths(value: object) -> tuple[Path, ...]:
+    """Distinct absolute paths of existing directories, each measured as
+    given: there is no nearest-ancestor fallback, so a typo can never
+    silently measure ``/``. They are only measured, never written, so they
+    may lie outside the config root (``/mnt/c`` under WSL)."""
+
+    paths: list[Path] = []
+    for item in _string_list(value):
+        if not item.startswith("/") or any(
+            part in {"", ".", ".."} for part in item.split("/")[1:]
+        ):
+            raise AcquisitionFailure("config_invalid")
+        path = Path(item)
+        if path in paths or not path.is_dir():
+            raise AcquisitionFailure("config_invalid")
+        paths.append(path)
+    return tuple(paths)
 
 
 def load_batch_config(path: Path) -> BatchConfig:
     """Load the ``[batch]`` section the batch run reads (D-165, D-166).
 
     Calls ``load_config`` first so the shared contract still applies. The
-    section is required here, with exactly ``free_space_multiple``: a bounded
+    section is required here, with ``free_space_multiple``: a bounded
     integer (1 to 100) that the unpack check multiplies by the zip's real
-    size. Every shape fault is ``config_invalid``.
+    size. Two optional keys come together or not at all (review WR-02):
+    ``free_space_check_paths``, a non-empty list of distinct absolute paths
+    of existing directories, and ``min_free_bytes``, a bounded positive
+    integer. No other key is accepted. Every shape fault is
+    ``config_invalid``.
     """
 
     load_config(path)
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
         section = raw["batch"]
-        if not isinstance(section, dict) or set(section) != _BATCH_KEYS:
+        if not isinstance(section, dict):
+            raise AcquisitionFailure("config_invalid")
+        keys = set(section)
+        if not _BATCH_REQUIRED_KEYS <= keys <= _BATCH_REQUIRED_KEYS | _BATCH_OPTIONAL_KEYS:
             raise AcquisitionFailure("config_invalid")
         multiple = _bounded_integer(
             section["free_space_multiple"], *_FREE_SPACE_MULTIPLE_BOUNDS
         )
-        return BatchConfig(free_space_multiple=multiple)
+        free_space_keys = keys & _BATCH_FREE_SPACE_KEYS
+        if not free_space_keys:
+            return BatchConfig(free_space_multiple=multiple)
+        if free_space_keys != _BATCH_FREE_SPACE_KEYS:
+            raise AcquisitionFailure("config_invalid")
+        return BatchConfig(
+            free_space_multiple=multiple,
+            free_space_check_paths=_free_space_check_paths(
+                section["free_space_check_paths"]
+            ),
+            min_free_bytes=_bounded_integer(
+                section["min_free_bytes"], *_MIN_FREE_BYTES_BOUNDS
+            ),
+        )
     except AcquisitionFailure:
         raise
     except (

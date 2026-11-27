@@ -600,6 +600,67 @@ class BatchConfigTest(_ConfigCase):
                     shared_config.load_batch_config(path),
                 )
 
+    # -- review WR-02: the optional extra free-space keys ----------------
+
+    def _extra_space(self, lines: str):
+        base = _without_batch_block(SHIPPED).rstrip("\n")
+        return base + "\n\n[batch]\nfree_space_multiple = 5\n" + lines
+
+    def test_extra_free_space_keys_load_together(self):
+        other = tempfile.TemporaryDirectory()
+        self.addCleanup(other.cleanup)
+        second = Path(other.name).resolve()
+        path = self.write(
+            self._extra_space(
+                f'free_space_check_paths = ["{self.root}", "{second}"]\n'
+                "min_free_bytes = 53687091200\n"
+            )
+        )
+        self.assertEqual(
+            shared_config.BatchConfig(
+                free_space_multiple=5,
+                free_space_check_paths=(Path(str(self.root)), second),
+                min_free_bytes=53687091200,
+            ),
+            shared_config.load_batch_config(path),
+        )
+
+    def test_the_extra_keys_are_optional_and_default_to_no_check(self):
+        config = shared_config.load_batch_config(REPO_ROOT / "vicmap.toml")
+        self.assertEqual((), config.free_space_check_paths)
+        self.assertIsNone(config.min_free_bytes)
+
+    def test_bad_extra_free_space_shapes_are_config_invalid(self):
+        missing = self.root / "no-such-directory"
+        a_file = self.root / "a-file"
+        a_file.write_text("", encoding="utf-8")
+        good_paths = f'free_space_check_paths = ["{self.root}"]\n'
+        good_minimum = "min_free_bytes = 1024\n"
+        cases = {
+            "paths without minimum": good_paths,
+            "minimum without paths": good_minimum,
+            "relative path": 'free_space_check_paths = ["mnt/c"]\n' + good_minimum,
+            "dot-dot part": f'free_space_check_paths = ["{self.root}/../x"]\n' + good_minimum,
+            "trailing slash": f'free_space_check_paths = ["{self.root}/"]\n' + good_minimum,
+            "missing directory": f'free_space_check_paths = ["{missing}"]\n' + good_minimum,
+            "a file": f'free_space_check_paths = ["{a_file}"]\n' + good_minimum,
+            "duplicate": (
+                f'free_space_check_paths = ["{self.root}", "{self.root}"]\n' + good_minimum
+            ),
+            "empty list": "free_space_check_paths = []\n" + good_minimum,
+            "not a list": f'free_space_check_paths = "{self.root}"\n' + good_minimum,
+            "minimum zero": good_paths + "min_free_bytes = 0\n",
+            "minimum bool": good_paths + "min_free_bytes = true\n",
+            "minimum float": good_paths + "min_free_bytes = 1.5\n",
+            "minimum too large": good_paths + f"min_free_bytes = {1024**5 + 1}\n",
+            "unknown key alongside": good_paths + good_minimum + "extra = 1\n",
+        }
+        for label, lines in cases.items():
+            with self.subTest(case=label):
+                self.assertConfigInvalid(
+                    shared_config.load_batch_config, self._extra_space(lines)
+                )
+
     def test_unknown_top_level_section_is_still_rejected_by_every_loader(self):
         text = SHIPPED + "\n[extra]\nkey = 1\n"
         for loader in (*self._ALL_LOADERS, shared_config.load_batch_config):

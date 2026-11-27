@@ -2317,6 +2317,71 @@ class ProductionAdapterTest(_ProductionCase):
         self.assertNotIn(("record_intake", "AAA111"), self.database.calls)
         self._assert_next_order_published()
 
+    def _configure_extra_space(self, minimum):
+        extra = Path(tempfile.mkdtemp(prefix="batch-extra-"))
+        self.addCleanup(shutil.rmtree, extra, ignore_errors=True)
+        text = self.config_path.read_text("utf-8").rstrip("\n")
+        self.config_path.write_text(
+            text
+            + f'\nfree_space_check_paths = ["{extra}"]\nmin_free_bytes = {minimum}\n',
+            "utf-8",
+        )
+        return extra
+
+    def test_a_short_extra_path_skips_the_download_before_any_contact(self):
+        # Review WR-02: the configured mount point is short, so the first
+        # order is skipped before its download, the second before its unpack.
+        extra = self._configure_extra_space(1024)
+        real = batch_local.extra_space_ok
+        seen = []
+
+        def extra_space_ok(paths, minimum, **kwargs):
+            seen.append((paths, minimum))
+            return real(paths, minimum, disk_usage=lambda _p: mock.Mock(free=minimum - 1))
+
+        graph = _two_downloadable_orders()
+        with mock.patch.object(batch_local, "extra_space_ok", extra_space_ok):
+            code, stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(1, code)
+        self.assertEqual(
+            {"batch_insufficient_space_for_download"},
+            {line["reason"] for line in self._lines(stderr)},
+        )
+        self.assertEqual([((extra,), 1024)] * 2, seen)
+        self.assertEqual([], self.sessions)
+        for order_id in ("AAA111", "TRC001"):
+            self.assertEqual("skipped_disk_space", self._results()[order_id].status.value)
+        self.assertNotIn("record_intake", self.database.names())
+
+    def test_a_short_extra_path_skips_the_unpack_and_keeps_the_zip(self):
+        self._configure_extra_space(1024)
+        real = batch_local.extra_space_ok
+        calls = []
+
+        def extra_space_ok(paths, minimum, **kwargs):
+            calls.append(paths)
+            # The download check passes; the unpack check finds the disk short.
+            free = minimum if len(calls) == 1 else minimum - 1
+            return real(paths, minimum, disk_usage=lambda _p: mock.Mock(free=free))
+
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+        with mock.patch.object(batch_local, "extra_space_ok", extra_space_ok):
+            code, stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(1, code)
+        (failure,) = self._lines(stderr)
+        self.assertEqual(
+            ("batch_insufficient_space_for_unpack", "TRC001"),
+            (failure["reason"], failure["order_id"]),
+        )
+        outcome = self._results()["TRC001"]
+        self.assertEqual("skipped_disk_space", outcome.status.value)
+        self.assertEqual(2, len(calls))
+        self.assertTrue((self.artifacts / "Order_TRC001.zip").is_file())
+        self.assertIn(("record_intake", "TRC001"), self.database.calls)
+        self.assertFalse((self.root / "runs" / "TRC001").exists())
+
     def test_a_stage_failure_keeps_its_code_and_staging_table(self):
         failure = staging.LoadFailed(diagnostics_file="db_load_staged_layer.stderr")
         failure.staging_table = STAGING_TABLE

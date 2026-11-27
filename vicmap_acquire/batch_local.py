@@ -11,7 +11,8 @@ Four jobs, all about what is on this machine's disk:
 - ``leftover_run_directories``: a read-only walk the report uses to list
   earlier and failed run folders with their sizes (D-168).
 - ``download_space_ok`` and ``unpack_space_ok``: the two free-space checks
-  (D-165, D-166).
+  (D-165, D-166), and ``extra_space_ok``, the operator's optional extra
+  mount points (review WR-02).
 
 This module never writes to ``artifacts/``: it only re-hashes the zip there.
 It has no database access of its own. The publication classification and
@@ -449,3 +450,30 @@ def unpack_space_ok(
         multiple, "multiple"
     )
     return free_bytes(run_root, disk_usage=disk_usage) >= required
+
+
+def extra_space_ok(
+    paths: tuple[Path, ...], minimum: int | None, *, disk_usage=shutil.disk_usage
+) -> bool:
+    """Review WR-02: every configured extra path's filesystem has at least
+    ``minimum`` bytes free. Equal passes; no paths always passes.
+
+    Each path is measured exactly as configured, with no nearest-ancestor
+    fallback, so under WSL ``/mnt/c`` measures the Windows drive that backs
+    the virtual disk ``artifacts/`` and ``runs/`` live on. A path that
+    cannot be measured (gone, unmounted, unreadable) fails the check: the
+    order is skipped for disk space rather than run blind.
+    """
+
+    paths = tuple(paths)
+    if not paths:
+        return True
+    required = _positive_integer(minimum, "minimum")
+    for path in paths:
+        try:
+            free = disk_usage(Path(path)).free
+        except OSError:
+            return False
+        if free < required:
+            return False
+    return True

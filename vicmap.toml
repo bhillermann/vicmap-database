@@ -88,5 +88,15 @@ report_dir = "reports"
 # archive. D-166: before a download the batch also needs [download] max_bytes
 # free where the zip lands. An order without enough space is skipped with a
 # recorded reason and keeps its zip.
+#
+# Review WR-02: artifacts/ and runs/ must sit under this file's directory, so
+# under WSL both checks measure the virtual disk, whose ceiling is not the
+# Windows drive behind it. Two optional keys, set together or not at all, add
+# a check before every download and unpack: each listed directory (absolute,
+# existing, measured as given) must have at least min_free_bytes free. The
+# database server's own disk is never checked from here (D-169); the report
+# says database_free_space "not_checked". For example:
+#   free_space_check_paths = ["/mnt/c"]
+#   min_free_bytes = 53687091200
 [batch]
 free_space_multiple = 5

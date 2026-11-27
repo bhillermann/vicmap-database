@@ -926,5 +926,71 @@ class DiskCheckTest(unittest.TestCase):
         self.assertEqual([], usage.paths)
 
 
+class ExtraSpaceCheckTest(unittest.TestCase):
+    """Review WR-02: the operator's optional extra mount points."""
+
+    MINIMUM = 53_687_091_200
+
+    def test_no_paths_always_passes_without_measuring(self):
+        from vicmap_acquire import batch_local
+
+        usage = _FakeUsage(0)
+        self.assertTrue(batch_local.extra_space_ok((), None, disk_usage=usage))
+        self.assertEqual([], usage.paths)
+
+    def test_every_path_is_measured_as_given_and_the_boundary_is_inclusive(self):
+        from vicmap_acquire import batch_local
+
+        paths = (Path("/mnt/c"), Path("/mnt/d"))
+        for free, expected in (
+            (self.MINIMUM - 1, False),
+            (self.MINIMUM, True),
+            (self.MINIMUM + 1, True),
+        ):
+            with self.subTest(free=free):
+                usage = _FakeUsage(free)
+                self.assertIs(
+                    expected,
+                    batch_local.extra_space_ok(paths, self.MINIMUM, disk_usage=usage),
+                )
+                # No nearest-ancestor fallback: the configured paths only.
+                expected_paths = list(paths) if expected else [paths[0]]
+                self.assertEqual(expected_paths, usage.paths)
+
+    def test_one_short_path_fails_the_check(self):
+        from vicmap_acquire import batch_local
+
+        frees = {Path("/mnt/c"): 10**15, Path("/mnt/d"): 1}
+
+        def usage(path):
+            import collections
+
+            return collections.namedtuple("usage", "total used free")(0, 0, frees[path])
+
+        self.assertFalse(
+            batch_local.extra_space_ok(tuple(frees), self.MINIMUM, disk_usage=usage)
+        )
+
+    def test_a_path_that_cannot_be_measured_fails_closed(self):
+        from vicmap_acquire import batch_local
+
+        def usage(path):
+            raise FileNotFoundError(path)
+
+        self.assertFalse(
+            batch_local.extra_space_ok((Path("/gone"),), self.MINIMUM, disk_usage=usage)
+        )
+
+    def test_a_bad_minimum_with_paths_is_a_caller_error(self):
+        from vicmap_acquire import batch_local
+
+        for bad in (None, 0, -1, True, 1.5):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    batch_local.extra_space_ok(
+                        (Path("/mnt/c"),), bad, disk_usage=_FakeUsage(10**15)
+                    )
+
+
 if __name__ == "__main__":
     unittest.main()
