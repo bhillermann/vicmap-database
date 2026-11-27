@@ -3929,6 +3929,219 @@ class LiveReaderWriteNotDeniedTest(_LivePublishMixin, unittest.TestCase):
             )
 
 
+class _RecordingReaderConnection:
+    """A fake reader session: records every statement (rendered), rollback and
+    close in one ordered list, and answers each statement from a script."""
+
+    def __init__(self, script):
+        self._script = script
+        self.events = []
+
+    def cursor(self):
+        return _RecordingReaderCursor(self)
+
+    def rollback(self):
+        self.events.append(("rollback",))
+
+    def close(self):
+        self.events.append(("close",))
+
+
+class _RecordingReaderCursor:
+    def __init__(self, connection):
+        self._connection = connection
+        self._rows = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def execute(self, statement, params=None):
+        text = statement if isinstance(statement, str) else statement.as_string()
+        self._connection.events.append(("execute", text))
+        self._rows = list(self._connection._script(text, params) or ())
+
+    def fetchall(self):
+        return self._rows
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+
+class VerifyReaderTablesValidationTest(unittest.TestCase):
+    """verify_reader_tables with no database: input validation happens before
+    any connection, the session is rolled back after every table and every
+    per-table error, and failures leave only closed values."""
+
+    _POLICY = _publish_policy()
+
+    def _never_connect(self):
+        return patch.object(
+            publish,
+            "_connect_as_reader",
+            side_effect=AssertionError("connected before validation finished"),
+        )
+
+    def _run(self, script, tables):
+        connection = _RecordingReaderConnection(script)
+        with patch.object(publish, "_connect_as_reader", return_value=connection):
+            result = publish.verify_reader_tables(
+                self._POLICY, reader_password="pw", tables=tables
+            )
+        return connection, result
+
+    def test_validation_failures_raise_before_any_connection(self):
+        cases = (
+            ("", ("a",), publish.ReaderRoleUnavailable),
+            ("pw", (), publish.ReaderVerificationFailed),
+            ("pw", ("Bad-Name",), ValueError),
+            ("pw", ("a'; drop table x; --",), ValueError),
+            ("pw", ("a", "b", "a"), ValueError),
+            ("pw", ["a"], ValueError),
+        )
+        for password, tables, expected in cases:
+            with self.subTest(password=bool(password), tables=tables):
+                with self._never_connect():
+                    with self.assertRaises(expected):
+                        publish.verify_reader_tables(
+                            self._POLICY, reader_password=password, tables=tables
+                        )
+
+    def test_a_granted_spatial_table_runs_the_four_steps_in_order(self):
+        def script(text, params):
+            if "information_schema.columns" in text:
+                return [("a",)]
+            if "ST_MakeEnvelope" in text:
+                return [(1,), (2,)]
+            if "reltuples" in text:
+                return [(7,)]
+            if "INSERT INTO" in text:
+                raise publish.pg_errors.InsufficientPrivilege("denied")
+            return []
+
+        connection, (proof,) = self._run(script, ("a",))
+
+        self.assertEqual(
+            publish.ReaderTableProof("a", True, None, True, 2, True, 7), proof
+        )
+        kinds = ("information_schema.columns", "INSERT INTO", "ST_MakeEnvelope",
+                 "SELECT * FROM", "reltuples")
+        statements = [e[1] for e in connection.events if e[0] == "execute"]
+        self.assertEqual(
+            ["information_schema.columns", "SELECT * FROM", "ST_MakeEnvelope",
+             "INSERT INTO", "reltuples"],
+            [next(kind for kind in kinds if kind in text) for text in statements],
+        )
+        self.assertNotIn("SET ROLE", " ".join(statements))
+        self.assertEqual(("close",), connection.events[-1])
+
+    def test_a_denied_insert_is_the_only_thing_that_counts_as_denied(self):
+        errors = publish.pg_errors
+        cases = (
+            (errors.InsufficientPrivilege("x"), True, None),
+            (errors.IntegrityError("x"), False, None),
+            (None, False, None),
+            (errors.SyntaxError("x"), None, "query_failed"),
+        )
+        for error, expected_denied, expected_failure in cases:
+            with self.subTest(error=type(error).__name__):
+                def script(text, params, error=error):
+                    if "information_schema.columns" in text:
+                        return []
+                    if "INSERT INTO" in text and error is not None:
+                        raise error
+                    return []
+
+                _, (proof,) = self._run(script, ("a",))
+
+                self.assertIs(True, proof.select_ok)
+                self.assertEqual(expected_failure, proof.failure)
+                self.assertIs(expected_denied, proof.write_denied)
+
+    def test_read_errors_are_classified_and_roll_back_before_the_next_table(self):
+        errors = publish.pg_errors
+        raised = {
+            "denied": errors.InsufficientPrivilege("secret driver text"),
+            "gone": errors.UndefinedTable("secret driver text"),
+            "other": errors.SyntaxError("secret driver text"),
+        }
+
+        def script(text, params):
+            if "SELECT * FROM" in text:
+                for name, error in raised.items():
+                    if f'"{name}"' in text:
+                        raise error
+            return []
+
+        connection, proofs = self._run(script, ("denied", "gone", "other", "fine"))
+
+        self.assertEqual(
+            ["select_denied", "table_missing", "query_failed", None],
+            [proof.failure for proof in proofs],
+        )
+        self.assertEqual(
+            [False, False, False, True], [proof.select_ok for proof in proofs]
+        )
+        self.assertEqual(
+            [None, None, None, False], [proof.write_denied for proof in proofs]
+        )
+        self.assertEqual(
+            ("denied", "gone", "other", "fine"),
+            tuple(proof.target_table for proof in proofs),
+        )
+        events = connection.events
+        for name in ("denied", "gone", "other"):
+            failing = next(
+                i for i, e in enumerate(events)
+                if e[0] == "execute" and "SELECT * FROM" in e[1] and f'"{name}"' in e[1]
+            )
+            self.assertEqual(("rollback",), events[failing + 1], name)
+        # A failed table never reaches its insert probe.
+        self.assertFalse(
+            any(e[0] == "execute" and "INSERT INTO" in e[1] and '"denied"' in e[1]
+                for e in events)
+        )
+        self.assertIsNone(proofs[0].reltuples)
+        self.assertNotIn("secret", repr(proofs))
+
+    def test_every_table_ends_with_a_rollback_before_the_next_begins(self):
+        connection, proofs = self._run(lambda text, params: [], ("a", "b"))
+        events = connection.events
+        first_b = next(
+            i for i, e in enumerate(events)
+            if e[0] == "execute" and "SELECT * FROM" in e[1] and '"b"' in e[1]
+        )
+        self.assertEqual(("rollback",), events[first_b - 1])
+        self.assertEqual(("a", "b"), tuple(p.target_table for p in proofs))
+
+    def test_an_unexpected_error_closes_the_session_and_leaves_no_detail(self):
+        def script(text, params):
+            if "SELECT * FROM" in text:
+                raise RuntimeError("/home/secret/path postgres://user:pw@host")
+            return []
+
+        connection = _RecordingReaderConnection(script)
+        with patch.object(publish, "_connect_as_reader", return_value=connection):
+            with self.assertRaises(publish.ReaderVerificationFailed) as caught:
+                publish.verify_reader_tables(
+                    self._POLICY, reader_password="pw", tables=("a",)
+                )
+
+        self.assertEqual("reader_verification_failed", str(caught.exception))
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertTrue(caught.exception.__suppress_context__)
+        self.assertIn(("rollback",), connection.events)
+        self.assertEqual(("close",), connection.events[-1])
+
+    def test_the_failure_vocabulary_is_closed(self):
+        self.assertEqual(
+            ("select_denied", "table_missing", "query_failed"),
+            publish.READER_TABLE_FAILURES,
+        )
+
+
 class _LivePublishOrderMixin(_LivePublishMixin):
     """Shared fixture machinery for driving a full ``publish_order.main`` run
     entirely through the real CLI entry point (never through ``publish``'s

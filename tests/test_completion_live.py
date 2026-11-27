@@ -193,6 +193,85 @@ class _LiveCompletionMixin:
             lock_timeout_seconds=10,
         )
 
+    def _reader_fixture(self, tag):
+        """Committed pid-scoped fixtures for the reader proof: a schema and
+        reader role, and six tables -- granted spatial, granted non-spatial,
+        revoked (granted, then revoked), dropped after setup, INSERT-granted,
+        and a second granted spatial one. Returns (policy, tables) with the
+        table names under the keys spatial, plain, revoked, dropped, writable
+        and other."""
+
+        from psycopg import sql
+
+        self._require_live()
+        pid = os.getpid()
+        schema = f"livetest_cpub_{tag}_{pid}"
+        role = f"livetest_crdr_{tag}_{pid}"
+        names = {
+            key: f"livetest_c{tag}{key[:3]}_{pid}"
+            for key in ("spatial", "plain", "revoked", "dropped", "writable", "other")
+        }
+        setup = self._open_superuser(autocommit=True)
+        self._register_fixture_cleanup(setup, schemas=(schema,), roles=(role,))
+        points = self._VICTORIA_POINTS + (self._OUTSIDE_POINT,)
+        with setup.cursor() as cursor:
+            self._create_publish_schema(cursor, schema, role)
+            for key in ("spatial", "revoked", "dropped", "writable", "other"):
+                self._create_point_table(
+                    cursor,
+                    schema,
+                    names[key],
+                    gist_index=f"livetest_c{tag}{key[:3]}_gix_{pid}",
+                    points=points,
+                )
+            cursor.execute(
+                sql.SQL("CREATE TABLE {} (gid bigint PRIMARY KEY, name text)").format(
+                    sql.Identifier(schema, names["plain"])
+                )
+            )
+            cursor.execute(
+                sql.SQL("INSERT INTO {} VALUES (1, 'a'), (2, 'b')").format(
+                    sql.Identifier(schema, names["plain"])
+                )
+            )
+            for key in ("spatial", "plain", "revoked", "dropped", "writable", "other"):
+                self._grant_select(cursor, schema, names[key], role)
+                self._analyse(cursor, schema, names[key])
+            cursor.execute(
+                sql.SQL("REVOKE SELECT ON {} FROM {}").format(
+                    sql.Identifier(schema, names["revoked"]), sql.Identifier(role)
+                )
+            )
+            cursor.execute(
+                sql.SQL("GRANT INSERT ON {} TO {}").format(
+                    sql.Identifier(schema, names["writable"]), sql.Identifier(role)
+                )
+            )
+            cursor.execute(
+                sql.SQL("DROP TABLE {}").format(sql.Identifier(schema, names["dropped"]))
+            )
+        self._fixture_setup = setup
+        self._fixture_schema = schema
+        self._fixture_role = role
+        return self._policy(pub_schema=schema, reader_role=role), names
+
+    def _catalogue_privilege(self, table, privilege):
+        """The superuser's own answer: does the reader hold ``privilege`` on
+        the table (``None`` when the table does not exist)?"""
+
+        with self._fixture_setup.cursor() as cursor:
+            cursor.execute(
+                "SELECT to_regclass(%s) IS NOT NULL",
+                (f'"{self._fixture_schema}"."{table}"',),
+            )
+            if cursor.fetchone()[0] is not True:
+                return None
+            cursor.execute(
+                "SELECT has_table_privilege(%s, %s, %s)",
+                (self._fixture_role, f'"{self._fixture_schema}"."{table}"', privilege),
+            )
+            return cursor.fetchone()[0]
+
     def _provisioned_transaction(self):
         """A non-autocommit superuser cursor that has already executed the v2
         script text. Always rolled back in cleanup: nothing persists."""
@@ -330,6 +409,125 @@ class CompletionSeamsTracerTest(_LiveCompletionMixin, unittest.TestCase):
         self.assertEqual(len(self._VICTORIA_POINTS), proof.spatial_row_count)
         self.assertIs(True, proof.write_denied)
         self.assertEqual(4, proof.reltuples)
+
+
+class ReaderTablesLiveTest(_LiveCompletionMixin, unittest.TestCase):
+    """verify_reader_tables from a real reader login against committed
+    pid-scoped fixtures."""
+
+    def _prove(self, tag, keys):
+        policy, names = self._reader_fixture(tag)
+        proofs = publish.verify_reader_tables(
+            policy,
+            reader_password=self._READER_PASSWORD,
+            tables=tuple(names[key] for key in keys),
+        )
+        return names, proofs
+
+    def test_granted_spatial_table(self):
+        names, (proof,) = self._prove("a", ("spatial",))
+        self.assertEqual(names["spatial"], proof.target_table)
+        self.assertIs(True, proof.select_ok)
+        self.assertIsNone(proof.failure)
+        self.assertIs(True, proof.spatial)
+        self.assertEqual(len(self._VICTORIA_POINTS), proof.spatial_row_count)
+        self.assertIs(True, proof.write_denied)
+        self.assertEqual(4, proof.reltuples)
+
+    def test_granted_non_spatial_table(self):
+        _, (proof,) = self._prove("b", ("plain",))
+        self.assertIs(True, proof.select_ok)
+        self.assertIsNone(proof.failure)
+        self.assertIs(False, proof.spatial)
+        self.assertIsNone(proof.spatial_row_count)
+        self.assertIs(True, proof.write_denied)
+        self.assertEqual(2, proof.reltuples)
+
+    def test_revoked_table_is_select_denied(self):
+        _, (proof,) = self._prove("c", ("revoked",))
+        self.assertIs(False, proof.select_ok)
+        self.assertEqual("select_denied", proof.failure)
+        self.assertIs(False, proof.spatial)
+        self.assertIsNone(proof.spatial_row_count)
+        self.assertIsNone(proof.write_denied)
+        # The catalogue is world readable, so the estimate is still there.
+        self.assertEqual(4, proof.reltuples)
+
+    def test_dropped_table_is_table_missing(self):
+        _, (proof,) = self._prove("d", ("dropped",))
+        self.assertIs(False, proof.select_ok)
+        self.assertEqual("table_missing", proof.failure)
+        self.assertIsNone(proof.write_denied)
+        self.assertIsNone(proof.reltuples)
+
+    def test_insert_granted_reader_is_recorded_not_raised(self):
+        names, (proof,) = self._prove("e", ("writable",))
+        self.assertIs(True, proof.select_ok)
+        self.assertIsNone(proof.failure)
+        self.assertIs(False, proof.write_denied)
+        # The zero-row probe left the table exactly as it was.
+        with self._fixture_setup.cursor() as cursor:
+            cursor.execute(
+                f'SELECT count(*) FROM "{self._fixture_schema}"."{names["writable"]}"'
+            )
+            self.assertEqual(4, cursor.fetchone()[0])
+
+    def test_a_revoked_middle_table_does_not_poison_its_neighbours(self):
+        names, proofs = self._prove("f", ("spatial", "revoked", "plain"))
+        self.assertEqual(
+            (names["spatial"], names["revoked"], names["plain"]),
+            tuple(proof.target_table for proof in proofs),
+        )
+        first, middle, last = proofs
+        self.assertIs(True, first.select_ok)
+        self.assertEqual(len(self._VICTORIA_POINTS), first.spatial_row_count)
+        self.assertIs(True, first.write_denied)
+        self.assertEqual("select_denied", middle.failure)
+        self.assertIs(True, last.select_ok)
+        self.assertIsNone(last.failure)
+        self.assertIs(True, last.write_denied)
+
+    def test_a_wrong_password_is_reader_role_unavailable_without_driver_text(self):
+        policy, names = self._reader_fixture("g")
+        with self.assertRaises(publish.ReaderRoleUnavailable) as caught:
+            publish.verify_reader_tables(
+                policy, reader_password="not-the-password", tables=(names["spatial"],)
+            )
+        self.assertEqual("reader_role_unavailable", str(caught.exception))
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertTrue(caught.exception.__suppress_context__)
+
+
+class ReaderTablesPrivilegeOracleTest(_LiveCompletionMixin, unittest.TestCase):
+    """Every proof from one call over all six fixtures agrees with the
+    superuser's own has_table_privilege answers."""
+
+    def test_every_proof_matches_the_catalogue(self):
+        policy, names = self._reader_fixture("o")
+        order = tuple(names[key] for key in sorted(names))
+        proofs = publish.verify_reader_tables(
+            policy, reader_password=self._READER_PASSWORD, tables=order
+        )
+
+        self.assertEqual(order, tuple(proof.target_table for proof in proofs))
+        seen_denied = seen_missing = seen_writable = 0
+        for proof in proofs:
+            can_select = self._catalogue_privilege(proof.target_table, "SELECT")
+            if can_select is None:
+                seen_missing += 1
+                self.assertIs(False, proof.select_ok, proof.target_table)
+                self.assertEqual("table_missing", proof.failure)
+                continue
+            self.assertIs(can_select, proof.select_ok, proof.target_table)
+            if not can_select:
+                seen_denied += 1
+                self.assertEqual("select_denied", proof.failure)
+                self.assertIsNone(proof.write_denied)
+                continue
+            can_insert = self._catalogue_privilege(proof.target_table, "INSERT")
+            seen_writable += can_insert
+            self.assertIs(not can_insert, proof.write_denied, proof.target_table)
+        self.assertEqual((1, 1, 1), (seen_denied, seen_missing, seen_writable))
 
 
 if __name__ == "__main__":
