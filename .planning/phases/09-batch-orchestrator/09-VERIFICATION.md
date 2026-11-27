@@ -60,7 +60,7 @@ covered_files:
   - vicmap_acquire/report.py
   - vicmap_acquire/runlock.py
   - vicmap_acquire/staging_prune.py
-covered_digest: "v4:sha256:5bca728dc3ff4c47005dc1a1a7cbe37dd77e20d12175d858dc5cc2e70da4752e"
+covered_digest: "v4:sha256:ee45b8ecad1d67f05b7e6f5b1be28b6955f27d0b80ccbc270fd6011a6f6daaae"
 behavior_unverified: 0
 overrides_applied: 0
 coincidental_reliance_items:

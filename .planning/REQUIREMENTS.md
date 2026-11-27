@@ -26,18 +26,18 @@ Requirements for this milestone. Each maps to roadmap phases.
 
 ### Batch Run
 
-- [ ] **BATCH-01**: Operator can run one command that processes every eligible order through acquire → discover → stage → publish
-- [ ] **BATCH-02**: Each order publishes in its own transaction; a failure in one order is recorded and the remaining orders proceed
-- [ ] **BATCH-03**: Only one batch run executes at a time — a concurrent second run exits non-zero without touching data, and the lock is released if a run crashes
-- [ ] **BATCH-04**: A layer whose target table is already owned by a different order hard-stops that order before publication, naming both orders
-- [ ] **BATCH-05**: Before an order starts, free disk space is checked against a configured multiple of its archive size; insufficient space skips the order with a recorded reason
-- [ ] **BATCH-06**: After an order publishes successfully, its extracted run directory is removed while the checksummed zip and provenance are retained
-- [ ] **BATCH-07**: The batch exits non-zero when any order failed (continuing the v0.1 EVID-02 exit-code contract)
+- [x] **BATCH-01**: Operator can run one command that processes every eligible order through acquire → discover → stage → publish
+- [x] **BATCH-02**: Each order publishes in its own transaction; a failure in one order is recorded and the remaining orders proceed
+- [x] **BATCH-03**: Only one batch run executes at a time — a concurrent second run exits non-zero without touching data, and the lock is released if a run crashes
+- [x] **BATCH-04**: A layer whose target table is already owned by a different order hard-stops that order before publication, naming both orders
+- [x] **BATCH-05**: Before an order starts, free disk space is checked against a configured multiple of its archive size; insufficient space skips the order with a recorded reason
+- [x] **BATCH-06**: After an order publishes successfully, its extracted run directory is removed while the checksummed zip and provenance are retained
+- [x] **BATCH-07**: The batch exits non-zero when any order failed (continuing the v0.1 EVID-02 exit-code contract)
 
 ### Audit and Idempotency
 
-- [ ] **OPS-01**: Operator can inspect durable Postgres audit records for messages, orders, artifacts, layers, and load outcomes
-- [ ] **OPS-02**: Re-running the batch skips any order whose (order ID, artifact SHA-256) is already published, and retries orders that previously failed or were awaiting a zip
+- [x] **OPS-01**: Operator can inspect durable Postgres audit records for messages, orders, artifacts, layers, and load outcomes
+- [x] **OPS-02**: Re-running the batch skips any order whose (order ID, artifact SHA-256) is already published, and retries orders that previously failed or were awaiting a zip
 
 ### Legacy Adoption
 
@@ -47,9 +47,9 @@ Requirements for this milestone. Each maps to roadmap phases.
 ### Baseline Report
 
 - [x] **RPT-01a**: After each run (including inventory-only), operator receives one redacted report listing every order with its classification and status
-- [ ] **RPT-01b**: The per-run report also lists each order's layers, target tables, load status, and last-published delivery
+- [x] **RPT-01b**: The per-run report also lists each order's layers, target tables, load status, and last-published delivery
 - [x] **RPT-02a**: The report lists outstanding operator actions, including orders needing a zip (with the evidencing message)
-- [ ] **RPT-02b**: The report's operator actions also list target-table collisions to resolve
+- [x] **RPT-02b**: The report's operator actions also list target-table collisions to resolve
 - [x] **RPT-03**: The report contains no presigned URLs, credentials, or unredacted message content, following the closed-vocabulary evidence conventions
 - [ ] **RPT-04**: Operator can confirm baseline completion: every downloadable or expired order has its layers published and readable by `vicmap_reader`
 
@@ -91,21 +91,21 @@ Which phases cover which requirements. Updated during roadmap creation.
 | ZIP-02 | Phase 8 | Complete |
 | ZIP-03 | Phase 8 | Complete |
 | ZIP-04 | Phase 8 | Complete |
-| BATCH-01 | Phase 9 | Pending |
-| BATCH-02 | Phase 9 | Pending |
-| BATCH-03 | Phase 9 | Pending |
-| BATCH-04 | Phase 9 | Pending (shared-path hard-stop delivered early in Phase 7, D-125) |
-| BATCH-05 | Phase 9 | Pending |
-| BATCH-06 | Phase 9 | Pending |
-| BATCH-07 | Phase 9 | Pending |
-| OPS-01 | Phase 9 | Pending |
-| OPS-02 | Phase 9 | Pending |
+| BATCH-01 | Phase 9 | Complete |
+| BATCH-02 | Phase 9 | Complete |
+| BATCH-03 | Phase 9 | Complete |
+| BATCH-04 | Phase 9 | Complete (shared-path hard-stop delivered early in Phase 7, D-125) |
+| BATCH-05 | Phase 9 | Complete |
+| BATCH-06 | Phase 9 | Complete |
+| BATCH-07 | Phase 9 | Complete |
+| OPS-01 | Phase 9 | Complete |
+| OPS-02 | Phase 9 | Complete |
 | ADOPT-01 | Phase 7 | Complete |
 | ADOPT-02 | Phase 7 | Complete |
 | RPT-01a | Phase 6 | Complete |
-| RPT-01b | Phase 9 | Pending |
+| RPT-01b | Phase 9 | Complete |
 | RPT-02a | Phase 6 | Complete |
-| RPT-02b | Phase 9 | Pending |
+| RPT-02b | Phase 9 | Complete |
 | RPT-03 | Phase 6 | Complete |
 | RPT-04 | Phase 10 | Pending |
 

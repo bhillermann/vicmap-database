@@ -2,21 +2,21 @@
 gsd_state_version: "1.0"
 milestone: v0.2
 milestone_name: Load All Layers
-current_phase: 9 — Batch Orchestrator
-current_phase_name: Batch Orchestrator
-current_plan: 11
-status: verifying
-stopped_at: Completed 09-11-PLAN.md
-last_updated: "2026-11-24T01:56:15.629Z"
-last_activity: 2026-11-24
-last_activity_desc: Completed 09-11 (D-174 proven on the work server: 28 orders and 78 tables published, the re-run skips all 28, a concurrent invocation is refused with batch_lock_held; Rule 1 fix to the reader proof for non-spatial tables; follow-up: the batch-lock keepalive window is too tight for VPN)
-state_head: d3e6083f0acdd55a0fbabc1d0a7e3d308151ff6f
+current_phase: 10 — Baseline Completion Report
+current_phase_name: Baseline Completion Report
+current_plan: Not started
+status: planning
+stopped_at: Phase 9 complete, ready to plan Phase 10
+last_updated: "2026-11-27T07:06:30.964Z"
+last_activity: 2026-11-27
+last_activity_desc: Phase 9 complete, transitioned to Phase 10
+state_head: 94adb969464a64c3452bafc210bdb82ec97a05fe
 progress:
   total_phases: 5
-  completed_phases: 1
+  completed_phases: 4
   total_plans: 29
   completed_plans: 29
-  percent: 20
+  percent: 80
 ---
 
 # Session State
@@ -26,13 +26,13 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-04)
 
 **Core value:** Vicmap updates must reach the correct PostGIS layers automatically without exposing users to partial, invalid, or duplicate data loads.
-**Current focus:** Phase 07 — Audit Foundation and Legacy Adoption
+**Current focus:** Phase 10 — Baseline Completion Report
 
 ## Position
 
 **Milestone:** v0.2 Load All Layers
-**Current phase:** 9 — Batch Orchestrator
-**Status:** Phase complete — ready for verification
+**Current phase:** 10 — Baseline Completion Report
+**Status:** Ready to plan
 
 ## Session Log
 
@@ -48,17 +48,17 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 ## Current Position
 
 Phase: 9 (Batch Orchestrator) — ALL PLANS EXECUTED, READY FOR VERIFICATION
-Current Plan: 11 (09-11, Wave 6; complete)
+Current Plan: Not started
 Total Plans in Phase: 11
 Status: All 11 plans executed (09-01 to 09-11); phase verification pending
-Last activity: 2026-11-24 — Completed 09-11 (D-174 proven on the work server: 28 orders and 78 tables published, the re-run skips all 28, a concurrent invocation is refused with batch_lock_held; Rule 1 fix to the reader proof for non-spatial tables; follow-up: the batch-lock keepalive window is too tight for VPN)
+Last activity: 2026-11-27 — Phase 9 complete, transitioned to Phase 10
 
 Progress: [██████████] 11/11 Phase 9 plans; phases 1/5 ([██░░░░░░░░] 20%)
 
 ## Session
 
 **Last session:** 2026-11-24T01:56:15.504Z
-**Stopped at:** Completed 09-11-PLAN.md
+**Stopped at:** Phase 9 complete, ready to plan Phase 10
 **Resume file:** None
 
 Next: verify Phase 9 (/gsd-verify-work 9); follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space, D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB)
