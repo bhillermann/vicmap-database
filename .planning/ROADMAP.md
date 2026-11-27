@@ -214,3 +214,22 @@ Plans:
 
 Plans:
 - [ ] TBD (promote with /gsd-review-backlog when ready)
+
+### Phase 999.2: Check the database server's free disk space before loading (BACKLOG)
+
+**Goal:** The batch refuses to load an order when the PostgreSQL server's own disk would not hold it, instead of reporting `database_free_space: "not_checked"`.
+**Source:** D-169 gap. Phase 9 verification item 3 (09-VERIFICATION.md). D-174 run 1 filled the host drive that holds the local database.
+**Open question:** How should it be measured from a non-superuser role? Options include a `pg_ls_dir`/`pg_stat_file` helper granted by the operator, a server-side function, or an operator-configured mount path when the database is local.
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (promote with /gsd-review-backlog when ready)
+
+### Phase 999.3: Retention for superseded artifacts (BACKLOG)
+
+**Goal:** Superseded zips in `artifacts/superseded-<ts>/` are pruned under a "keep the last N per order" rule, so unattended runs do not grow the disk without bound.
+**Source:** Phase 9 code review IN-02 (09-REVIEW-DISPOSITION.md). There were 20 folders, about 4.9 GB, after a few days of local runs. Superseding itself is by design (D-137).
+**Plans:** 0 plans
+
+Plans:
+- [ ] TBD (promote with /gsd-review-backlog when ready)
