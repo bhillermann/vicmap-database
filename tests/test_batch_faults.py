@@ -853,7 +853,15 @@ class CrashWindowTest(_FaultCase):
         self.assertIn(("verify_reader", targets), calls)
         self.assertEqual(["BBB222"], self.database.order_calls("record_recognised", self.mark))
         self._no_work_in_recovery()
-        self.assertEqual(before, self.runs_snapshot())  # no discovery, no cleanup
+        # No discovery: no new run folder. Review WR-04: the crashed run's
+        # unpacked delivery is cleaned now, keeping only its proof files,
+        # which are untouched.
+        self.assertTrue(_keep_list_only(crashed))
+        after = self.runs_snapshot()
+        self.assertLess(len(after), len(before))
+        for path, mtime in after.items():
+            if Path(self.runs / path) not in (crashed, crashed.parent):
+                self.assertEqual(before[path], mtime, path)
         self.assertEqual(
             [(_sha256(_order_zip("BBB222")), crashed.name, "recognised")],
             self.database.ledger.published_outcomes("BBB222"),
@@ -937,6 +945,9 @@ class _Row:
     committed: bool = False
     recorded: bool = True
     transport: bool = True
+    # Review WR-04: False when the published order's outcome row could not
+    # be written; the run then exits 1 although the status is published.
+    outcome_recorded: bool = True
 
 
 def _refetch(value):
@@ -1239,10 +1250,14 @@ FAULT_MATRIX = (
          _db("publish_after_commit", publish.ReaderWriteNotDenied),
          run_dir="full", committed=True),
     # -- the outcome row, cleanup and the run_orders row --
-    _Row("outcome_insert_fails", "failed", "db_audit_record_failed",
-         _db("record_published", audit.RecordFailed), run_dir="full", committed=True),
-    _Row("outcome_unexpected_error", "failed", "internal_failure",
-         _db("record_published", _leaky), run_dir="full", committed=True),
+    # Review WR-04: the promotion committed, so the order is published and
+    # cleaned; only its outcome row is missing, which the next run recognises.
+    _Row("outcome_insert_fails", "published", "db_audit_record_failed",
+         _db("record_published", audit.RecordFailed), run_dir="keep", committed=True,
+         outcome_recorded=False),
+    _Row("outcome_unexpected_error", "published", "db_audit_record_failed",
+         _db("record_published", _leaky), run_dir="keep", committed=True,
+         outcome_recorded=False),
     _Row("cleanup_refused", "published", "batch_cleanup_failed",
          _cleanup_fails(batch_local.CleanupRefused), run_dir="full", committed=True),
     _Row("cleanup_unexpected_error", "published", "batch_cleanup_failed",
@@ -1322,8 +1337,9 @@ class FaultMatrixTest(_FaultCase):
             self.assertEqual(sha if intake_committed else None, outcome.artifact_sha256)
             self.assertEqual(line.get("target_table"), outcome.target_table)
             self.assertEqual(row.owner, outcome.owner_order_id)
-            self.assertEqual(expected, code)
-            self.assertEqual(0 if row.status == "published" else 1, code)
+            forced = not row.outcome_recorded
+            self.assertEqual(1 if forced else expected, code)
+            self.assertEqual(0 if row.status == "published" and not forced else 1, code)
         else:
             # The order published but its row could not be written: the
             # failure line stands and the run exits 1 (forced, D-164).
@@ -1384,7 +1400,11 @@ class FaultMatrixTest(_FaultCase):
         )
         published = [o for o, *_ in db.ledger.outcomes]
         self.assertEqual(
-            sorted([HEALTHY, FAULTED] if row.status == "published" else [HEALTHY]),
+            sorted(
+                [HEALTHY, FAULTED]
+                if row.status == "published" and row.outcome_recorded
+                else [HEALTHY]
+            ),
             sorted(published),
         )
 

@@ -122,6 +122,7 @@ class RecordingLedger:
         self.order_results: list[batch.OrderOutcome] = []
         self.finished: list[tuple[str, str, dict]] = []
         self.fail_order_result_for: set[str] = set()
+        self.fail_published_for: set[str] = set()
 
     def begin_run(self, run_id):
         self.calls.append(("begin_run", run_id))
@@ -131,6 +132,8 @@ class RecordingLedger:
 
     def record_published(self, order_id, acquired, discovered):
         self.calls.append(("record_published", order_id))
+        if order_id in self.fail_published_for:
+            raise audit.RecordFailed()
 
     def record_recognised(self, row, local, proof):
         self.calls.append(("record_recognised", row.order_id))
@@ -802,6 +805,30 @@ class BatchSkeletonTest(_BatchCase):
         # D-25: the zip and the run directory are kept.
         self.assertTrue((self.artifacts / "Order_TRC001.zip").is_file())
         self.assertTrue((self.root / "runs" / "TRC001" / "20261118T000000Z").is_dir())
+
+    def test_a_failed_outcome_write_after_publish_keeps_the_order_published(self):
+        # Review WR-04: the publish committed, so the data is live; the
+        # order is published with the audit reason, still cleaned, and the
+        # run exits 1 because its outcome row is missing.
+        self.ledger.fail_published_for = {"TRC001"}
+        self.cleanup_error = OSError("busy")
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+        code, stdout, stderr = self._run(graph)
+
+        self.assertEqual(1, code)
+        self.assertEqual(
+            [("db_audit_record_failed", "TRC001"), ("batch_cleanup_failed", "TRC001")],
+            [(line["reason"], line["order_id"]) for line in self._lines(stderr)],
+        )
+        (outcome,) = self.ledger.order_results
+        self.assertEqual(
+            ("published", "db_audit_record_failed"),
+            (outcome.status.value, outcome.reason.value),
+        )
+        self.assertIn(("cleanup", "TRC001"), self.calls)
+        self.assertEqual("completed_with_failures", self._lines(stdout)[-1]["result"])
+        self.assertEqual(("finish_run", "completed_with_failures"), self.calls[-1])
 
     def test_a_cleanup_failure_after_publish_keeps_the_order_published(self):
         self.cleanup_error = OSError("busy")
@@ -2604,12 +2631,49 @@ class RecognitionWiringTest(_ProductionCase):
             self.database.facade_steps(),
         )
         self.assertIn(("verify_reader", self.targets), self.database.calls)
-        # No acquire (no re-fetch, no download), no discover, stage or publish,
-        # no cleanup: the run folders are exactly as they were.
+        # No acquire (no re-fetch, no download), no discover, stage or publish.
         self.assertEqual(1, graph.factory_calls)
         self.assertEqual([], self.sessions)
-        self.assertEqual(self.before, self._snapshot())
         self.assertEqual("recognised", self._batch_report()["orders"][0]["load_status"])
+        # Review WR-04: the earlier run never cleaned, so its unpacked
+        # delivery is removed now; the proof files stay untouched, which is
+        # what any later recognition reads.
+        run_directory = Path(self.earlier.run_directory).resolve()
+        remaining = sorted(path.name for path in run_directory.iterdir())
+        self.assertTrue(remaining)
+        self.assertTrue(all(batch_local._kept(name) for name in remaining), remaining)
+        after = self._snapshot()
+        self.assertLess(len(after), len(self.before))
+        changed_directories = {
+            run_directory.relative_to(self.root.resolve()),
+            run_directory.parent.relative_to(self.root.resolve()),
+        }
+        for path, mtime in after.items():
+            if path not in changed_directories:
+                self.assertEqual(self.before[path], mtime, path)
+
+    def test_a_recognised_order_whose_cleanup_fails_stays_recognised(self):
+        # Review WR-04: the same failure mapping as a loading order.
+        self.database.classification = self._resumable()
+        self.database.owner_of = {table: "TRC001" for table in self.targets}
+        graph = _FakeGraph([_message("TRC001", TRC001_RECEIVED)])
+
+        with mock.patch.object(
+            batch_local, "clean_run_directory", side_effect=batch_local.CleanupRefused()
+        ):
+            code, _stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(0, code, stderr)
+        (failure,) = self._lines(stderr)
+        self.assertEqual(
+            ("batch_cleanup_failed", "TRC001"), (failure["reason"], failure["order_id"])
+        )
+        outcome = self._results()["TRC001"]
+        self.assertEqual(
+            ("recognised", "batch_cleanup_failed"),
+            (outcome.status.value, outcome.reason.value),
+        )
+        self.assertEqual(self.before, self._snapshot())
 
     def test_a_publication_that_is_not_proven_is_loaded_from_the_zip_on_disk(self):
         for classification, owner in (

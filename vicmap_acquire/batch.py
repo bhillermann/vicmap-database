@@ -299,6 +299,9 @@ class BatchRuntime:
     last_published: Callable[[str], object] | None = None
     owned_tables: Callable[[str], tuple[str, ...]] | None = None
     leftovers: Callable[[], tuple[LeftoverEntry, ...]] | None = None
+    # Review WR-04: the guarded cleanup of a recognised order's run folder,
+    # by order ID and run timestamp; None skips it.
+    cleanup_run: Callable[[str, str], int] | None = None
 
 
 # ------------------------------------------------------------ local state
@@ -556,7 +559,6 @@ def process_order(
             runtime.stage(discovered)
             runtime.check_alive()
             runtime.publish(order_id, acquired, discovered)
-            runtime.ledger.record_published(order_id, acquired, discovered)
         except RunFailure:
             raise
         except (KeyboardInterrupt, SystemExit):
@@ -567,6 +569,20 @@ def process_order(
         reason: ReasonCode | None = None
         failure: SafeFailure | None = None
         try:
+            runtime.ledger.record_published(order_id, acquired, discovered)
+        except RunFailure:
+            raise
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception:
+            # Review WR-04: the publish has committed, so the data is live
+            # and the order is published, not failed. Its outcome row is
+            # missing, so the run exits 1; the next run recognises the
+            # order (D-160) and records it then.
+            reason = ReasonCode.DB_AUDIT_RECORD_FAILED
+            failure = SafeFailure(reason, order_id=order_id)
+            _render_failure_safely(failure)
+        try:
             runtime.cleanup(discovered)
         except RunFailure:
             raise
@@ -574,10 +590,12 @@ def process_order(
             raise
         except Exception:
             # The publish is durable (RESEARCH A10): the order stays
-            # published; only the unpacked delivery is left behind.
-            reason = ReasonCode.BATCH_CLEANUP_FAILED
-            failure = SafeFailure(reason, order_id=order_id)
-            _render_failure_safely(failure)
+            # published; only the unpacked delivery is left behind. An audit
+            # failure above keeps the outcome's reason; both lines render.
+            cleanup_failure = SafeFailure(ReasonCode.BATCH_CLEANUP_FAILED, order_id=order_id)
+            _render_failure_safely(cleanup_failure)
+            if reason is None:
+                reason, failure = ReasonCode.BATCH_CLEANUP_FAILED, cleanup_failure
         return OrderOutcome(
             order_id=order_id,
             planned_action=action,
@@ -606,12 +624,29 @@ def process_order(
             raise
         except Exception as error:
             return _failed_outcome(row, decision, progress, error)
+        recognised_reason: PlanReason | ReasonCode = PlanReason.PUBLISHED_BY_EARLIER_RUN
+        recognised_failure: SafeFailure | None = None
+        if runtime.cleanup_run is not None:
+            # Review WR-04: the earlier run published but never cleaned (a
+            # failed audit write or a kill after the promotion commit), so
+            # its unpacked delivery is removed now, with the same guarded
+            # cleanup and the same failure mapping as a loading order.
+            try:
+                runtime.cleanup_run(order_id, proof.run_ts)
+            except RunFailure:
+                raise
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except Exception:
+                recognised_reason = ReasonCode.BATCH_CLEANUP_FAILED
+                recognised_failure = SafeFailure(recognised_reason, order_id=order_id)
+                _render_failure_safely(recognised_failure)
         return OrderOutcome(
             order_id=order_id,
             planned_action=action,
             status=OrderRunStatus.RECOGNISED,
-            reason=PlanReason.PUBLISHED_BY_EARLIER_RUN,
-            failure=None,
+            reason=recognised_reason,
+            failure=recognised_failure,
             artifact_sha256=progress.artifact_sha256,
             message_fingerprint=progress.message_fingerprint,
             run_ts=proof.run_ts,
@@ -1103,6 +1138,10 @@ def _run_recorded(
                         reason=_reason_value(outcome.reason),
                     )
                 ):
+                    forced_failure = True
+                # Review WR-04: a published order whose outcome row could not
+                # be written is live data missing from the ledger.
+                if outcome.reason is ReasonCode.DB_AUDIT_RECORD_FAILED:
                     forced_failure = True
                 try:
                     runtime.ledger.record_order_result(run_id, outcome)
@@ -2245,6 +2284,9 @@ def production_runtime(
         verify_recognised=lambda proof: database.verify_reader(proof.target_tables),
         cleanup=lambda discovered: batch_local.clean_run_directory(
             run_root, discovered.manifest.order_id, discovered.run_timestamp
+        ),
+        cleanup_run=lambda order_id, run_ts: batch_local.clean_run_directory(
+            run_root, order_id, run_ts
         ),
         drop_folder=drop_folder,
         plan_drop_folder=plan_drop_folder,
