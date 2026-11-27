@@ -635,5 +635,385 @@ class CompletionExitCodeTest(unittest.TestCase):
         self.assertEqual(1, completion.completion_exit_code(()))
 
 
+class NoDeliveryMappingTest(unittest.TestCase):
+    """D-183, D-185, D-190: an order with no published delivery is never
+    complete; its newest run_orders row names the reason and the action."""
+
+    CASES = (
+        (None, None, CompletionReason.NEVER_PROCESSED, CompletionAction.RERUN_BATCH),
+        ("not_processed", None, CompletionReason.NEVER_PROCESSED, CompletionAction.RERUN_BATCH),
+        ("waiting_for_zip", "awaiting_operator_zip", CompletionReason.WAITING_FOR_ZIP,
+         CompletionAction.SUPPLY_ZIP),
+        ("failed", "pub_target_owned_by_other_order", CompletionReason.BLOCKED_BY_COLLISION,
+         CompletionAction.RESOLVE_TARGET_TABLE_COLLISION),
+        ("failed", "pub_target_unowned", CompletionReason.BLOCKED_BY_COLLISION,
+         CompletionAction.RESOLVE_TARGET_TABLE_COLLISION),
+        ("failed", "pub_target_not_a_table", CompletionReason.BLOCKED_BY_COLLISION,
+         CompletionAction.RESOLVE_TARGET_TABLE_COLLISION),
+        ("failed", "db_connection_failed", CompletionReason.FAILED, CompletionAction.RERUN_BATCH),
+        ("failed", None, CompletionReason.FAILED, CompletionAction.RERUN_BATCH),
+        ("held_for_review", "needs_review_newer_unauthenticated",
+         CompletionReason.HELD_FOR_REVIEW,
+         CompletionAction.REVIEW_NEWER_UNAUTHENTICATED_MESSAGE),
+        ("held_for_review", "needs_review_anomaly", CompletionReason.HELD_FOR_REVIEW,
+         CompletionAction.REVIEW_READY_MESSAGE_ANOMALY),
+        ("held_for_review", "needs_review_fallback", CompletionReason.HELD_FOR_REVIEW,
+         CompletionAction.REVIEW_READY_MESSAGE_ANOMALY),
+        ("skipped_disk_space", "batch_insufficient_space_for_download",
+         CompletionReason.SKIPPED_DISK_SPACE, CompletionAction.RERUN_BATCH),
+        ("published", None, CompletionReason.LEDGER_PUBLISHED_TABLES_MISSING,
+         CompletionAction.INVESTIGATE_PUBLISHED_TABLES),
+        ("recognised", None, CompletionReason.LEDGER_PUBLISHED_TABLES_MISSING,
+         CompletionAction.INVESTIGATE_PUBLISHED_TABLES),
+        ("skipped_published", "already_published",
+         CompletionReason.LEDGER_PUBLISHED_TABLES_MISSING,
+         CompletionAction.INVESTIGATE_PUBLISHED_TABLES),
+    )
+
+    def _verdict(self, status, reason, *, tables):
+        last_run = None if status is None else _run(
+            status, reason=reason, target_table="vmadd_address", owner="BBB222"
+        )
+        return _decide(_ledger(tables=tables, last_run=last_run, last_published=None), None)
+
+    def test_each_run_status_maps_to_one_reason_and_action(self):
+        unmarked = (_table("a_table", marker=None, live=7, source="adoption"),)
+        for tables in ((), unmarked):
+            for status, reason, expected_reason, expected_action in self.CASES:
+                with self.subTest(status=status, reason=reason, owned=len(tables)):
+                    verdict = self._verdict(status, reason, tables=tables)
+                    self.assertEqual(Completion.INCOMPLETE, verdict.completion)
+                    self.assertEqual(expected_reason, verdict.reason)
+                    self.assertEqual(expected_action, verdict.action)
+                    self.assertEqual((), verdict.notes)
+                    self.assertEqual(ReaderLogin.NOT_RUN, verdict.reader_login)
+                    self.assertEqual(0, verdict.readable_count)
+
+    def test_only_a_collision_carries_its_target_table_and_owner(self):
+        collision = self._verdict("failed", "pub_target_owned_by_other_order", tables=())
+        self.assertEqual("vmadd_address", collision.collision_target_table)
+        self.assertEqual("BBB222", collision.collision_owner_order_id)
+        other = self._verdict("failed", "db_connection_failed", tables=())
+        self.assertEqual((None, None), (other.collision_target_table, other.collision_owner_order_id))
+
+    def test_an_adoption_only_table_with_no_run_is_never_processed(self):
+        ledger = _ledger(
+            tables=(_table("a_table", marker=None, live=7, source="adoption"),),
+            last_run=None,
+            last_published=None,
+        )
+        verdict = _decide(ledger, None)
+        self.assertEqual(CompletionReason.NEVER_PROCESSED, verdict.reason)
+        (table,) = verdict.tables
+        self.assertEqual((False, True, False), (table.marker, table.live_table, table.readable))
+
+    def test_an_unknown_run_status_raises(self):
+        with self.assertRaises(ValueError):
+            _decide(_ledger(tables=(), last_run=_run("mystery"), last_published=None), None)
+
+    def test_a_collision_reaches_completion_json(self):
+        class Case(_CliCase):
+            def runTest(self):
+                pass
+
+        case = Case()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        ledger = _ledger(
+            tables=(),
+            last_run=_run("failed", reason="pub_target_owned_by_other_order",
+                          target_table="vmadd_address", owner="BBB222"),
+            last_published=None,
+        )
+        code, stdout, _stderr = case._main(_Seams([ledger]))
+        self.assertEqual(1, code)
+        order_line, _finished = _lines(stdout)
+        self.assertEqual("blocked_by_collision", order_line["reason"])
+        self.assertEqual("resolve_target_table_collision", order_line["action"])
+        (order,) = case._completion_json()["orders"]
+        self.assertEqual(
+            {"target_table": "vmadd_address", "owner_order_id": "BBB222"}, order["collision"]
+        )
+        self.assertEqual(
+            {"run_id": "20260929T040000000000Z", "status": "failed",
+             "reason": "pub_target_owned_by_other_order"},
+            order["last_run"],
+        )
+        self.assertEqual("none", order["last_published"])
+
+
+class NotesTest(unittest.TestCase):
+    def test_equal_fingerprints_give_no_delivery_note(self):
+        verdict = _decide(_ledger(), _outcome(_proof()))
+        self.assertEqual((), verdict.notes)
+
+    def test_a_newer_delivery_is_a_note_and_the_order_stays_complete(self):
+        verdict = _decide(
+            _ledger(), _outcome(_proof()), fingerprint=_fingerprint("graph-id-newer")
+        )
+        self.assertEqual(Completion.COMPLETE, verdict.completion)
+        self.assertEqual((CompletionNote.NEWER_DELIVERY_NOT_LOADED,), verdict.notes)
+
+    def test_an_unknown_fingerprint_on_either_side_is_a_comparison_note(self):
+        for selected, published in ((None, "graph-id-AAA111"), ("known", None), (None, None)):
+            with self.subTest(selected=selected, published=published):
+                ledger = _ledger(last_published=_delivery(published))
+                fingerprint = None if selected is None else _fingerprint("graph-id-AAA111")
+                verdict = _decide(ledger, _outcome(_proof()), fingerprint=fingerprint)
+                self.assertEqual(Completion.COMPLETE, verdict.completion)
+                self.assertEqual(
+                    (CompletionNote.DELIVERY_COMPARISON_UNAVAILABLE,), verdict.notes
+                )
+
+    def test_no_last_published_delivery_is_a_comparison_note(self):
+        verdict = _decide(_ledger(last_published=None), _outcome(_proof()))
+        self.assertEqual(Completion.COMPLETE, verdict.completion)
+        self.assertEqual((CompletionNote.DELIVERY_COMPARISON_UNAVAILABLE,), verdict.notes)
+
+    def test_an_unavailable_estimate_is_a_note_and_the_order_stays_complete(self):
+        for reltuples, loaded in ((-1, 4), (None, 4), (4, None)):
+            with self.subTest(reltuples=reltuples, loaded=loaded):
+                ledger = _ledger(tables=(_table(loaded=loaded),))
+                verdict = _decide(ledger, _outcome(_proof(reltuples=reltuples)))
+                self.assertEqual(Completion.COMPLETE, verdict.completion)
+                self.assertEqual((CompletionNote.ESTIMATE_UNAVAILABLE,), verdict.notes)
+
+    def test_notes_are_sorted_by_value(self):
+        ledger = _ledger(tables=(_table(loaded=None),))
+        verdict = _decide(ledger, _outcome(_proof()), fingerprint=None)
+        self.assertEqual(
+            (
+                CompletionNote.DELIVERY_COMPARISON_UNAVAILABLE,
+                CompletionNote.ESTIMATE_UNAVAILABLE,
+            ),
+            verdict.notes,
+        )
+
+    def test_notes_never_change_a_verdict(self):
+        base = _decide(_ledger(), _outcome(_proof()))
+        noted = _decide(
+            _ledger(tables=(_table(loaded=None),)),
+            _outcome(_proof()),
+            fingerprint=_fingerprint("graph-id-newer"),
+        )
+        self.assertEqual((base.completion, base.reason, base.action),
+                         (noted.completion, noted.reason, noted.action))
+
+    def test_orders_with_no_marker_carry_no_notes(self):
+        verdict = _decide(_ledger(tables=(), last_run=None, last_published=None), None,
+                          fingerprint=None)
+        self.assertEqual((), verdict.notes)
+
+
+class InformationalAndActionsTest(_CliCase):
+    def _inbox(self):
+        return [
+            _ready("AAA111"),
+            _ready("BBB222"),
+            _expired("EXP111"),
+            _confirmation("NRN222"),
+            _order_issue("ISS333"),
+            _ready("DDD444", auth_results=AUTH_RESULTS_DKIM_FAIL),
+        ]
+
+    def test_only_downloadable_and_expired_orders_reach_the_seams(self):
+        seams = _Seams(
+            [
+                _ledger("AAA111", tables=(), last_run=_run("failed"), last_published=None),
+                _ledger("BBB222", tables=(), last_run=_run("not_processed"), last_published=None),
+                _ledger("EXP111", tables=(), last_run=_run("waiting_for_zip"),
+                        last_published=None),
+            ]
+        )
+
+        code, stdout, stderr = self._main(seams, self._inbox())
+
+        self.assertEqual((1, ""), (code, stderr))
+        self.assertEqual([("AAA111", "BBB222", "EXP111")], seams.read_calls)
+        self.assertEqual([], seams.prove_calls)
+        lines = _lines(stdout)
+        self.assertEqual(
+            [("AAA111", "downloadable"), ("BBB222", "downloadable"), ("EXP111", "expired")],
+            [(line["order_id"], line["scan_status"]) for line in lines[:-1]],
+        )
+        finished = lines[-1]
+        self.assertEqual(
+            (3, 0, 3, 2, 1),
+            (
+                finished["order_count"],
+                finished["complete_count"],
+                finished["incomplete_count"],
+                finished["informational_count"],
+                finished["untrusted_reference_count"],
+            ),
+        )
+        document = self._completion_json()
+        self.assertEqual(
+            [
+                {"order_id": "ISS333", "scan_status": "order_issue"},
+                {"order_id": "NRN222", "scan_status": "no_ready_notification"},
+            ],
+            document["informational"]["orders"],
+        )
+        self.assertEqual(
+            [{"order_id": "DDD444", "reason": "origin_unauthenticated"}],
+            document["informational"]["untrusted_references"],
+        )
+        self.assertEqual(
+            (3, 2, 1), (document["totals"]["orders"], document["totals"]["informational"],
+                        document["totals"]["untrusted_references"])
+        )
+        self.assertEqual(
+            [
+                {"action": "rerun_batch", "order_id": "AAA111"},
+                {"action": "rerun_batch", "order_id": "BBB222"},
+                {"action": "supply_zip", "order_id": "EXP111"},
+            ],
+            document["operator_actions"],
+        )
+        self.assertEqual({"failed": 1, "never_processed": 1, "waiting_for_zip": 1},
+                         {k: v for k, v in document["totals"]["by_reason"].items() if v})
+
+    def test_an_inbox_with_only_informational_orders_exits_one(self):
+        seams = _Seams()
+        code, stdout, _stderr = self._main(seams, [_confirmation("NRN222")])
+        self.assertEqual(1, code)
+        self.assertEqual([], seams.read_calls)
+        (finished,) = _lines(stdout)
+        self.assertEqual((0, "incomplete", 1), (finished["order_count"], finished["result"],
+                                                finished["informational_count"]))
+
+
+def _scan(test, messages):
+    root = Path(tempfile.mkdtemp(prefix="completion-scan-"))
+    test.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+    path = root / "vicmap.toml"
+    path.write_text(_config_text(), encoding="utf-8")
+    config = load_inventory_config(path)
+    graph = _FakeGraph(messages)
+    return run_baseline.scan_inventory(
+        config, {}, graph_factory=graph.factory, clock=lambda: REFERENCE_TIME
+    )
+
+
+def _entries(*verdicts):
+    return tuple(completion._entry_for(verdict) for verdict in verdicts)
+
+
+class CompletionReportShapeTest(unittest.TestCase):
+    def setUp(self):
+        self.result = _scan(self, [_ready("AAA111"), _ready("BBB222"), _confirmation("NRN222")])
+        self.a = _decide(_ledger("AAA111"), _outcome(_proof()))
+        self.b = _decide(_ledger("BBB222", tables=(), last_run=None, last_published=None), None)
+
+    def _assemble(self, entries):
+        return report.assemble_completion_report(
+            self.result,
+            run_id=REPORT_DIRECTORY,
+            entries=entries,
+            tolerance_percent=completion.ROW_ESTIMATE_TOLERANCE_PERCENT,
+            fingerprint_hex_chars=FINGERPRINT_CHARS,
+        )
+
+    def test_entries_must_match_the_in_scope_orders_exactly(self):
+        entries = _entries(self.a, self.b)
+        self._assemble(entries)
+        c = _decide(_ledger("CCC333"), _outcome(_proof()))
+        for name, bad in (
+            ("omitted", entries[:1]),
+            ("added", entries + _entries(c)),
+            ("duplicated", entries + entries[:1]),
+            ("empty", ()),
+        ):
+            with self.subTest(name):
+                with self.assertRaises(ValueError):
+                    self._assemble(bad)
+
+    def test_an_entry_whose_scan_status_disagrees_is_refused(self):
+        import dataclasses
+
+        entries = _entries(self.a, self.b)
+        bad = (dataclasses.replace(entries[0], scan_status="expired"), entries[1])
+        with self.assertRaises(ValueError):
+            self._assemble(bad)
+
+    def test_unsafe_scalars_raise_before_anything_is_written(self):
+        import dataclasses
+
+        entries = _entries(self.a, self.b)
+        first, second = entries
+        table = first.tables[0]
+        reader = table.reader
+        published = _entries(
+            _decide(_ledger("AAA111", last_run=_run("published")), _outcome(_proof()))
+        )[0]
+        cases = {
+            "slash in target table": dataclasses.replace(
+                first, tables=(dataclasses.replace(table, target_table="a/b"),)
+            ),
+            "unknown reason": dataclasses.replace(first, reason="because"),
+            "negative count": dataclasses.replace(
+                first, tables=(dataclasses.replace(table, loaded_row_count=-1),)
+            ),
+            "non-hex fingerprint": dataclasses.replace(
+                published, last_published_fingerprint="Z" * FINGERPRINT_CHARS
+            ),
+            "short fingerprint": dataclasses.replace(
+                published, last_published_fingerprint="ab"
+            ),
+            "unknown note": dataclasses.replace(first, notes=("shrug",)),
+            "complete with an action": dataclasses.replace(first, action="rerun_batch"),
+            "bool count": dataclasses.replace(
+                first, tables=(dataclasses.replace(table, loaded_row_count=True),)
+            ),
+            "non-bool proof": dataclasses.replace(
+                first,
+                tables=(dataclasses.replace(table, reader=dataclasses.replace(reader, select_ok=1)),),
+            ),
+            "unknown reader failure": dataclasses.replace(
+                first,
+                tables=(dataclasses.replace(table, reader=dataclasses.replace(reader, failure="boom")),),
+            ),
+            "unknown login": dataclasses.replace(first, reader_login="maybe"),
+        }
+        for name, bad in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(ValueError):
+                    self._assemble((bad, second))
+
+    def test_orders_tables_notes_and_actions_are_sorted(self):
+        ledger_a = _ledger(
+            "AAA111", tables=(_table("z_table", loaded=None), _table("a_table", loaded=None))
+        )
+        a = _decide(ledger_a, _outcome(_proof("z_table"), _proof("a_table")), fingerprint=None)
+        document = self._assemble(_entries(self.b, a))
+        self.assertEqual(["AAA111", "BBB222"], [o["order_id"] for o in document["orders"]])
+        self.assertEqual(
+            ["a_table", "z_table"], [t["target_table"] for t in document["orders"][0]["tables"]]
+        )
+        self.assertEqual(
+            ["delivery_comparison_unavailable", "estimate_unavailable"],
+            document["orders"][0]["notes"],
+        )
+        self.assertEqual(
+            [{"action": "rerun_batch", "order_id": "BBB222"}], document["operator_actions"]
+        )
+        self.assertEqual("incomplete", document["result"])
+
+    def test_the_report_is_pure_ascii_and_never_overwritten(self):
+        document = self._assemble(_entries(self.a, self.b))
+        root = Path(tempfile.mkdtemp(prefix="completion-write-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(root, ignore_errors=True))
+        path = report.write_completion_report(root, document)
+        self.assertEqual("completion.json", path.name)
+        path.read_bytes().decode("ascii")
+        self.assertEqual(["completion.json"], [p.name for p in root.iterdir()])
+        with self.assertRaises(report.InventoryReportWriteFailed):
+            report.write_completion_report(root, document)
+        with self.assertRaises(report.InventoryReportWriteFailed):
+            report.write_completion_report(root / "other", {"x": "caf\u00e9"})
+        self.assertEqual(["completion.json"], [p.name for p in root.iterdir()])
+
+
 if __name__ == "__main__":
     unittest.main()
