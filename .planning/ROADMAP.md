@@ -168,11 +168,11 @@ Plans:
   2. For every downloadable or expired order confirmed complete, the report reflects that its published tables are readable by `vicmap_reader`, not merely marked published in the audit ledger
   3. Any order not yet complete (awaiting a zip, blocked by a collision, or failed) is named explicitly, so the operator knows exactly what remains before baseline is reached
 
-**Plans**: 5 plans
+**Plans**: 1/5 plans executed
 
 Plans:
 **Wave 1**
-- [ ] 10-01-PLAN.md — Tracer: `check_baseline.py --config` end to end over an injected runtime: pure verdict, completion.json beside inventory.json, closed-vocabulary lines, exit code; reasons, actions, failure paths, 24 stages / 93 reasons
+- [x] 10-01-PLAN.md — Tracer: `check_baseline.py --config` end to end over an injected runtime: pure verdict, completion.json beside inventory.json, closed-vocabulary lines, exit code; reasons, actions, failure paths, 24 stages / 93 reasons
 - [ ] 10-02-PLAN.md — Database seams: loader audit snapshot without row counts, passive batch-lock probe, per-table reader proof from a real reader login, with live has_table_privilege and exact-count oracles
 
 **Wave 2** *(blocked on Wave 1 completion)*

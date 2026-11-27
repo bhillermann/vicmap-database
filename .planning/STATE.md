@@ -4,18 +4,18 @@ milestone: v0.2
 milestone_name: Load All Layers
 current_phase: 10 — Baseline Completion Report
 current_phase_name: Baseline Completion Report
-current_plan: Not started
+current_plan: 2
 status: executing
-stopped_at: Phase 10 context gathered
-last_updated: "2026-11-27T07:57:01.465Z"
+stopped_at: Completed 10-01-PLAN.md
+last_updated: "2026-11-27T08:07:23.054Z"
 last_activity: 2026-11-27
-last_activity_desc: Phase 9 complete, transitioned to Phase 10
-state_head: 4026e145bded2558dc66d937dd77013a0a35e27e
+last_activity_desc: Phase 10 plan 10-01 complete (check_baseline tracer and pure verdict)
+state_head: c4115f067a6d2b4a79af6de326b38d2c403e14a0
 progress:
   total_phases: 5
   completed_phases: 4
   total_plans: 34
-  completed_plans: 29
+  completed_plans: 30
   percent: 80
 ---
 
@@ -32,7 +32,7 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 
 **Milestone:** v0.2 Load All Layers
 **Current phase:** 10 — Baseline Completion Report
-**Status:** Ready to execute
+**Status:** Executing Phase 10 (1 of 5 plans complete)
 
 ## Session Log
 
@@ -47,19 +47,19 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 
 ## Current Position
 
-Phase: 10 (Baseline Completion Report) — READY TO EXECUTE
-Current Plan: Not started
+Phase: 10 (Baseline Completion Report) — EXECUTING
+Current Plan: 2
 Total Plans in Phase: 5
-Status: All 11 plans executed (09-01 to 09-11); phase verification pending
-Last activity: 2026-11-27 — Phase 9 complete, transitioned to Phase 10
+Status: 10-01 complete (check_baseline tracer, pure verdict, 24 stages / 93 reasons; 1963 tests OK); next 10-02 (database seams)
+Last activity: 2026-11-27 — Phase 10 plan 10-01 complete
 
-Progress: [██████████] 11/11 Phase 9 plans; phases 4/5 ([████████░░] 80%)
+Progress: [██░░░░░░░░] 1/5 Phase 10 plans; phases 4/5 ([████████░░] 80%)
 
 ## Session
 
-**Last session:** 2026-11-27T07:12:55.387Z
-**Stopped at:** Phase 10 context gathered
-**Resume file:** .planning/phases/10-baseline-completion-report/10-CONTEXT.md
+**Last session:** 2026-11-27T08:07:22.833Z
+**Stopped at:** Completed 10-01-PLAN.md
+**Resume file:** None
 
 Next: verify Phase 9 (/gsd-verify-work 9); follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space, D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB)
 
@@ -130,6 +130,7 @@ Next: verify Phase 9 (/gsd-verify-work 9); follow-ups from 09-11: batch-lock kee
 | Phase 09 P09 | 68min | 3 tasks | 5 files |
 | Phase 09 P10 | 58min | 3 tasks | 1 files |
 | Phase 09 P11 | 2 days (operator-paced) | 3 tasks | 4 files |
+| Phase 10 P01 | 50min | 3 tasks | 6 files |
 
 ## Decisions
 
@@ -289,6 +290,7 @@ Next: verify Phase 9 (/gsd-verify-work 9); follow-ups from 09-11: batch-lock kee
 - [Phase 09]: 09-10: crash window (b) recovery goes through the real recognise_published over the crashed run's real run directory; a committed promotion is recognised, never reloaded
 - [Phase 09]: 09-11 Rule 1: the reader GiST probe runs on the first published table with a geom geometry column; with none, a plain LIMIT 10 read is the proof and the spatial count is 0
 - [Phase 09]: 09-11: D-174 proven on the work server; vicmap.local.toml stays untracked and points there
+- [Phase 10]: 10-01: an order is complete only on the published path (marker, matching live OID, passing reader proof); notes never change a verdict
 
 ### Pending Todos
 
