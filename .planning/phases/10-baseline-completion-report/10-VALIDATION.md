@@ -47,6 +47,19 @@ The live tier needs `VICMAP_TEST_POSTGRES_DSN` and `VICMAP_TEST_POSTGRES_SUPERUS
 
 | Task ID | Plan | Wave | Requirement | Threat Ref | Secure Behavior | Test Type | Automated Command | File Exists | Status |
 |---------|------|------|-------------|------------|-----------------|-----------|-------------------|-------------|--------|
+| 10-01-T1 | 10-01 | 1 | RPT-04 | T-10-01, T-10-06 | Complete only with marker, matching OID and passing reader proof per table; only downloadable/expired rows reach the seams | tracer (CLI + unit, injected runtime) | `python -m unittest tests.test_completion -v` | ❌ W0 (this task creates tests/test_completion.py) | ⬜ pending |
+| 10-01-T2 | 10-01 | 1 | RPT-04 | T-10-08 | Every in-scope order is in completion.json with reason and action; informational orders listed, never counted | unit | `python -m unittest tests.test_completion tests.test_report tests.test_batch_report -v` | ✅ after 10-01-T1 | ⬜ pending |
+| 10-01-T3 | 10-01 | 1 | RPT-04 | T-10-02, T-10-03, T-10-04, T-10-05, T-10-07 | Canary redaction; no write path; batch_lock_held at both probes; zero in-scope exits 1; atomic report; 24 stages / 93 reasons | unit + vocabulary pins | `python -m unittest tests.test_evidence tests.test_completion tests.test_staging.DriverImportPolicyTest tests.test_run_baseline -v` | ✅ | ⬜ pending |
+| 10-02-T1 | 10-02 | 1 | RPT-04 | T-10-10, T-10-14 | Loader snapshot and reader-login proof of one pid-scoped table; audit rows rolled back | tracer (live) | `python -m unittest tests.test_completion_live -v` | ❌ W0 (this task creates tests/test_completion_live.py) | ⬜ pending |
+| 10-02-T2 | 10-02 | 1 | RPT-04 | T-10-09, T-10-11, T-10-15 | Per-table select/write probes agree with has_table_privilege; a denied table never poisons the next | live oracle + unit | `python -m unittest tests.test_completion_live tests.test_publish -v` | ✅ | ⬜ pending |
+| 10-02-T3 | 10-02 | 1 | RPT-04 | T-10-12, T-10-13 | No count statement; loaded count equals exact count; batch lock seen without being taken (pid-derived key) | live + recording-cursor unit | `python -m unittest tests.test_completion_live tests.test_audit -v` | ✅ | ⬜ pending |
+| 10-03-T1 | 10-03 | 2 | RPT-04 | T-10-16, T-10-18 | Real CLI + real scan classification + real audit SQL + real reader login report one table complete | tracer (live end to end) | `python -m unittest tests.test_completion_live -v` | ✅ | ⬜ pending |
+| 10-03-T2 | 10-03 | 2 | RPT-04 | T-10-17, T-10-18, T-10-19 | Revoked table, wrong reader password and far-off estimate exit 1; lock refusal at both probes; audit counts unchanged | live end to end | `python -m unittest tests.test_completion_live -v` | ✅ | ⬜ pending |
+| 10-03-T3 | 10-03 | 2 | RPT-04 | T-10-16, T-10-20 | Both passwords required before any config read; DB failures map to closed codes; default CLI wiring | unit | `python -m unittest tests.test_completion tests.test_staging.DriverImportPolicyTest -v` | ✅ | ⬜ pending |
+| 10-04-T1 | 10-04 | 2 | RPT-04 | T-10-21, T-10-23 | Oracle agrees on one-table published-path enumeration and estimate boundaries; leak 0, strand 0 | differential | `python -m unittest tests.test_completion_differential -v` | ❌ W0 (this task creates tests/test_completion_differential.py) | ⬜ pending |
+| 10-04-T2 | 10-04 | 2 | RPT-04 | T-10-21, T-10-22 | No-delivery, multi-table, exit rule and 5000-case fuzz agree; import independence; twelve mutants caught | differential + fuzz + mutants | `python -m unittest tests.test_completion_differential tests.test_completion -v` | ✅ | ⬜ pending |
+| 10-05-T1 | 10-05 | 3 | RPT-04 | T-10-24 | Suite green with no skips; read-only pre-run snapshot of the local dev database | full suite + read-only snapshot | `python -m unittest discover -s tests -p 'test_*.py'` | ✅ | ⬜ pending |
+| 10-05-T2 | 10-05 | 3 | RPT-04 | T-10-24, T-10-25, T-10-26 | Operator-run live check: 28 complete, 7 informational, exit 0; post-run snapshot unchanged | manual (operator) + read-only report check | `python -c` newest-completion.json check in 10-05-PLAN.md Task 2 | ✅ | ⬜ pending |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
@@ -77,11 +90,13 @@ A second, live oracle compares the reader-login verdict with the catalogue's `ha
 
 ## Wave 0 Requirements
 
-- [ ] `tests/test_completion.py`
-- [ ] `tests/test_completion_differential.py`
-- [ ] `tests/test_completion_live.py`
-- [ ] Edit `tests/test_evidence.py` (pins 92 -> 93, plus a new Phase 10 class)
+- [ ] `tests/test_completion.py` (created by 10-01-T1)
+- [ ] `tests/test_completion_differential.py` (created by 10-04-T1)
+- [ ] `tests/test_completion_live.py` (created by 10-02-T1)
+- [ ] Edit `tests/test_evidence.py` (pins 92 -> 93, plus `Phase10VocabularyTest` and `CompletionEventTest`; 10-01-T3)
 - [ ] Framework install: none
+
+Each Wave 0 file is created by the tracer task that first needs it, so no task runs against a missing test file.
 
 ---
 
