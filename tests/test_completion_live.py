@@ -1242,6 +1242,138 @@ class CheckBaselineLiveTest(_LiveCompletionMixin, unittest.TestCase):
             self.assertEqual(_LOADER_PASSWORD, password)
         self._assert_no_secret(stdout, stderr, json.dumps(document))
 
+    def _order_entry(self):
+        (order,) = self._completion_json()["orders"]
+        return order
+
+    def test_a_revoked_table_is_published_but_not_readable(self):
+        self._fixture()
+        with self.setup.cursor() as cursor:
+            from psycopg import sql
+
+            cursor.execute(
+                sql.SQL("REVOKE SELECT ON {} FROM {}").format(
+                    sql.Identifier(self.schema, self.table), sql.Identifier(self.role)
+                )
+            )
+        self._read_only_as_loader(self.cursor)
+
+        code, stdout, stderr = self._run()
+
+        self.assertEqual(("", 1), (stderr, code))
+        order_line, finished_line = self._lines(stdout)
+        self.assertEqual("incomplete", order_line["completion"])
+        self.assertEqual("select_denied", order_line["reason"])
+        self.assertEqual("check_reader_access", order_line["action"])
+        self.assertEqual(0, order_line["readable_count"])
+        self.assertEqual("incomplete", finished_line["result"])
+        order = self._order_entry()
+        self.assertEqual("incomplete", order["completion"])
+        self.assertEqual("select_denied", order["reason"])
+        (table,) = order["tables"]
+        self.assertIs(False, table["reader"]["select_ok"])
+        self.assertEqual("select_denied", table["reader"]["failure"])
+        self._assert_no_secret(stdout, stderr, json.dumps(self._completion_json()))
+
+    def test_a_wrong_reader_password_is_reader_login_failed(self):
+        self._fixture()
+        self._read_only_as_loader(self.cursor)
+
+        code, stdout, stderr = self._run(reader_password="livetest-not-the-password")
+
+        self.assertEqual(("", 1), (stderr, code))
+        order_line, _ = self._lines(stdout)
+        self.assertEqual("incomplete", order_line["completion"])
+        self.assertEqual("reader_login_failed", order_line["reason"])
+        self.assertEqual("check_reader_access", order_line["action"])
+        order = self._order_entry()
+        self.assertEqual("failed", order["reader_login"])
+        self._assert_no_secret(stdout, stderr, json.dumps(self._completion_json()))
+        self.assertNotIn("livetest-not-the-password", stdout + stderr)
+
+    def test_a_loaded_count_far_from_the_estimate_is_a_mismatch(self):
+        self._fixture(validated_count=100)
+        self._read_only_as_loader(self.cursor)
+
+        code, stdout, stderr = self._run()
+
+        self.assertEqual(("", 1), (stderr, code))
+        order_line, _ = self._lines(stdout)
+        self.assertEqual("incomplete", order_line["completion"])
+        self.assertEqual("row_estimate_mismatch", order_line["reason"])
+        (table,) = self._order_entry()["tables"]
+        self.assertEqual({"state": "mismatch", "reltuples": 4}, table["estimate"])
+        self.assertEqual(100, table["loaded_row_count"])
+        # The reader proof itself passed: only the estimate is off.
+        self.assertIs(True, table["reader"]["select_ok"])
+        self.assertIs(True, table["reader"]["write_denied"])
+
+    def test_a_held_batch_lock_refuses_before_the_scan(self):
+        self._fixture()
+        self._read_only_as_loader(self.cursor)
+        self._holder()
+
+        code, stdout, stderr = self._run()
+
+        self.assertEqual((1, ""), (code, stdout))
+        self.assertEqual(
+            [{"event": "failure", "reason": "batch_lock_held"}],
+            [
+                {k: v for k, v in line.items() if k in ("event", "reason")}
+                for line in self._lines(stderr)
+            ],
+        )
+        self.assertEqual(1, len(self._lines(stderr)))
+        self.assertEqual(0, self.inbox.factory_calls)
+        self.assertFalse((self.root / "reports").exists())
+        self.assertEqual(1, len(self.entered))
+
+    def test_a_lock_taken_during_the_scan_refuses_before_the_report(self):
+        self._fixture()
+        self._read_only_as_loader(self.cursor)
+        inbox = _FakeInbox(self._ORDER, on_factory=self._holder)
+
+        code, stdout, stderr = self._run(inbox=inbox)
+
+        self.assertEqual((1, ""), (code, stdout))
+        (line,) = self._lines(stderr)
+        self.assertEqual("failure", line["event"])
+        self.assertEqual("batch_lock_held", line["reason"])
+        self.assertEqual(1, inbox.factory_calls)
+        self.assertFalse((self.root / "reports").exists())
+        # Both probes ran; the first saw nothing, the second saw the lock.
+        self.assertEqual(3, len(self.entered))
+
+    def test_the_check_changes_nothing(self):
+        cursor = self._fixture()
+        before_audit = self._audit_counts(cursor)
+        before_tables = self._schema_tables()
+        self._read_only_as_loader(cursor)
+
+        code, stdout, stderr = self._run()
+
+        self.assertEqual(("", 0), (stderr, code))
+        # The read cursor stayed read-only for the whole run.
+        cursor.execute("SHOW transaction_read_only")
+        self.assertEqual("on", cursor.fetchone()[0])
+        from psycopg.pq import TransactionStatus
+
+        self.assertEqual(
+            TransactionStatus.INTRANS, self.connection.info.transaction_status
+        )
+        cursor.execute("RESET ROLE")
+        self.assertEqual(before_audit, self._audit_counts(cursor))
+        self.assertEqual(before_tables, self._schema_tables())
+        self.assertEqual([self.table], self._schema_tables())
+        # Seeded rows live only in the rolled-back transaction: a separate
+        # session sees none of them, before or after.
+        with self.setup.cursor() as seen:
+            seen.execute(
+                "SELECT count(*) FROM vicmap_audit.order_layers WHERE order_id = %s",
+                (self._ORDER,),
+            )
+            self.assertEqual(0, seen.fetchone()[0])
+
 
 if __name__ == "__main__":
     unittest.main()
