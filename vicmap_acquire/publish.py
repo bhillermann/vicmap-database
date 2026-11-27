@@ -1440,6 +1440,197 @@ def verify_reader_access(
     )
 
 
+# D-184: why one table could not be proved readable. A closed set; the driver's
+# own text never leaves this module.
+READER_TABLE_FAILURES = ("select_denied", "table_missing", "query_failed")
+
+_READER_READ_LIMIT = 5
+_READER_SPATIAL_LIMIT = 10
+
+# The catalogue's quick row estimate as the reader sees it (pg_class is world
+# readable). The cast keeps the planner's -1 ("never analysed") as -1.
+_RELTUPLES_SQL = (
+    "SELECT c.reltuples::bigint FROM pg_class c "
+    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = %s AND c.relname = %s AND c.relkind = 'r'"
+)
+
+
+@dataclass(frozen=True)
+class ReaderTableProof:
+    """What one real reader login found out about one published table.
+
+    ``failure`` is one of ``READER_TABLE_FAILURES`` or ``None``; ``spatial`` is
+    whether the reader sees a ``geom`` geometry column; ``spatial_row_count``
+    is the GiST probe's row count (``None`` when not probed); ``write_denied``
+    is ``True`` only when the zero-row insert raised InsufficientPrivilege
+    (``False`` means the grant model is broken, ``None`` that the insert did
+    not run); ``reltuples`` is the planner's estimate (``None`` when the
+    reader cannot see an ordinary table of that name)."""
+
+    target_table: str
+    select_ok: bool
+    failure: str | None
+    spatial: bool
+    spatial_row_count: int | None
+    write_denied: bool | None
+    reltuples: int | None
+
+
+def _read_reltuples(connection, policy: PublishPolicy, table: str) -> int | None:
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(_RELTUPLES_SQL, (policy.publish_schema, table))
+            row = cursor.fetchone()
+    except psycopg.Error:
+        connection.rollback()
+        return None
+    connection.rollback()
+    return None if row is None or row[0] is None else int(row[0])
+
+
+def _prove_reader_table(
+    connection, policy: PublishPolicy, table: str, spatial: bool
+) -> ReaderTableProof:
+    """One table's read, spatial probe, insert probe and estimate. A driver
+    error on a step is classified and rolled back so the next step and the
+    next table start from a clean transaction (Pitfall 10); any other
+    exception propagates to the caller."""
+
+    relation = sql.Identifier(policy.publish_schema, table)
+    select_ok = True
+    failure: str | None = None
+    spatial_row_count: int | None = None
+    write_denied: bool | None = None
+
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                sql.SQL("SELECT * FROM {table} LIMIT {limit}").format(
+                    table=relation, limit=sql.Literal(_READER_READ_LIMIT)
+                )
+            )
+            cursor.fetchall()
+    except pg_errors.InsufficientPrivilege:
+        connection.rollback()
+        select_ok, failure = False, "select_denied"
+    except pg_errors.UndefinedTable:
+        connection.rollback()
+        select_ok, failure = False, "table_missing"
+    except psycopg.Error:
+        connection.rollback()
+        select_ok, failure = False, "query_failed"
+
+    if failure is None and spatial:
+        try:
+            with connection.cursor() as cursor:
+                # Victoria's WGS84 extent, transformed to the target SRID at
+                # query time (Pattern 4 of verify_reader_access).
+                cursor.execute(
+                    sql.SQL(
+                        "SELECT gid FROM {table} WHERE geom && "
+                        "ST_Transform(ST_MakeEnvelope(140.96, -39.2, 150.04, -33.98, 4326), %s) "
+                        "LIMIT {limit}"
+                    ).format(table=relation, limit=sql.Literal(_READER_SPATIAL_LIMIT)),
+                    (policy.target_srid,),
+                )
+                spatial_row_count = len(cursor.fetchall())
+        except psycopg.Error:
+            connection.rollback()
+            failure = "query_failed"
+
+    if failure is None:
+        # A real zero-row insert: the privilege check runs at executor start,
+        # so a role without INSERT is refused and a writable role affects no
+        # row. Only InsufficientPrivilege counts as denied; success or a
+        # row-level constraint error means the write was permitted.
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    sql.SQL("INSERT INTO {table} SELECT * FROM {table} WHERE false").format(
+                        table=relation
+                    )
+                )
+        except pg_errors.InsufficientPrivilege:
+            connection.rollback()
+            write_denied = True
+        except pg_errors.IntegrityError:
+            connection.rollback()
+            write_denied = False
+        except psycopg.Error:
+            connection.rollback()
+            failure = "query_failed"
+        else:
+            connection.rollback()
+            write_denied = False
+
+    connection.rollback()
+    return ReaderTableProof(
+        target_table=table,
+        select_ok=select_ok,
+        failure=failure,
+        spatial=spatial,
+        spatial_row_count=spatial_row_count,
+        write_denied=write_denied,
+        reltuples=_read_reltuples(connection, policy, table),
+    )
+
+
+def verify_reader_tables(
+    policy: PublishPolicy,
+    *,
+    reader_password: str,
+    tables: tuple[str, ...],
+) -> tuple[ReaderTableProof, ...]:
+    """D-184/PUB-05: prove every requested table from one real reader login
+    (never ``SET ROLE``): a row read, the Victoria-extent GiST probe on tables
+    whose reader-visible ``geom`` is a geometry, a zero-row insert that must be
+    denied, and the planner's row estimate. Returns one proof per table in the
+    caller's order.
+
+    An empty password raises ``ReaderRoleUnavailable`` and an empty ``tables``
+    raises ``ReaderVerificationFailed``, both before any connection; an invalid
+    or duplicate table name raises ``ValueError``. ``ReaderRoleUnavailable`` is
+    otherwise raised only for a failed login. A failing table is recorded in
+    its proof, never raised, and never disturbs the next table: the session is
+    rolled back after every table. Any other failure becomes
+    ``ReaderVerificationFailed`` with no driver text. The session is not
+    read-only, so a denial comes from a privilege error, and it is always
+    rolled back and closed."""
+
+    if not reader_password:
+        raise ReaderRoleUnavailable()
+    if not isinstance(tables, tuple):
+        raise ValueError("tables must be a tuple")
+    if not tables:
+        raise ReaderVerificationFailed()
+    names = tuple(evidence._require_target_table(table) for table in tables)
+    if len(set(names)) != len(names):
+        raise ValueError("tables must not repeat")
+
+    connection = _connect_as_reader(policy, reader_password)
+    try:
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    _GEOMETRY_TABLES_SQL, (policy.publish_schema, list(names))
+                )
+                geometry_tables = frozenset(row[0] for row in cursor.fetchall())
+            connection.rollback()
+            return tuple(
+                _prove_reader_table(connection, policy, table, table in geometry_tables)
+                for table in names
+            )
+        except Exception:
+            raise ReaderVerificationFailed() from None
+    finally:
+        try:
+            connection.rollback()
+        except Exception:
+            pass
+        connection.close()
+
+
 @dataclass(frozen=True)
 class LayerValidationRecord:
     """One durable ``vicmap_audit.staging_validation`` row -- the D-56 metrics

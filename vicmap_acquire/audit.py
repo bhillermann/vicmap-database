@@ -970,6 +970,122 @@ def read_order_audit(
     return tuple(views)
 
 
+# ---------------------------------------------------------------------------
+# The baseline completion check's snapshot (D-183, D-186, D-187).
+#
+# One row per owned table: its live OID, its newest publication marker and the
+# row count the load recorded for that marker. The count comes from
+# ``staging_validation`` (the marker table has no row count), joined on the
+# marker's own (run_ts, manifest_digest, target_table). Nothing is counted: the
+# exact count of the largest table takes seconds, so the check compares the
+# recorded count with the reader's catalogue estimate instead.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CompletionTableAudit:
+    """One table an order owns, as the completion check needs it. ``live_oid``
+    is ``None`` when no ordinary table of that name exists in the publish
+    schema; the marker fields are ``None`` when no marker names the table;
+    ``loaded_row_count`` is ``None`` when the newest marker has no
+    ``staging_validation`` row."""
+
+    target_table: str
+    source: str
+    live_oid: int | None
+    marker_oid: int | None
+    marker_run_ts: str | None
+    loaded_row_count: int | None
+
+
+@dataclass(frozen=True)
+class CompletionOrderAudit:
+    """What the audit records say about one order for the completion check."""
+
+    order_id: str
+    tables: tuple[CompletionTableAudit, ...]
+    last_run: RunOrderRecord | None
+    last_published: LastPublishedRecord | None
+
+
+_COMPLETION_MARKER_SQL = (
+    "SELECT p.run_ts, p.table_oid, v.row_count FROM {publication} p "
+    "LEFT JOIN {validation} v ON v.run_ts = p.run_ts "
+    "AND v.manifest_digest = p.manifest_digest "
+    "AND v.target_table = p.target_table "
+    "WHERE p.target_table = %s "
+    "ORDER BY p.published_at DESC, p.recorded_at DESC, p.run_ts DESC LIMIT 1"
+)
+
+
+def _completion_table(cursor, *, target_table: str, source: str,
+                      publish_schema: str) -> CompletionTableAudit:
+    cursor.execute(_STAGING_OID_SQL, (publish_schema, target_table))
+    live = cursor.fetchone()
+    cursor.execute(
+        sql.SQL(_COMPLETION_MARKER_SQL).format(
+            publication=_table(PUBLICATION_TABLE),
+            validation=_table(STAGING_VALIDATION_TABLE),
+        ),
+        (target_table,),
+    )
+    marker = cursor.fetchone()
+    return CompletionTableAudit(
+        target_table=target_table,
+        source=source,
+        live_oid=None if live is None else int(live[0]),
+        marker_oid=None if marker is None else int(marker[1]),
+        marker_run_ts=None if marker is None else marker[0],
+        loaded_row_count=(
+            None if marker is None or marker[2] is None else int(marker[2])
+        ),
+    )
+
+
+def read_completion_audit(
+    cursor, *, order_ids: tuple[str, ...], publish_schema: str
+) -> tuple[CompletionOrderAudit, ...]:
+    """The completion snapshot of each order, sorted by order ID (D-183).
+
+    Per order: every owned table (sorted) with its source, the live OID of an
+    ordinary table of that name in ``publish_schema``, its newest publication
+    marker (by published_at, then recorded_at, then run_ts) and the loaded
+    row count recorded for that marker; the newest ``run_orders`` row and the
+    last published delivery. Read only; no row is counted."""
+
+    if not isinstance(order_ids, tuple):
+        raise ValueError("order_ids must be a tuple")
+    orders = _require_order_filter(order_ids)
+    schema = staging._identifier(publish_schema)
+
+    snapshots = []
+    for order in orders:
+        runs = read_run_orders(cursor, order_id=order)
+        last_run = runs[-1] if runs else None
+        last_published = read_last_published(cursor, order_id=order)
+        cursor.execute(
+            sql.SQL(_OWNED_ROWS_SQL).format(table=_order_layers_table()), (order,)
+        )
+        owned = sorted(cursor.fetchall())
+        snapshots.append(
+            CompletionOrderAudit(
+                order_id=order,
+                tables=tuple(
+                    _completion_table(
+                        cursor,
+                        target_table=target,
+                        source=source,
+                        publish_schema=schema,
+                    )
+                    for target, source in owned
+                ),
+                last_run=last_run,
+                last_published=last_published,
+            )
+        )
+    return tuple(snapshots)
+
+
 # Ordinary tables with a target-table-shaped name only: any other name could
 # not pass the report's validator, so it is never returned.
 _STAGING_TABLES_SQL = (
