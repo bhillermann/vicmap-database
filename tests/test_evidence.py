@@ -335,6 +335,7 @@ class EvidenceContractTest(unittest.TestCase):
             "batch_insufficient_space_for_unpack": "batch",
             "batch_artifact_order_conflict": "db_audit",
             "batch_cleanup_failed": "batch",
+            "completion_report_write_failed": "batch",
         }
         self.assertEqual(expected, evidence.reason_stage_vocabulary())
         self.assertEqual(set(expected.values()), {stage.value for stage in evidence.Stage})
@@ -1854,9 +1855,9 @@ class Phase051VocabularyTest(unittest.TestCase):
             "publication_summary", evidence.Stage.PUBLICATION_SUMMARY.value
         )
 
-    def test_totals_are_24_stages_and_92_reasons(self):
+    def test_totals_are_24_stages_and_93_reasons(self):
         self.assertEqual(24, len(list(evidence.Stage)))
-        self.assertEqual(92, len(list(evidence.ReasonCode)))
+        self.assertEqual(93, len(list(evidence.ReasonCode)))
 
     def test_each_new_reason_renders_exactly_event_stage_reason_hint(self):
         for reason in (
@@ -1942,9 +1943,9 @@ class Phase07VocabularyTest(unittest.TestCase):
                     self._rendered(evidence.SafeFailure(evidence.ReasonCode(reason))),
                 )
 
-    def test_totals_are_24_stages_and_92_reasons(self):
+    def test_totals_are_24_stages_and_93_reasons(self):
         self.assertEqual(24, len(list(evidence.Stage)))
-        self.assertEqual(92, len(list(evidence.ReasonCode)))
+        self.assertEqual(93, len(list(evidence.ReasonCode)))
 
     def test_safe_failure_names_the_table_and_its_owner(self):
         payload = self._rendered(
@@ -2104,9 +2105,9 @@ class Phase06VocabularyTest(unittest.TestCase):
             stream.getvalue(),
         )
 
-    def test_totals_are_24_stages_and_92_reasons(self):
+    def test_totals_are_24_stages_and_93_reasons(self):
         self.assertEqual(24, len(list(evidence.Stage)))
-        self.assertEqual(92, len(list(evidence.ReasonCode)))
+        self.assertEqual(93, len(list(evidence.ReasonCode)))
 
     def test_success_event_renders_exactly_the_documented_keys(self):
         stream = io.StringIO()
@@ -2592,9 +2593,9 @@ class Phase08VocabularyTest(unittest.TestCase):
                     self._rendered(evidence.SafeFailure(evidence.ReasonCode(reason))),
                 )
 
-    def test_totals_are_24_stages_and_92_reasons(self):
+    def test_totals_are_24_stages_and_93_reasons(self):
         self.assertEqual(24, len(list(evidence.Stage)))
-        self.assertEqual(92, len(list(evidence.ReasonCode)))
+        self.assertEqual(93, len(list(evidence.ReasonCode)))
 
     def test_success_event_values_are_never_stage_values(self):
         stages = {stage.value for stage in evidence.Stage}
@@ -2873,9 +2874,9 @@ class Phase09VocabularyTest(unittest.TestCase):
                     self._rendered(evidence.SafeFailure(evidence.ReasonCode(reason))),
                 )
 
-    def test_totals_are_24_stages_and_92_reasons(self):
+    def test_totals_are_24_stages_and_93_reasons(self):
         self.assertEqual(24, len(list(evidence.Stage)))
-        self.assertEqual(92, len(list(evidence.ReasonCode)))
+        self.assertEqual(93, len(list(evidence.ReasonCode)))
 
     def test_success_event_values_are_never_stage_values(self):
         stages = {stage.value for stage in evidence.Stage}
@@ -3288,6 +3289,309 @@ class BatchEventTest(unittest.TestCase):
             evidence.SuccessEvent.batch_run_finished(**self._finished_kwargs()),
             evidence.SuccessEvent.audit_order_shown(**self._order_shown_kwargs()),
             evidence.SuccessEvent.audit_table_shown(**self._table_shown_kwargs()),
+        )
+        for event in events:
+            with self.subTest(event=dict(event)["event"]):
+                rendered = json.dumps(dict(event))
+                for forbidden in ("/", "http", "graph_message_id", "subject", "url"):
+                    self.assertNotIn(forbidden, rendered)
+
+
+class Phase10VocabularyTest(unittest.TestCase):
+    """10-01: the one Phase 10 failure reason and the completion closed sets,
+    pinned as literals so a drift in either module breaks a test."""
+
+    NEW_REASONS = {
+        "completion_report_write_failed": (
+            "batch",
+            "check_the_reports_directory_is_writable_then_rerun",
+        ),
+    }
+    NEW_EVENTS = ("completion_order_checked", "completion_check_finished")
+
+    def _rendered(self, event):
+        stream = io.StringIO()
+        evidence.render_failure(event, stream=stream)
+        return json.loads(stream.getvalue())
+
+    def test_there_is_exactly_one_new_reason(self):
+        self.assertEqual(1, len(self.NEW_REASONS))
+
+    def test_the_new_reason_extends_the_closed_vocabulary(self):
+        vocabulary = evidence.reason_stage_vocabulary()
+        for reason, (stage, _hint) in self.NEW_REASONS.items():
+            self.assertEqual(stage, vocabulary.get(reason))
+
+    def test_the_new_reason_renders_exactly_event_stage_reason_hint(self):
+        for reason, (stage, hint) in self.NEW_REASONS.items():
+            self.assertEqual(
+                {"event": "failure", "hint": hint, "reason": reason, "stage": stage},
+                self._rendered(evidence.SafeFailure(evidence.ReasonCode(reason))),
+            )
+
+    def test_every_stage_is_reachable_and_the_vocabulary_is_total(self):
+        used_stages = {stage.value for stage, _ in evidence._FAILURE_POLICY.values()}
+        self.assertEqual({stage.value for stage in evidence.Stage}, used_stages)
+        self.assertEqual(set(evidence.ReasonCode), set(evidence._FAILURE_POLICY))
+
+    def test_totals_are_24_stages_and_93_reasons(self):
+        self.assertEqual(24, len(list(evidence.Stage)))
+        self.assertEqual(93, len(list(evidence.ReasonCode)))
+
+    def test_success_event_values_are_never_stage_values(self):
+        stages = {stage.value for stage in evidence.Stage}
+        for value in self.NEW_EVENTS:
+            with self.subTest(value=value):
+                self.assertNotIn(value, stages)
+
+    def test_closed_sets_are_the_documented_literals(self):
+        reasons = frozenset(
+            {
+                "complete",
+                "never_processed",
+                "waiting_for_zip",
+                "blocked_by_collision",
+                "failed",
+                "held_for_review",
+                "skipped_disk_space",
+                "ledger_published_tables_missing",
+                "no_publication_marker",
+                "table_missing",
+                "table_replaced_since_publication",
+                "reader_login_failed",
+                "select_denied",
+                "reader_query_failed",
+                "write_not_denied",
+                "row_estimate_mismatch",
+            }
+        )
+        notes = frozenset(
+            {
+                "newer_delivery_not_loaded",
+                "delivery_comparison_unavailable",
+                "estimate_unavailable",
+            }
+        )
+        actions = frozenset(
+            {
+                "supply_zip",
+                "resolve_target_table_collision",
+                "review_ready_message_anomaly",
+                "review_newer_unauthenticated_message",
+                "rerun_batch",
+                "check_reader_access",
+                "investigate_published_tables",
+            }
+        )
+        pinned = (
+            (frozenset({"complete", "incomplete"}), evidence._COMPLETION_RESULTS, None),
+            (
+                frozenset({"downloadable", "expired"}),
+                evidence._COMPLETION_SCAN_STATUSES,
+                None,
+            ),
+            (
+                frozenset({"no_ready_notification", "order_issue"}),
+                evidence._COMPLETION_INFORMATIONAL_STATUSES,
+                None,
+            ),
+            (reasons, evidence._COMPLETION_REASONS, "CompletionReason"),
+            (notes, evidence._COMPLETION_NOTES, "CompletionNote"),
+            (actions, evidence._COMPLETION_ACTIONS, "CompletionAction"),
+            (
+                frozenset({"matched", "mismatch", "unavailable"}),
+                evidence._COMPLETION_ESTIMATE_STATES,
+                "EstimateState",
+            ),
+            (
+                frozenset({"select_denied", "table_missing", "query_failed"}),
+                evidence._COMPLETION_READER_FAILURES,
+                None,
+            ),
+            (
+                frozenset({"ok", "failed", "not_run"}),
+                evidence._COMPLETION_READER_LOGINS,
+                "ReaderLogin",
+            ),
+        )
+        from vicmap_acquire import completion
+
+        for literal, actual, enum_name in pinned:
+            with self.subTest(enum=enum_name, size=len(literal)):
+                self.assertEqual(literal, actual)
+                if enum_name is not None:
+                    enum = getattr(completion, enum_name)
+                    self.assertEqual(literal, frozenset(member.value for member in enum))
+        self.assertEqual(
+            frozenset({"complete", "incomplete"}),
+            frozenset(member.value for member in completion.Completion),
+        )
+
+
+class CompletionEventTest(unittest.TestCase):
+    """10-01: the two completion success events (D-185, D-189)."""
+
+    RUN_ID = "20260930T050000000000Z"
+
+    def _rendered(self, event):
+        stream = io.StringIO()
+        evidence.render_success(event, stream=stream)
+        rendered = stream.getvalue()
+        self.assertEqual(1, rendered.count("\n"))
+        return json.loads(rendered)
+
+    def _checked(self, **overrides):
+        kwargs = {
+            "order_id": "AAA111",
+            "scan_status": "downloadable",
+            "completion": "complete",
+            "reason": "complete",
+            "table_count": 2,
+            "readable_count": 2,
+            "action": None,
+            "notes": (),
+        }
+        kwargs.update(overrides)
+        return kwargs
+
+    def _finished(self, **overrides):
+        kwargs = {
+            "report_directory": self.RUN_ID,
+            "result": "complete",
+            "order_count": 3,
+            "complete_count": 3,
+            "incomplete_count": 0,
+            "informational_count": 2,
+            "untrusted_reference_count": 1,
+        }
+        kwargs.update(overrides)
+        return kwargs
+
+    def test_completion_order_checked_keys(self):
+        self.assertEqual(
+            {
+                "event": "completion_order_checked",
+                "order_id": "AAA111",
+                "scan_status": "downloadable",
+                "completion": "complete",
+                "reason": "complete",
+                "table_count": 2,
+                "readable_count": 2,
+                "action": "not_applicable",
+                "notes": [],
+            },
+            self._rendered(evidence.SuccessEvent.completion_order_checked(**self._checked())),
+        )
+        self.assertEqual(
+            {
+                "event": "completion_order_checked",
+                "order_id": "BBB222",
+                "scan_status": "expired",
+                "completion": "incomplete",
+                "reason": "select_denied",
+                "table_count": 2,
+                "readable_count": 1,
+                "action": "check_reader_access",
+                "notes": ["estimate_unavailable", "newer_delivery_not_loaded"],
+            },
+            self._rendered(
+                evidence.SuccessEvent.completion_order_checked(
+                    **self._checked(
+                        order_id="BBB222",
+                        scan_status="expired",
+                        completion="incomplete",
+                        reason="select_denied",
+                        readable_count=1,
+                        action="check_reader_access",
+                        notes=("newer_delivery_not_loaded", "estimate_unavailable"),
+                    )
+                )
+            ),
+        )
+
+    def test_completion_order_checked_refuses_bad_values(self):
+        incomplete = {
+            "completion": "incomplete",
+            "reason": "failed",
+            "action": "rerun_batch",
+        }
+        for override in (
+            {"order_id": "AAA/11"},
+            {"order_id": ""},
+            {"scan_status": "no_ready_notification"},
+            {"scan_status": None},
+            {"completion": "partial"},
+            {"reason": "because"},
+            {"table_count": True},
+            {"table_count": -1},
+            {"table_count": "2"},
+            {"readable_count": True},
+            {"readable_count": -1},
+            {"readable_count": 3},
+            {"action": "supply_zip"},
+            {"reason": "failed"},
+            {"completion": "incomplete"},
+            {**incomplete, "action": None},
+            {**incomplete, "reason": "complete"},
+            {**incomplete, "action": "shrug"},
+            {"notes": ["estimate_unavailable"]},
+            {"notes": ("shrug",)},
+            {"notes": ("estimate_unavailable", "estimate_unavailable")},
+            {"notes": None},
+        ):
+            with self.subTest(override=override):
+                with self.assertRaises(ValueError):
+                    evidence.SuccessEvent.completion_order_checked(**self._checked(**override))
+
+    def test_completion_check_finished_keys(self):
+        self.assertEqual(
+            {
+                "event": "completion_check_finished",
+                "report_directory": self.RUN_ID,
+                "report_file": "completion.json",
+                "result": "complete",
+                "order_count": 3,
+                "complete_count": 3,
+                "incomplete_count": 0,
+                "informational_count": 2,
+                "untrusted_reference_count": 1,
+            },
+            self._rendered(evidence.SuccessEvent.completion_check_finished(**self._finished())),
+        )
+
+    def test_completion_check_finished_refuses_bad_values(self):
+        for override in (
+            {"report_directory": "reports/x"},
+            {"report_directory": "20260930T050000Z"},
+            {"result": "done"},
+            {"order_count": True},
+            {"order_count": -1},
+            {"complete_count": 2},
+            {"incomplete_count": 1},
+            {"informational_count": -1},
+            {"informational_count": True},
+            {"untrusted_reference_count": "1"},
+            {"result": "incomplete"},
+            {"order_count": 0, "complete_count": 0, "incomplete_count": 0},
+            {"order_count": 3, "complete_count": 2, "incomplete_count": 1},
+        ):
+            with self.subTest(override=override):
+                with self.assertRaises(ValueError):
+                    evidence.SuccessEvent.completion_check_finished(**self._finished(**override))
+
+    def test_zero_orders_is_incomplete(self):
+        event = evidence.SuccessEvent.completion_check_finished(
+            **self._finished(
+                result="incomplete", order_count=0, complete_count=0, incomplete_count=0
+            )
+        )
+        self.assertEqual("incomplete", self._rendered(event)["result"])
+        self.assertEqual(0, self._rendered(event)["order_count"])
+
+    def test_events_carry_no_path_url_or_message_identity(self):
+        events = (
+            evidence.SuccessEvent.completion_order_checked(**self._checked()),
+            evidence.SuccessEvent.completion_check_finished(**self._finished()),
         )
         for event in events:
             with self.subTest(event=dict(event)["event"]):

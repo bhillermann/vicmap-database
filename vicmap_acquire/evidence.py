@@ -215,6 +215,8 @@ class ReasonCode(str, Enum):
     BATCH_INSUFFICIENT_SPACE_FOR_UNPACK = "batch_insufficient_space_for_unpack"
     BATCH_ARTIFACT_ORDER_CONFLICT = "batch_artifact_order_conflict"
     BATCH_CLEANUP_FAILED = "batch_cleanup_failed"
+    # Phase 10 (D-185, D-190): the baseline completion check.
+    COMPLETION_REPORT_WRITE_FAILED = "completion_report_write_failed"
 
 
 _FAILURE_POLICY = MappingProxyType(
@@ -646,6 +648,11 @@ _FAILURE_POLICY = MappingProxyType(
         ReasonCode.BATCH_CLEANUP_FAILED: (
             Stage.BATCH,
             "delete_the_unpacked_delivery_left_in_the_run_folder",
+        ),
+        # Phase 10, D-185: the completion report is the deliverable.
+        ReasonCode.COMPLETION_REPORT_WRITE_FAILED: (
+            Stage.BATCH,
+            "check_the_reports_directory_is_writable_then_rerun",
         ),
     }
 )

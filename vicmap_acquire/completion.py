@@ -653,12 +653,16 @@ def run_completion_check(runtime: CompletionRuntime) -> CompletionOutcome:
         untrusted_reference_count=totals["untrusted_references"],
     )
 
-    inventory_path = report.write_inventory_report(
-        runtime.report_root, inventory_report, reference_time=result.reference_time
-    )
-    completion_path = report.write_completion_report(
-        inventory_path.parent, completion_report
-    )
+    try:
+        inventory_path = report.write_inventory_report(
+            runtime.report_root, inventory_report, reference_time=result.reference_time
+        )
+        completion_path = report.write_completion_report(
+            inventory_path.parent, completion_report
+        )
+    except report.InventoryReportWriteFailed:
+        # D-185, D-190: the completion report is the deliverable.
+        raise CompletionFailure("completion_report_write_failed") from None
     return CompletionOutcome(
         exit_code=completion_exit_code(verdicts),
         report_path=completion_path,

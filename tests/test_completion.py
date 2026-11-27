@@ -9,13 +9,17 @@ Nothing here connects to a database or reads a real configuration.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import json
+import re
+import shutil
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
+from unittest import mock
 
 import check_baseline
 import run_baseline
@@ -34,8 +38,13 @@ from vicmap_acquire.completion import (
     TableLedger,
     TableReadProof,
 )
-from vicmap_acquire.config import load_inventory_config
-from vicmap_acquire.graph import MessageMetadata
+from vicmap_acquire.config import AcquisitionFailure, load_inventory_config
+from vicmap_acquire.graph import (
+    GraphAuthenticationFailed,
+    GraphScanFailed,
+    MailboxAccessFailed,
+    MessageMetadata,
+)
 from vicmap_acquire.inventory import OrderStatus
 
 
@@ -338,15 +347,15 @@ class _CliCase(unittest.TestCase):
         self.config_path = self.root / "vicmap.toml"
         self.config_path.write_text(_config_text(), encoding="utf-8")
 
-    def _main(self, seams, messages=None, *, factory=None):
+    def _main(self, seams, messages=None, *, factory=None, graph_factory=None, environ=None):
         graph = _FakeGraph(_aaa111_inbox() if messages is None else messages)
         self.graph = graph
         stdout, stderr = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = check_baseline.main(
                 ["--config", str(self.config_path)],
-                environ={},
-                graph_factory=graph.factory,
+                environ={} if environ is None else environ,
+                graph_factory=graph.factory if graph_factory is None else graph_factory,
                 clock=lambda: REFERENCE_TIME,
                 runtime_factory=seams.factory() if factory is None else factory,
             )
@@ -1013,6 +1022,349 @@ class CompletionReportShapeTest(unittest.TestCase):
         with self.assertRaises(report.InventoryReportWriteFailed):
             report.write_completion_report(root / "other", {"x": "caf\u00e9"})
         self.assertEqual(["completion.json"], [p.name for p in root.iterdir()])
+
+
+def _with(seams, **overrides):
+    """A ``runtime_factory`` building the seams' runtime with some fields replaced."""
+
+    base = seams.factory()
+
+    def build(config_path, environ, *, graph_factory, clock):
+        return dataclasses.replace(
+            base(config_path, environ, graph_factory=graph_factory, clock=clock), **overrides
+        )
+
+    return build
+
+
+def _raiser(error):
+    def raise_it(*args, **kwargs):
+        raise error
+
+    return raise_it
+
+
+class CompletionFailurePathTest(_CliCase):
+    def assertOneFailure(self, stderr, reason):
+        (line,) = _lines(stderr)
+        self.assertEqual("failure", line["event"])
+        self.assertEqual(reason, line["reason"])
+        self.assertEqual({"event", "stage", "reason", "hint"}, set(line))
+
+    def assertNothingWritten(self):
+        self.assertEqual([], self._report_directories())
+
+    def _failing(self, seams, reason, **kwargs):
+        code, stdout, stderr = self._main(seams, **kwargs)
+        self.assertEqual((1, ""), (code, stdout))
+        self.assertOneFailure(stderr, reason)
+        self.assertNothingWritten()
+
+    def test_the_lock_held_before_the_scan_never_reaches_the_scan(self):
+        seams = _Seams([_ledger()], [_proof()], lock=(True,))
+        self._failing(seams, "batch_lock_held")
+        self.assertEqual(0, seams.scan_calls)
+        self.assertEqual(0, self.graph.factory_calls)
+        self.assertEqual(([], []), (seams.read_calls, seams.prove_calls))
+
+    def test_the_lock_taken_during_the_check_discards_the_result(self):
+        seams = _Seams([_ledger()], [_proof()], lock=(False, True))
+        self._failing(seams, "batch_lock_held")
+        self.assertEqual(1, seams.scan_calls)
+        self.assertEqual([("vmadd_address",)], seams.prove_calls)
+
+    def test_each_graph_failure_has_its_own_reason_and_no_ledger_read(self):
+        for error, reason in (
+            (GraphAuthenticationFailed(), "graph_auth_failed"),
+            (MailboxAccessFailed(), "mailbox_access_failed"),
+            (GraphScanFailed(), "graph_scan_failed"),
+        ):
+            with self.subTest(reason=reason):
+                seams = _Seams([_ledger()], [_proof()])
+                self._failing(seams, reason, graph_factory=_raiser(error))
+                self.assertEqual(([], []), (seams.read_calls, seams.prove_calls))
+
+    def test_a_scan_that_raises_a_closed_acquisition_failure(self):
+        seams = _Seams([_ledger()], [_proof()])
+        self._failing(
+            seams,
+            "config_invalid",
+            factory=_with(seams, scan=_raiser(AcquisitionFailure("config_invalid"))),
+        )
+        self.assertEqual([], seams.read_calls)
+
+    def test_a_ledger_seam_failure_is_its_own_code(self):
+        seams = _Seams([_ledger()], [_proof()])
+        self._failing(
+            seams,
+            "db_audit_read_failed",
+            factory=_with(seams, read_orders=_raiser(completion.CompletionFailure("db_audit_read_failed"))),
+        )
+        self.assertEqual([], seams.prove_calls)
+
+    def test_a_reader_seam_failure_is_its_own_code(self):
+        seams = _Seams([_ledger()], [_proof()])
+        self._failing(
+            seams,
+            "db_connection_failed",
+            factory=_with(seams, prove_tables=_raiser(completion.CompletionFailure("db_connection_failed"))),
+        )
+
+    def test_an_unregistered_seam_code_is_internal_failure(self):
+        seams = _Seams([_ledger()], [_proof()])
+        self._failing(
+            seams,
+            "internal_failure",
+            factory=_with(seams, read_orders=_raiser(completion.CompletionFailure("not_a_reason"))),
+        )
+
+    def test_a_report_root_under_a_regular_file(self):
+        seams = _Seams([_ledger()], [_proof()])
+        blocker = self.root / "blocker"
+        blocker.write_text("x", encoding="utf-8")
+        self._failing(
+            seams,
+            "completion_report_write_failed",
+            factory=_with(seams, report_root=blocker / "reports"),
+        )
+
+    def test_a_completion_write_failure_after_inventory_json_is_written(self):
+        seams = _Seams([_ledger()], [_proof()])
+        with mock.patch.object(
+            report, "write_completion_report", side_effect=report.InventoryReportWriteFailed()
+        ):
+            code, stdout, stderr = self._main(seams)
+        self.assertEqual((1, ""), (code, stdout))
+        self.assertOneFailure(stderr, "completion_report_write_failed")
+        (directory,) = self._report_directories()
+        self.assertEqual(["inventory.json"], [p.name for p in directory.iterdir()])
+
+    def test_an_unexpected_exception_is_internal_failure(self):
+        seams = _Seams([_ledger()], [_proof()])
+        self._failing(
+            seams,
+            "internal_failure",
+            factory=_with(seams, read_orders=_raiser(RuntimeError("boom /secret/path"))),
+        )
+
+    def test_an_unsafe_ledger_value_is_internal_failure_and_writes_nothing(self):
+        for bad in (
+            _ledger(tables=(_table("Bad/Name"),)),
+            _ledger(tables=(_table(loaded=-5),)),
+            _ledger(tables=(_table(source="smuggled"),)),
+            _ledger(last_run=_run("published", reason="because"), tables=()),
+            _ledger(tables=(_table(),), last_published=_delivery(origin="smuggled")),
+        ):
+            with self.subTest(ledger=bad):
+                seams = _Seams([bad], [_proof("Bad/Name"), _proof()])
+                self._failing(seams, "internal_failure")
+
+    def test_a_ledger_read_for_the_wrong_orders_is_internal_failure(self):
+        seams = _Seams([_ledger("ZZZ999")], [_proof()])
+        self._failing(seams, "internal_failure")
+
+    def test_keyboard_interrupt_propagates(self):
+        seams = _Seams([_ledger()], [_proof()])
+        with self.assertRaises(KeyboardInterrupt):
+            self._main(seams, factory=_with(seams, read_orders=_raiser(KeyboardInterrupt())))
+
+    def test_a_runtime_factory_failure_is_reported(self):
+        seams = _Seams()
+
+        def broken(config_path, environ, *, graph_factory, clock):
+            raise AcquisitionFailure("config_invalid")
+
+        self._failing(seams, "config_invalid", factory=broken)
+
+    def test_help_loads_no_runtime_and_exits_zero(self):
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            with self.assertRaises(SystemExit) as raised:
+                check_baseline.main(["--help"], environ={})
+        self.assertEqual(0, raised.exception.code)
+        self.assertIn("--config", stdout.getvalue())
+
+
+class CompletionEdgeTest(_CliCase):
+    def test_zero_in_scope_orders_writes_an_incomplete_report_and_exits_one(self):
+        for messages in ([], [_confirmation("NRN222")], [_order_issue("ISS333")]):
+            with self.subTest(messages=len(messages)):
+                shutil.rmtree(self.root / "reports", ignore_errors=True)
+                seams = _Seams()
+                code, stdout, stderr = self._main(seams, messages)
+                self.assertEqual((1, ""), (code, stderr))
+                (finished,) = _lines(stdout)
+                self.assertEqual(
+                    ("incomplete", 0, 0, 0),
+                    (finished["result"], finished["order_count"], finished["complete_count"],
+                     finished["incomplete_count"]),
+                )
+                document = self._completion_json()
+                self.assertEqual(([], "incomplete"), (document["orders"], document["result"]))
+                self.assertEqual(([], []), (seams.read_calls, seams.prove_calls))
+
+    def test_an_in_scope_order_owning_no_table_is_incomplete(self):
+        seams = _Seams([_ledger(tables=(), last_run=None, last_published=None)])
+        code, stdout, _stderr = self._main(seams)
+        self.assertEqual(1, code)
+        order_line, _finished = _lines(stdout)
+        self.assertEqual(
+            ("never_processed", "rerun_batch", 0, 0),
+            (order_line["reason"], order_line["action"], order_line["table_count"],
+             order_line["readable_count"]),
+        )
+
+    def test_the_row_estimate_adjacency_through_the_cli(self):
+        for reltuples, expected_code, reason in (
+            (100, 0, "complete"),
+            (105, 0, "complete"),
+            (95, 0, "complete"),
+            (106, 1, "row_estimate_mismatch"),
+            (94, 1, "row_estimate_mismatch"),
+        ):
+            with self.subTest(reltuples=reltuples):
+                shutil.rmtree(self.root / "reports", ignore_errors=True)
+                seams = _Seams([_ledger(tables=(_table(loaded=100),))], [_proof(reltuples=reltuples)])
+                code, stdout, _stderr = self._main(seams)
+                self.assertEqual(expected_code, code)
+                self.assertEqual(reason, _lines(stdout)[0]["reason"])
+
+    def test_an_unavailable_estimate_is_a_note_not_a_failure(self):
+        for reltuples in (None, -1):
+            with self.subTest(reltuples=reltuples):
+                shutil.rmtree(self.root / "reports", ignore_errors=True)
+                seams = _Seams([_ledger()], [_proof(reltuples=reltuples)])
+                code, stdout, _stderr = self._main(seams)
+                self.assertEqual(0, code)
+                self.assertEqual(["estimate_unavailable"], _lines(stdout)[0]["notes"])
+                (table,) = self._completion_json()["orders"][0]["tables"]
+                self.assertEqual(
+                    {"state": "unavailable", "reltuples": "not_applicable"}, table["estimate"]
+                )
+
+    def test_outputs_are_ordered_by_order_id_then_table(self):
+        inbox = [_ready("CCC333"), _ready("AAA111"), _ready("BBB222")]
+        ledgers = [
+            _ledger("CCC333", tables=(_table("z_table"), _table("a_table"))),
+            _ledger("AAA111", tables=(_table("m_table"),)),
+            _ledger("BBB222", tables=(), last_run=_run("failed"), last_published=None),
+        ]
+        proofs = [_proof("z_table"), _proof("a_table"), _proof("m_table")]
+        seams = _Seams(ledgers, proofs)
+
+        code, stdout, _stderr = self._main(seams, inbox)
+
+        self.assertEqual(1, code)
+        lines = _lines(stdout)
+        self.assertEqual(
+            ["AAA111", "BBB222", "CCC333", None],
+            [line.get("order_id") for line in lines],
+        )
+        self.assertEqual("completion_check_finished", lines[-1]["event"])
+        document = self._completion_json()
+        self.assertEqual(["AAA111", "BBB222", "CCC333"], [o["order_id"] for o in document["orders"]])
+        self.assertEqual(
+            ["a_table", "z_table"],
+            [t["target_table"] for t in document["orders"][2]["tables"]],
+        )
+        self.assertEqual([("AAA111", "BBB222", "CCC333")], seams.read_calls)
+        self.assertEqual([("a_table", "m_table", "z_table")], seams.prove_calls)
+
+
+CANARY_PASSWORD = "s3cret-completion-pw"
+CANARY_HOST = "db-canary-host.example.internal"
+
+
+class CompletionRedactionTest(_CliCase):
+    def setUp(self):
+        super().setUp()
+        text = self.config_path.read_text(encoding="utf-8")
+        replaced = text.replace('host = "127.0.0.1"', f'host = "{CANARY_HOST}"', 1)
+        self.assertNotEqual(text, replaced)
+        self.config_path.write_text(replaced, encoding="utf-8")
+
+    def _check(self, seams, *, expect_report, **kwargs):
+        environ = {"VICMAP_DB_PASSWORD": CANARY_PASSWORD, "VICMAP_READER_PASSWORD": CANARY_PASSWORD}
+        code, stdout, stderr = self._main(seams, environ=environ, **kwargs)
+        texts = [stdout, stderr]
+        directories = self._report_directories()
+        if expect_report:
+            (directory,) = directories
+            texts.append((directory / "completion.json").read_text("utf-8"))
+        else:
+            self.assertEqual([], directories)
+        for text in texts:
+            for secret in (
+                CANARY_PASSWORD,
+                CANARY_HOST,
+                str(self.config_path),
+                str(self.root),
+                "graph-id",
+                "://",
+                "http",
+                SENDER,
+                "datashare",
+                "Order_",
+                SIGNATURE,
+            ):
+                self.assertNotIn(secret, text)
+        return code
+
+    def test_a_complete_run_leaks_nothing(self):
+        self.assertEqual(0, self._check(_Seams([_ledger()], [_proof()]), expect_report=True))
+
+    def test_an_incomplete_run_leaks_nothing(self):
+        seams = _Seams([_ledger(tables=(), last_run=_run("failed"), last_published=None)])
+        self.assertEqual(1, self._check(seams, expect_report=True))
+
+    def test_every_failure_leaks_nothing(self):
+        host_error = RuntimeError(f"{CANARY_HOST} {CANARY_PASSWORD} {self.config_path}")
+        for name, kwargs in (
+            ("lock", {"seams": _Seams(lock=(True,))}),
+            ("graph", {"seams": _Seams(), "graph_factory": _raiser(GraphScanFailed())}),
+            ("unexpected", {"seams": _Seams([_ledger()], [_proof()]), "wrap": {"read_orders": _raiser(host_error)}}),
+            ("bad ledger", {"seams": _Seams([_ledger(tables=(_table("Bad/Name"),))], [_proof()])}),
+        ):
+            with self.subTest(name):
+                seams = kwargs.pop("seams")
+                wrap = kwargs.pop("wrap", None)
+                if wrap:
+                    kwargs["factory"] = _with(seams, **wrap)
+                self.assertEqual(1, self._check(seams, expect_report=False, **kwargs))
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class CompletionSourceScanTest(unittest.TestCase):
+    FORBIDDEN = (
+        "write_transaction",
+        "record_",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "acquire_run_lock",
+        "acquire_batch_lock",
+        "open(",
+    )
+
+    def test_the_cli_and_the_verdict_have_no_write_path(self):
+        for relative in ("check_baseline.py", "vicmap_acquire/completion.py"):
+            source = (REPO_ROOT / relative).read_text(encoding="utf-8")
+            for forbidden in self.FORBIDDEN:
+                with self.subTest(file=relative, forbidden=forbidden):
+                    self.assertNotIn(forbidden, source)
+            # A direct print call only: ``fingerprint(`` ends in the same
+            # characters and is not one.
+            with self.subTest(file=relative, forbidden="print call"):
+                self.assertIsNone(re.search(r"(?<![A-Za-z0-9_])print\(", source))
+
+    def test_no_driver_name_appears(self):
+        for relative in ("check_baseline.py", "vicmap_acquire/completion.py"):
+            source = (REPO_ROOT / relative).read_text(encoding="utf-8")
+            for token in ("psycopg", "psycopg2", "sqlalchemy", "asyncpg", "pg8000"):
+                with self.subTest(file=relative, token=token):
+                    self.assertNotIn(token, source)
 
 
 if __name__ == "__main__":
