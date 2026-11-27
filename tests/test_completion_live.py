@@ -17,12 +17,21 @@ fail -- without psycopg or either DSN. Isolation rules:
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import os
+import tempfile
 import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
+from pathlib import Path
+from unittest import mock
 
-from vicmap_acquire import audit, publish
+import check_baseline
+from vicmap_acquire import audit, completion_runtime, publish
+from vicmap_acquire.graph import MessageMetadata
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 V2_SCRIPT = os.path.join(REPO_ROOT, "db", "provision_vicmap_audit_v2.sql")
@@ -881,6 +890,357 @@ class BatchLockProbeLiveTest(_LiveCompletionMixin, unittest.TestCase):
             self.assertLess(time.monotonic(), deadline, "the lock was not released")
             time.sleep(0.05)
         self.assertIs(False, self._held(policy, password, key))
+
+
+_SENDER = "noreply@datashare.maps.vic.gov.au"
+_MAILBOX = "automations@vegetationlink.com.au"
+_AUTH_RESULTS = (
+    "mx.microsoft.com 1; "
+    "spf=pass smtp.mailfrom=maps.vic.gov.au;"
+    "dkim=pass (signature was verified) header.d=maps.vic.gov.au;"
+    "dmarc=pass action=none header.from=datashare.maps.vic.gov.au;"
+    "compauth=pass reason=100"
+)
+_REFERENCE_TIME = datetime(2026, 9, 30, 5, 0, tzinfo=timezone.utc)
+_LOADER_PASSWORD = "livetest-loader-pw-77aa"
+
+
+def _config_text(*, host, port, dbname, user, publish_schema, reader_user) -> str:
+    return f"""[mailbox]
+address = "{_MAILBOX}"
+folder = "Inbox"
+allowed_senders = ["{_SENDER}"]
+allowed_order_ids = ["OK0VUZ"]
+lookback_days = 15
+allow_order_id_mismatch = false
+required_authentication_results = ["dkim", "dmarc", "compauth"]
+
+[download]
+allowed_hosts = ["s3.ap-southeast-2.amazonaws.com"]
+max_bytes = 10737418240
+connect_timeout_seconds = 10
+read_timeout_seconds = 60
+progress_interval_seconds = 5
+max_redirects = 5
+fingerprint_hex_chars = 16
+output_dir = "artifacts"
+allowed_url_prefixes = ["https://s3.ap-southeast-2.amazonaws.com/cl-isd-prd-datashare-s3-delivery/"]
+
+[extraction]
+run_dir = "runs"
+max_total_bytes = 10737418240
+max_member_bytes = 4294967296
+max_member_count = 4096
+max_compression_ratio = 200
+
+[discovery]
+supported_formats = ["OpenFileGDB"]
+ogrinfo_timeout_seconds = 60
+
+[database]
+host = "{host}"
+port = {port}
+dbname = "{dbname}"
+user = "{user}"
+staging_schema = "vicmap_staging"
+publish_schema = "{publish_schema}"
+target_srid = 7899
+index_columns = ["pfi"]
+gt = 20000
+connect_timeout_seconds = 10
+statement_timeout_seconds = 3600
+lock_timeout_seconds = 30
+reader_user = "{reader_user}"
+
+[inventory]
+expiry_margin_seconds = 3600
+link_retention_days = 7
+report_dir = "reports"
+"""
+
+
+def _ready_message(order_id):
+    signed_at = _REFERENCE_TIME - timedelta(hours=1)
+    url = (
+        "https://s3.ap-southeast-2.amazonaws.com/cl-isd-prd-datashare-s3-delivery/"
+        f"test/Order_{order_id}.zip"
+        "?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+        f"&X-Amz-Date={signed_at.strftime('%Y%m%dT%H%M%SZ')}"
+        "&X-Amz-Expires=604800"
+        "&X-Amz-SignedHeaders=host"
+        f"&X-Amz-Signature={'ab' * 32}"
+    )
+    subject = f"Your DataShare Order {order_id} is ready to download"
+    message = EmailMessage()
+    message["From"] = _SENDER
+    message["To"] = _MAILBOX
+    message["Subject"] = subject
+    message["Authentication-Results"] = _AUTH_RESULTS
+    message.set_content(f"Your order is ready.\n\nDownload: {url}\n")
+    metadata = MessageMetadata(
+        graph_message_id=f"graph-id-{order_id}",
+        received_datetime_utc=_REFERENCE_TIME - timedelta(hours=1),
+        sender=_SENDER,
+        subject=subject,
+    )
+    return metadata, message.as_bytes()
+
+
+class _FakeInbox:
+    """A fake mailbox with one fresh ready message; counts its factory calls
+    and can run a hook when the scan builds its graph."""
+
+    def __init__(self, order_id, *, on_factory=None):
+        metadata, mime = _ready_message(order_id)
+        self._metadata = [metadata]
+        self._mime = {metadata.graph_message_id: mime}
+        self._on_factory = on_factory
+        self.factory_calls = 0
+
+    def factory(self, **kwargs):
+        self.factory_calls += 1
+        if self._on_factory is not None:
+            self._on_factory()
+        return self
+
+    def iter_message_metadata(self, cutoff_utc):
+        yield from self._metadata
+
+    def get_message_mime(self, graph_message_id):
+        return self._mime[graph_message_id]
+
+
+class CheckBaselineLiveTest(_LiveCompletionMixin, unittest.TestCase):
+    """``check_baseline.main`` end to end over a fake inbox, the real scan, the
+    real audit SQL (as the loader, in a rolled-back read-only transaction) and
+    a real reader login. Only ``audit.read_transaction`` is replaced, by the
+    rolled-back superuser transaction that holds the seeded audit rows."""
+
+    _ORDER = "LIV201"
+
+    def setUp(self):
+        self._require_live()
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.pid = os.getpid()
+        self.key = (0x4C495647, self.pid)
+        self.assertNotEqual(audit.BATCH_LOCK_KEY, self.key)
+        self.assertNotEqual(audit.BATCH_LOCK_KEY[0], self.key[0])
+
+    def _loader_info(self):
+        from psycopg.conninfo import conninfo_to_dict
+
+        info = conninfo_to_dict(os.environ[self._DSN_ENV_VAR])
+        if not info.get("host") or not info.get("user") or not info.get("dbname"):
+            self.skipTest("the loader DSN does not name host, user and dbname")
+        return info
+
+    def _fixture(self, *, validated_count=4):
+        """A committed pid-scoped schema, reader role and one analysed 4-row
+        table, plus a rolled-back transaction holding the order's ownership
+        row, marker (the real table OID) and validation row. Returns the
+        cursor, already the read-only loader."""
+
+        pid = self.pid
+        self.schema = f"livetest_cpub_e2e_{pid}"
+        self.role = f"livetest_crdr_e2e_{pid}"
+        self.table = f"livetest_ce2e_{pid}"
+        self.setup = self._open_superuser(autocommit=True)
+        self._register_fixture_cleanup(
+            self.setup, schemas=(self.schema,), roles=(self.role,)
+        )
+        with self.setup.cursor() as cursor:
+            self._create_publish_schema(cursor, self.schema, self.role)
+            self._create_point_table(
+                cursor,
+                self.schema,
+                self.table,
+                gist_index=f"livetest_ce2e_gix_{pid}",
+                points=self._VICTORIA_POINTS + (self._OUTSIDE_POINT,),
+            )
+            self._grant_select(cursor, self.schema, self.table, self.role)
+            self._analyse(cursor, self.schema, self.table)
+
+        self.connection, cursor = self._provisioned_transaction()
+        self._require_order_absent(cursor, self._ORDER)
+        self.oid = self._table_oid(cursor, self.schema, self.table)
+        audit.record_order(cursor, order_id=self._ORDER)
+        self._own(cursor, self.table, self._ORDER)
+        self._mark(cursor, self.table, self.oid)
+        self._validated(cursor, self.table, validated_count)
+        self.cursor = cursor
+        return cursor
+
+    def _audit_counts(self, cursor):
+        cursor.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'vicmap_audit' "
+            "ORDER BY tablename"
+        )
+        tables = [row[0] for row in cursor.fetchall()]
+        counts = {}
+        for name in tables:
+            cursor.execute(f"SELECT count(*) FROM vicmap_audit.{name}")
+            counts[name] = cursor.fetchone()[0]
+        return counts
+
+    def _schema_tables(self):
+        with self.setup.cursor() as cursor:
+            cursor.execute(
+                "SELECT tablename FROM pg_tables WHERE schemaname = %s ORDER BY tablename",
+                (self.schema,),
+            )
+            return [row[0] for row in cursor.fetchall()]
+
+    def _write_config(self):
+        info = self._loader_info()
+        su = self._superuser_params()
+        path = self.root / "vicmap.toml"
+        path.write_text(
+            _config_text(
+                host=su["host"],
+                port=su["port"],
+                dbname=su["dbname"],
+                user=str(info["user"]),
+                publish_schema=self.schema,
+                reader_user=self.role,
+            ),
+            encoding="utf-8",
+        )
+        return path
+
+    def _runtime_factory(self):
+        def build(config_path, environ, *, graph_factory, clock):
+            return completion_runtime.production_completion_runtime(
+                config_path,
+                environ,
+                graph_factory=graph_factory,
+                clock=clock,
+                lock_key=self.key,
+            )
+
+        return build
+
+    def _run(self, *, reader_password=None, inbox=None):
+        config = self._write_config()
+        inbox = _FakeInbox(self._ORDER) if inbox is None else inbox
+        self.inbox = inbox
+        entered = []
+        cursor = self.cursor
+
+        @contextlib.contextmanager
+        def fake_read_transaction(policy, password):
+            entered.append((policy, password))
+            yield cursor
+
+        environ = {
+            "VICMAP_DB_PASSWORD": _LOADER_PASSWORD,
+            "VICMAP_READER_PASSWORD": (
+                self._READER_PASSWORD if reader_password is None else reader_password
+            ),
+        }
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(audit, "read_transaction", fake_read_transaction):
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = check_baseline.main(
+                    ["--config", str(config)],
+                    environ=environ,
+                    graph_factory=inbox.factory,
+                    clock=lambda: _REFERENCE_TIME,
+                    runtime_factory=self._runtime_factory(),
+                )
+        self.entered = entered
+        self.config_path = config
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def _completion_json(self):
+        (directory,) = sorted((self.root / "reports").iterdir())
+        return json.loads((directory / "completion.json").read_text("utf-8"))
+
+    def _lines(self, text):
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+    def _assert_no_secret(self, *texts):
+        su = self._superuser_params()
+        for text in texts:
+            for secret in (
+                _LOADER_PASSWORD,
+                self._READER_PASSWORD,
+                su["host"],
+                str(self.config_path),
+                "://",
+            ):
+                self.assertNotIn(secret, text)
+
+    def _holder(self):
+        info = self._loader_info()
+        policy = audit.AuditPolicy(
+            host=info["host"],
+            port=int(info.get("port", 5432)),
+            dbname=info["dbname"],
+            user=info["user"],
+            publish_schema="vicmap",
+            connect_timeout_seconds=5,
+            statement_timeout_seconds=60,
+            lock_timeout_seconds=10,
+        )
+        holder = audit.acquire_batch_lock(
+            policy,
+            info.get("password", ""),
+            key=self.key,
+            application_name=f"livetest_cchk_{self.pid}",
+        )
+        self.addCleanup(holder.close)
+        return holder
+
+    def test_a_published_readable_table_is_complete_through_the_cli(self):
+        self._fixture()
+        self._read_only_as_loader(self.cursor)
+
+        code, stdout, stderr = self._run()
+
+        self.assertEqual(("", 0), (stderr, code))
+        order_line, finished_line = self._lines(stdout)
+        self.assertEqual(
+            {
+                "event": "completion_order_checked",
+                "order_id": self._ORDER,
+                "scan_status": "downloadable",
+                "completion": "complete",
+                "reason": "complete",
+                "table_count": 1,
+                "readable_count": 1,
+                "action": "not_applicable",
+                "notes": ["delivery_comparison_unavailable"],
+            },
+            order_line,
+        )
+        self.assertEqual("complete", finished_line["result"])
+        self.assertEqual(1, finished_line["complete_count"])
+        document = self._completion_json()
+        self.assertEqual("complete", document["result"])
+        (order,) = document["orders"]
+        self.assertEqual(self._ORDER, order["order_id"])
+        (table,) = order["tables"]
+        self.assertEqual(self.table, table["target_table"])
+        self.assertEqual(
+            {
+                "select_ok": True,
+                "failure": "not_applicable",
+                "spatial": True,
+                "spatial_row_count": len(self._VICTORIA_POINTS),
+                "write_denied": True,
+            },
+            table["reader"],
+        )
+        self.assertEqual({"state": "matched", "reltuples": 4}, table["estimate"])
+        # Two lock probes and the ledger read, each a read transaction as the
+        # loader.
+        self.assertEqual(3, len(self.entered))
+        for policy, password in self.entered:
+            self.assertEqual(self.schema, policy.publish_schema)
+            self.assertEqual(_LOADER_PASSWORD, password)
+        self._assert_no_secret(stdout, stderr, json.dumps(document))
 
 
 if __name__ == "__main__":
