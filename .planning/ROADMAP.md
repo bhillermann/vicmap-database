@@ -168,7 +168,7 @@ Plans:
   2. For every downloadable or expired order confirmed complete, the report reflects that its published tables are readable by `vicmap_reader`, not merely marked published in the audit ledger
   3. Any order not yet complete (awaiting a zip, blocked by a collision, or failed) is named explicitly, so the operator knows exactly what remains before baseline is reached
 
-**Plans**: 3/5 plans executed
+**Plans**: 4/5 plans executed
 
 Plans:
 **Wave 1**
@@ -177,7 +177,7 @@ Plans:
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [x] 10-03-PLAN.md — `completion_runtime.production_completion_runtime` wired as the CLI default; live end-to-end complete, revoked, wrong-password, estimate-mismatch, lock-refusal and read-only proofs
-- [ ] 10-04-PLAN.md — Independent differential oracle for the verdict, estimate boundary, reason-to-action mapping and exit rule (enumeration, seeded fuzz, measured mutants)
+- [x] 10-04-PLAN.md — Independent differential oracle for the verdict, estimate boundary, reason-to-action mapping and exit rule (enumeration, seeded fuzz, measured mutants)
 
 **Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 10-05-PLAN.md — BLOCKING RPT-04 live proof: the operator runs `check_baseline.py --config vicmap.dev.toml` (28 complete, 7 informational, exit 0), optionally `vicmap.local.toml`
