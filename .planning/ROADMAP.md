@@ -168,7 +168,7 @@ Plans:
   2. For every downloadable or expired order confirmed complete, the report reflects that its published tables are readable by `vicmap_reader`, not merely marked published in the audit ledger
   3. Any order not yet complete (awaiting a zip, blocked by a collision, or failed) is named explicitly, so the operator knows exactly what remains before baseline is reached
 
-**Plans**: 2/5 plans executed
+**Plans**: 3/5 plans executed
 
 Plans:
 **Wave 1**
@@ -176,7 +176,7 @@ Plans:
 - [x] 10-02-PLAN.md — Database seams: loader audit snapshot without row counts, passive batch-lock probe, per-table reader proof from a real reader login, with live has_table_privilege and exact-count oracles
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 10-03-PLAN.md — `completion_runtime.production_completion_runtime` wired as the CLI default; live end-to-end complete, revoked, wrong-password, estimate-mismatch, lock-refusal and read-only proofs
+- [x] 10-03-PLAN.md — `completion_runtime.production_completion_runtime` wired as the CLI default; live end-to-end complete, revoked, wrong-password, estimate-mismatch, lock-refusal and read-only proofs
 - [ ] 10-04-PLAN.md — Independent differential oracle for the verdict, estimate boundary, reason-to-action mapping and exit rule (enumeration, seeded fuzz, measured mutants)
 
 **Wave 3** *(blocked on Wave 2 completion)*
