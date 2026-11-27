@@ -967,7 +967,10 @@ def run_batch(
     finish, and exits 1 when any order failed or was skipped for disk space,
     the drop folder failed (IN-06), or the report data could not be read.
     A failure that stops the whole run renders one failure line and returns
-    1; once ``begin_run`` has been recorded, the run's finish is recorded
+    1. One that stops it mid-loop (a lost lock) first writes the report,
+    with every selected order that did not run ``not_processed`` under the
+    stopping reason (review WR-01). Once ``begin_run`` has been recorded, the
+    run's finish is recorded
     (while the locks are still held) as ``run_failed`` or ``interrupted``
     however it ends. SIGTERM raises ``SystemExit`` for the run's duration.
     """
@@ -1075,40 +1078,64 @@ def _run_recorded(
 
         outcomes: dict[str, OrderOutcome] = {}
         forced_failure = False
-        for row, decision in selected:
-            # A lost database lock (RunFailure) stops the loop: this order
-            # and the rest are not processed.
-            runtime.check_alive()
-            item = planned[row.order_id]
-            if item.read_failure is not None:
-                outcome = _failed_outcome(row, decision, _Progress(), item.read_failure)
-            else:
-                outcome = process_order(
-                    runtime, row, decision, item.local, item.proof, run_id=run_id
-                )
-            outcome = replace(outcome, review_ack=review_acks.get(row.order_id, ()))
-            outcomes[row.order_id] = outcome
-            counts = _ledger_counts(outcomes.values())
-            if not _emit_success(
-                lambda: SuccessEvent.batch_order_recorded(
-                    order_id=outcome.order_id,
-                    planned_action=outcome.planned_action,
-                    status=outcome.status,
-                    reason=_reason_value(outcome.reason),
-                )
-            ):
-                forced_failure = True
-            try:
-                runtime.ledger.record_order_result(run_id, outcome)
-            except RunFailure:
-                raise
-            except (KeyboardInterrupt, SystemExit):
-                raise
-            except Exception:
-                forced_failure = True
-                _render_failure_safely(
-                    SafeFailure(ReasonCode.DB_AUDIT_RECORD_FAILED, order_id=row.order_id)
-                )
+        try:
+            for row, decision in selected:
+                # A lost database lock (RunFailure) stops the loop: this
+                # order and the rest are not processed.
+                runtime.check_alive()
+                item = planned[row.order_id]
+                if item.read_failure is not None:
+                    outcome = _failed_outcome(
+                        row, decision, _Progress(), item.read_failure
+                    )
+                else:
+                    outcome = process_order(
+                        runtime, row, decision, item.local, item.proof, run_id=run_id
+                    )
+                outcome = replace(outcome, review_ack=review_acks.get(row.order_id, ()))
+                outcomes[row.order_id] = outcome
+                counts = _ledger_counts(outcomes.values())
+                if not _emit_success(
+                    lambda: SuccessEvent.batch_order_recorded(
+                        order_id=outcome.order_id,
+                        planned_action=outcome.planned_action,
+                        status=outcome.status,
+                        reason=_reason_value(outcome.reason),
+                    )
+                ):
+                    forced_failure = True
+                try:
+                    runtime.ledger.record_order_result(run_id, outcome)
+                except RunFailure:
+                    raise
+                except (KeyboardInterrupt, SystemExit):
+                    raise
+                except Exception:
+                    forced_failure = True
+                    _render_failure_safely(
+                        SafeFailure(
+                            ReasonCode.DB_AUDIT_RECORD_FAILED, order_id=row.order_id
+                        )
+                    )
+        except RunFailure as stopped:
+            # Review WR-01: a run stopped mid-loop (a lost lock) still writes
+            # its report, so the orders that ran, what each published and the
+            # leftovers are on record. Every selected order that did not run
+            # is not_processed with the stopping reason; the run still exits
+            # 1 with the stopping failure line.
+            _write_stopped_report(
+                runtime,
+                scan,
+                planned,
+                selected_ids,
+                outcomes,
+                review_acks,
+                stopped=stopped,
+                run_id=run_id,
+                started_at=started_at,
+                drop=drop,
+            )
+            raise
 
         data = _read_report_data(
             runtime,
@@ -1118,38 +1145,13 @@ def _run_recorded(
                 for order_id, outcome in outcomes.items()
             },
         )
-        entries: dict[str, BatchOrderEntry] = {}
-        for order_id, item in planned.items():
-            if order_id not in selected_ids:
-                entries[order_id] = BatchOrderEntry(
-                    order_id=order_id,
-                    planned_action=item.decision.action.value,
-                    load_status=NOT_SELECTED,
-                    reason=_reason_value(item.decision.reason),
-                    target_tables=data.target_tables_for(order_id, ()),
-                    last_published=data.last_published_for(order_id),
-                    review_ack=review_acks.get(order_id, ()),
-                )
-                continue
-            outcome = outcomes[order_id]
-            entries[order_id] = BatchOrderEntry(
-                order_id=order_id,
-                planned_action=outcome.planned_action.value,
-                load_status=outcome.status.value,
-                reason=_reason_value(outcome.reason),
-                target_tables=data.target_tables_for(order_id, outcome.target_tables),
-                last_published=data.last_published_for(order_id),
-                link_age_seconds=outcome.link_age_seconds,
-                download_result=outcome.download_result,
-                review_ack=outcome.review_ack,
-            )
         _write_reports(
             runtime,
             scan,
             mode="batch",
             run_id=run_id,
             started_at=started_at,
-            entries=entries,
+            entries=_batch_entries(planned, selected_ids, outcomes, review_acks, data),
             collisions=_collisions(outcomes.values()),
             drop_folder=drop.summary,
             leftovers=data.leftovers,
@@ -1185,6 +1187,113 @@ def _run_recorded(
                 runtime.ledger.finish_run(run_id, finish_result, counts)
             except BaseException:
                 pass
+
+
+def _batch_entries(
+    planned: Mapping[str, _Planned],
+    selected_ids: set[str],
+    outcomes: Mapping[str, OrderOutcome],
+    review_acks: Mapping[str, tuple[str, ...]],
+    data: _ReportData,
+    *,
+    stopped: RunFailure | None = None,
+) -> dict[str, BatchOrderEntry]:
+    """One report entry per scanned order. A selected order with no outcome
+    exists only when the run was ``stopped`` mid-loop: it is
+    ``not_processed`` with the stopping reason (review WR-01)."""
+
+    entries: dict[str, BatchOrderEntry] = {}
+    for order_id, item in planned.items():
+        if order_id not in selected_ids:
+            entries[order_id] = BatchOrderEntry(
+                order_id=order_id,
+                planned_action=item.decision.action.value,
+                load_status=NOT_SELECTED,
+                reason=_reason_value(item.decision.reason),
+                target_tables=data.target_tables_for(order_id, ()),
+                last_published=data.last_published_for(order_id),
+                review_ack=review_acks.get(order_id, ()),
+            )
+            continue
+        outcome = outcomes.get(order_id)
+        if outcome is None:
+            if stopped is None:
+                raise KeyError(order_id)
+            entries[order_id] = BatchOrderEntry(
+                order_id=order_id,
+                planned_action=item.decision.action.value,
+                load_status=OrderRunStatus.NOT_PROCESSED.value,
+                reason=stopped.reason.value,
+                target_tables=data.target_tables_for(order_id, ()),
+                last_published=data.last_published_for(order_id),
+                review_ack=review_acks.get(order_id, ()),
+            )
+            continue
+        entries[order_id] = BatchOrderEntry(
+            order_id=order_id,
+            planned_action=outcome.planned_action.value,
+            load_status=outcome.status.value,
+            reason=_reason_value(outcome.reason),
+            target_tables=data.target_tables_for(order_id, outcome.target_tables),
+            last_published=data.last_published_for(order_id),
+            link_age_seconds=outcome.link_age_seconds,
+            download_result=outcome.download_result,
+            review_ack=outcome.review_ack,
+        )
+    return entries
+
+
+def _write_stopped_report(
+    runtime: BatchRuntime,
+    scan: InventoryResult,
+    planned: Mapping[str, _Planned],
+    selected_ids: set[str],
+    outcomes: Mapping[str, OrderOutcome],
+    review_acks: Mapping[str, tuple[str, ...]],
+    *,
+    stopped: RunFailure,
+    run_id: str,
+    started_at: datetime,
+    drop: DropFolderStep,
+) -> None:
+    """Review WR-01: the report of a run a ``RunFailure`` stopped mid-loop.
+
+    Best effort and never masks ``stopped``: the caller re-raises it. A
+    report that cannot be read or written renders its own failure line
+    (``db_audit_read_failed``, ``batch_report_write_failed`` or
+    ``internal_failure``) and nothing more. The audit reads are read-only
+    and need no lock; the file lock is still held while the report is
+    written.
+    """
+
+    try:
+        data = _read_report_data(
+            runtime,
+            tuple(planned),
+            loaded={
+                order_id: outcome.target_tables
+                for order_id, outcome in outcomes.items()
+            },
+        )
+        _write_reports(
+            runtime,
+            scan,
+            mode="batch",
+            run_id=run_id,
+            started_at=started_at,
+            entries=_batch_entries(
+                planned, selected_ids, outcomes, review_acks, data, stopped=stopped
+            ),
+            collisions=_collisions(outcomes.values()),
+            drop_folder=drop.summary,
+            leftovers=data.leftovers,
+        )
+    except RunFailure as error:
+        _render_failure_safely(error.failure())
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception:
+        _render_failure_safely(SafeFailure(ReasonCode.INTERNAL_FAILURE))
 
 
 def _ledger_counts(outcomes) -> dict[str, int]:

@@ -42,7 +42,7 @@ from vicmap_acquire import (
 from vicmap_acquire.config import load_inventory_config
 from vicmap_acquire.evidence import ReasonCode
 from vicmap_acquire.graph import MessageMetadata
-from vicmap_acquire.report import report_directory_name
+from vicmap_acquire.report import InventoryReportWriteFailed, report_directory_name
 
 
 PROJECT = Path(__file__).resolve().parent.parent
@@ -775,7 +775,20 @@ class BatchSkeletonTest(_BatchCase):
         self.assertEqual(["AAA111"], [c[1] for c in self.calls if c[0] == "acquire"])
         self.assertEqual(["AAA111"], [o.order_id for o in self.ledger.order_results])
         self.assertEqual(("finish_run", "run_failed"), self.calls[-1])
-        self.assertFalse((self.root / "reports").exists())
+        # Review WR-01: the stopped run still writes its report; the order
+        # the lost lock stopped is not_processed with that reason.
+        self.assertNotIn("batch_run_finished", stdout)
+        report = self._batch_report()
+        self.assertEqual("batch", report["mode"])
+        self.assertEqual(
+            {
+                "AAA111": ("published", "not_applicable"),
+                "TRC001": ("not_processed", "batch_lock_lost"),
+            },
+            {row["order_id"]: (row["load_status"], row["reason"]) for row in report["orders"]},
+        )
+        self.assertEqual(1, report["totals"]["published"])
+        self.assertEqual(1, report["totals"]["not_processed"])
 
     def test_an_interrupt_records_interrupted_and_propagates(self):
         self.stage_failures["TRC001"] = KeyboardInterrupt()
@@ -1459,7 +1472,38 @@ class ProductionLockTest(_ProductionCase):
         )
         self.assertEqual(("unlock",), self.database.calls[-1])
         self.assertTrue(self._lock_is_free())
-        self.assertFalse((self.root / "reports").exists())
+        # Review WR-01: the report is written, with the leftovers read,
+        # before the finish is recorded and the locks are released.
+        report = self._batch_report()
+        self.assertEqual(
+            {
+                "AAA111": ("published", "not_applicable"),
+                "TRC001": ("not_processed", "batch_lock_lost"),
+            },
+            {row["order_id"]: (row["load_status"], row["reason"]) for row in report["orders"]},
+        )
+        names = self.database.names()
+        self.assertLess(names.index("staging_tables"), names.index("finish_run"))
+
+    def test_a_stopped_run_whose_report_cannot_be_written_still_fails_with_the_lost_lock(self):
+        self.database.alive_checks_before_loss = 3
+        graph = _two_downloadable_orders()
+
+        with mock.patch.object(
+            batch, "write_inventory_report", side_effect=InventoryReportWriteFailed()
+        ):
+            code, stdout, stderr = self._run_production(graph)
+
+        self.assertEqual(1, code)
+        self.assertEqual(
+            ["batch_report_write_failed", "batch_lock_lost"],
+            [line["reason"] for line in self._lines(stderr)],
+        )
+        self.assertEqual(
+            ("finish_run", "run_failed"),
+            [c for c in self.database.calls if c[0] == "finish_run"][-1],
+        )
+        self.assertTrue(self._lock_is_free())
 
     def test_a_lock_lost_before_stage_stops_the_run_before_any_mutation(self):
         # Review CR-01: only the order-boundary check passes; the lock is
@@ -1521,6 +1565,15 @@ class ProductionLockTest(_ProductionCase):
             ["lock", "preflight", "begin_run", "finish_run"], self.database.facade_steps()
         )
         self.assertEqual(("finish_run", "run_failed"), self.database.calls[-2])
+        # Review WR-01: every selected order is in the report, not processed.
+        report = self._batch_report()
+        self.assertEqual(
+            {
+                "AAA111": ("not_processed", "batch_lock_lost"),
+                "TRC001": ("not_processed", "batch_lock_lost"),
+            },
+            {row["order_id"]: (row["load_status"], row["reason"]) for row in report["orders"]},
+        )
 
 
 class ProductionPreflightTest(_ProductionCase):
