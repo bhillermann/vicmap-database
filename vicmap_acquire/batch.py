@@ -2234,7 +2234,9 @@ def production_runtime(
 
     def leftovers() -> tuple[LeftoverEntry, ...]:
         """D-168: run folders a cleanup did not empty (a cleaned one holds
-        only its proof files and is not listed) and staging tables."""
+        only its proof files and is not listed) and staging tables. The
+        batch never drops a staging table; the operator's explicit
+        ``prune_staging.py`` does (review WR-03)."""
 
         found = [
             LeftoverEntry(

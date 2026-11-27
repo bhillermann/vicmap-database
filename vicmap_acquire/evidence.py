@@ -691,6 +691,21 @@ _BATCH_PLAN_REASONS = frozenset(
     }
 )
 _BATCH_RUN_RESULTS = frozenset({"completed", "completed_with_failures"})
+# Review WR-03: prune_staging's closed vocabulary. A table is dropped only
+# when its name is generated, it has no publication marker and it is older
+# than the threshold; everything else is kept with the reason.
+_STAGING_PRUNE_DISPOSITIONS = frozenset(
+    {
+        "would_drop",
+        "dropped",
+        "kept_not_generated",
+        "kept_published",
+        "kept_too_recent",
+        "kept_changed",
+    }
+)
+_STAGING_PRUNE_MODES = frozenset({"list", "drop"})
+_STAGING_RUN_TS = re.compile(r"[0-9]{8}T[0-9]{6}Z")
 _ARTIFACT_ORIGINS = frozenset({"email_download", "operator_zip"})
 _OWNERSHIP_SOURCES = frozenset({"publish", "adoption"})
 
@@ -1559,6 +1574,85 @@ class SuccessEvent(_SafeEvent):
                     if published_at is None
                     else _require_utc_timestamp(published_at)
                 ),
+            }
+        )
+
+    @classmethod
+    def staging_table_reviewed(
+        cls,
+        *,
+        staging_table: str,
+        byte_count: int,
+        run_ts: str | None,
+        disposition: str,
+    ) -> "SuccessEvent":
+        """Review WR-03: one prune_staging line per table in the staging
+        schema: its name, total size, the run timestamp embedded in a
+        generated name (``not_applicable`` for any other name) and what the
+        prune did or would do with it."""
+
+        if run_ts is None:
+            rendered_ts: str = NOT_APPLICABLE
+        elif isinstance(run_ts, str) and _STAGING_RUN_TS.fullmatch(run_ts) is not None:
+            rendered_ts = str.__str__(run_ts)
+        else:
+            raise ValueError("run_ts is not a run-folder timestamp")
+        return cls(
+            {
+                "event": "staging_table_reviewed",
+                "staging_table": _require_target_table(staging_table),
+                "byte_count": _require_count(byte_count),
+                "run_ts": rendered_ts,
+                "disposition": _require_closed(
+                    disposition, _STAGING_PRUNE_DISPOSITIONS, "disposition"
+                ),
+            }
+        )
+
+    @classmethod
+    def staging_prune_finished(
+        cls,
+        *,
+        mode: str,
+        older_than_seconds: int,
+        table_count: int,
+        candidate_count: int,
+        candidate_bytes: int,
+        dropped_count: int,
+        dropped_bytes: int,
+    ) -> "SuccessEvent":
+        """Review WR-03: prune_staging's closing line. ``list`` never drops,
+        so its dropped counts are zero; nothing counted can exceed what was
+        reviewed."""
+
+        mode = _require_closed(mode, _STAGING_PRUNE_MODES, "mode")
+        counts = {
+            "table_count": _require_count(table_count),
+            "candidate_count": _require_count(candidate_count),
+            "candidate_bytes": _require_count(candidate_bytes),
+            "dropped_count": _require_count(dropped_count),
+            "dropped_bytes": _require_count(dropped_bytes),
+        }
+        if (
+            isinstance(older_than_seconds, bool)
+            or not isinstance(older_than_seconds, int)
+            or older_than_seconds <= 0
+        ):
+            raise ValueError("older_than_seconds must be a positive integer")
+        if counts["candidate_count"] > counts["table_count"]:
+            raise ValueError("candidate_count cannot exceed table_count")
+        if counts["dropped_count"] > counts["candidate_count"]:
+            raise ValueError("dropped_count cannot exceed candidate_count")
+        if counts["dropped_bytes"] > counts["candidate_bytes"]:
+            raise ValueError("dropped_bytes cannot exceed candidate_bytes")
+        if mode == "list" and (counts["dropped_count"] or counts["dropped_bytes"]):
+            raise ValueError("a list-only prune drops nothing")
+        return cls(
+            {
+                "event": "staging_prune_finished",
+                "mode": mode,
+                "older_than_seconds": older_than_seconds,
+                **counts,
             }
         )
 

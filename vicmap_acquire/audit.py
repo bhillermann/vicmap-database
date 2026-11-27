@@ -989,6 +989,92 @@ def read_staging_tables(cursor, *, staging_schema: str) -> tuple[tuple[str, int]
     return tuple(sorted((row[0], int(row[1])) for row in cursor.fetchall()))
 
 
+# Review WR-03: the operator's explicit staging prune (prune_staging.py). The
+# publication marker table is the one publish.py writes (D-78); its name is
+# repeated here because publish.py imports this module.
+_PUBLICATION_MARKER_TABLE = "publication"
+_RUN_TS = re.compile(r"[0-9]{8}T[0-9]{6}Z")
+_MARKER_SQL = "SELECT EXISTS (SELECT 1 FROM {table} WHERE target_table = %s AND run_ts = %s)"
+_STAGING_OID_SQL = (
+    "SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+    "WHERE n.nspname = %s AND c.relname = %s AND c.relkind = 'r'"
+)
+
+
+def _require_staging_run_ts(value) -> str:
+    return _require_pattern(value, _RUN_TS, "run_ts")
+
+
+def read_publication_markers(
+    cursor, *, pairs: tuple[tuple[str, str], ...]
+) -> frozenset[tuple[str, str]]:
+    """The ``(target_table, run_ts)`` pairs that have at least one
+    publication marker (D-78). Read only."""
+
+    found: set[tuple[str, str]] = set()
+    for target_table, run_ts in pairs:
+        target = evidence._require_target_table(target_table)
+        ts = _require_staging_run_ts(run_ts)
+        cursor.execute(
+            sql.SQL(_MARKER_SQL).format(table=_table(_PUBLICATION_MARKER_TABLE)),
+            (target, ts),
+        )
+        row = cursor.fetchone()
+        if row is not None and row[0] is True:
+            found.add((target, ts))
+    return frozenset(found)
+
+
+def drop_stale_staging_table(
+    cursor,
+    *,
+    staging_schema: str,
+    staging_table: str,
+    target_table: str,
+    run_ts: str,
+) -> bool:
+    """Drop one stale staging table in the caller's write transaction.
+
+    Re-checks everything under the table's own ACCESS EXCLUSIVE lock, so a
+    concurrent ``publish_order.py`` either finished first (the table is gone
+    from the staging schema, or its marker now exists) or waits:
+    ``False``, nothing dropped, when the table is no longer an ordinary
+    table in ``staging_schema``, was replaced, or now has a publication
+    marker for ``(target_table, run_ts)``. Otherwise ``DROP TABLE`` with no
+    CASCADE, so a dependent object makes it fail rather than spread, and
+    ``True``. The name is the generated ``<target_table>_<run_ts>`` form and
+    every identifier is composed with ``sql.Identifier``.
+    """
+
+    schema = staging._identifier(staging_schema)
+    table = evidence._require_target_table(staging_table)
+    target = evidence._require_target_table(target_table)
+    ts = _require_staging_run_ts(run_ts)
+    if table != f"{target}_{ts.casefold()}":
+        raise ValueError("staging_table is not the generated name for this target and run")
+    relation = sql.Identifier(schema, table)
+
+    cursor.execute(_STAGING_OID_SQL, (schema, table))
+    before = cursor.fetchone()
+    if before is None:
+        return False
+    cursor.execute(
+        sql.SQL("LOCK TABLE {relation} IN ACCESS EXCLUSIVE MODE").format(relation=relation)
+    )
+    cursor.execute(_STAGING_OID_SQL, (schema, table))
+    after = cursor.fetchone()
+    if after is None or after[0] != before[0]:
+        return False
+    cursor.execute(
+        sql.SQL(_MARKER_SQL).format(table=_table(_PUBLICATION_MARKER_TABLE)), (target, ts)
+    )
+    marker = cursor.fetchone()
+    if marker is None or marker[0] is not False:
+        return False
+    cursor.execute(sql.SQL("DROP TABLE {relation}").format(relation=relation))
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Adoption of legacy tables (D-118, D-120, D-121, D-122).
 #
