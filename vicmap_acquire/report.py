@@ -907,3 +907,366 @@ def write_batch_report(report_directory: Path, report: dict) -> Path:
     except Exception:
         raise InventoryReportWriteFailed() from None
     return report_path
+
+
+# RPT-04 (Phase 10): the completion report, written beside inventory.json in
+# the same report directory so adopt_tables.py still finds its inventory input
+# (D-188). report.py may not import completion, so the entries are plain
+# frozen dataclasses defined here and filled by completion.py.
+COMPLETION_REPORT_FILENAME = "completion.json"
+COMPLETION_REPORT_SCHEMA_VERSION = 1
+_NOT_RUN = "not_run"
+
+
+@dataclass(frozen=True)
+class CompletionReaderEntry:
+    """What the reader login proved about one table (D-184)."""
+
+    select_ok: bool
+    failure: str | None
+    spatial: bool
+    spatial_row_count: int | None
+    write_denied: bool | None
+
+
+@dataclass(frozen=True)
+class CompletionTableEntry:
+    """One owned table: its ledger facts, reader proof and row estimate."""
+
+    target_table: str
+    source: str
+    marker: bool
+    live_table: bool
+    oid_matches: bool | None
+    loaded_row_count: int | None
+    reader: CompletionReaderEntry | None
+    estimate: str
+    reltuples: int | None
+
+
+@dataclass(frozen=True)
+class CompletionOrderEntry:
+    """The verdict for one in-scope order, as completion.json records it."""
+
+    order_id: str
+    scan_status: str
+    completion: str
+    reason: str
+    action: str | None
+    notes: tuple[str, ...]
+    reader_login: str
+    last_run_id: str | None
+    last_run_status: str | None
+    last_run_reason: str | None
+    last_published_run_ts: str | None
+    last_published_origin: str | None
+    last_published_fingerprint: str | None
+    collision_target_table: str | None
+    collision_owner_order_id: str | None
+    tables: tuple[CompletionTableEntry, ...]
+
+
+_COMPLETION_IN_SCOPE_STATUSES = frozenset(
+    {inventory.OrderStatus.DOWNLOADABLE, inventory.OrderStatus.EXPIRED}
+)
+_COMPLETION_INFORMATIONAL_ORDER_STATUSES = frozenset(
+    {inventory.OrderStatus.NO_READY_NOTIFICATION, inventory.OrderStatus.ORDER_ISSUE}
+)
+
+
+def _require_bool(value: object, name: str) -> bool:
+    if type(value) is not bool:
+        raise ValueError(f"{name} must be a bool")
+    return value
+
+
+def _optional_scalar(value: object, validate):
+    return evidence.NOT_APPLICABLE if value is None else validate(value)
+
+
+def _completion_reader_row(entry: object) -> object:
+    if entry is None:
+        return _NOT_RUN
+    if not isinstance(entry, CompletionReaderEntry):
+        raise ValueError("reader is not a CompletionReaderEntry")
+    return {
+        "select_ok": _require_bool(entry.select_ok, "select_ok"),
+        "failure": _optional_scalar(
+            entry.failure,
+            lambda value: evidence._require_closed(
+                value, evidence._COMPLETION_READER_FAILURES, "failure"
+            ),
+        ),
+        "spatial": _require_bool(entry.spatial, "spatial"),
+        "spatial_row_count": _optional_scalar(
+            entry.spatial_row_count, evidence._require_count
+        ),
+        "write_denied": _optional_scalar(
+            entry.write_denied, lambda value: _require_bool(value, "write_denied")
+        ),
+    }
+
+
+def _completion_table_row(entry: object) -> dict[str, object]:
+    if not isinstance(entry, CompletionTableEntry):
+        raise ValueError("table is not a CompletionTableEntry")
+    return {
+        "target_table": evidence._require_target_table(entry.target_table),
+        "source": evidence._require_closed(
+            entry.source, evidence._OWNERSHIP_SOURCES, "source"
+        ),
+        "marker": _require_bool(entry.marker, "marker"),
+        "live_table": _require_bool(entry.live_table, "live_table"),
+        "oid_matches": _optional_scalar(
+            entry.oid_matches, lambda value: _require_bool(value, "oid_matches")
+        ),
+        "loaded_row_count": _optional_scalar(
+            entry.loaded_row_count, evidence._require_count
+        ),
+        "reader": _completion_reader_row(entry.reader),
+        "estimate": {
+            "state": evidence._require_closed(
+                entry.estimate, evidence._COMPLETION_ESTIMATE_STATES, "estimate"
+            ),
+            "reltuples": _optional_scalar(entry.reltuples, evidence._require_count),
+        },
+    }
+
+
+def _completion_order_row(
+    entry: object, *, fingerprint_hex_chars: int
+) -> dict[str, object]:
+    if not isinstance(entry, CompletionOrderEntry):
+        raise ValueError("order is not a CompletionOrderEntry")
+    completion = evidence._require_closed(
+        entry.completion, evidence._COMPLETION_RESULTS, "completion"
+    )
+    reason = evidence._require_closed(
+        entry.reason, evidence._COMPLETION_REASONS, "reason"
+    )
+    action = _optional_scalar(
+        entry.action,
+        lambda value: evidence._require_closed(
+            value, evidence._COMPLETION_ACTIONS, "action"
+        ),
+    )
+    if (completion == "complete") != (reason == "complete") or (
+        (completion == "complete") != (action == evidence.NOT_APPLICABLE)
+    ):
+        raise ValueError("completion, reason and action disagree")
+    if not isinstance(entry.notes, tuple):
+        raise ValueError("notes must be a tuple")
+    notes = [
+        evidence._require_closed(note, evidence._COMPLETION_NOTES, "note")
+        for note in entry.notes
+    ]
+    if len(set(notes)) != len(notes):
+        raise ValueError("notes must be unique")
+
+    if entry.last_run_status is None:
+        if entry.last_run_id is not None or entry.last_run_reason is not None:
+            raise ValueError("last_run fields need a last_run_status")
+        last_run: object = NONE
+    else:
+        last_run = {
+            "run_id": evidence._require_report_directory(entry.last_run_id),
+            "status": evidence._require_closed(
+                entry.last_run_status, evidence._BATCH_ORDER_STATUSES, "last_run_status"
+            ),
+            "reason": _optional_scalar(
+                entry.last_run_reason, evidence._require_batch_reason
+            ),
+        }
+    if entry.last_published_run_ts is None:
+        if (
+            entry.last_published_origin is not None
+            or entry.last_published_fingerprint is not None
+        ):
+            raise ValueError("last_published fields need a last_published_run_ts")
+        last_published: object = NONE
+    else:
+        last_published = {
+            "run_ts": _require_run_timestamp(entry.last_published_run_ts),
+            "origin": evidence._require_closed(
+                entry.last_published_origin, evidence._ARTIFACT_ORIGINS, "origin"
+            ),
+            "message_fingerprint": _optional_scalar(
+                entry.last_published_fingerprint,
+                lambda value: evidence._require_fingerprint(
+                    value, fingerprint_hex_chars
+                ),
+            ),
+        }
+    if entry.collision_target_table is None:
+        if entry.collision_owner_order_id is not None:
+            raise ValueError("a collision owner needs a collision target table")
+        collision: object = evidence.NOT_APPLICABLE
+    else:
+        collision = {
+            "target_table": evidence._require_target_table(
+                entry.collision_target_table
+            ),
+            "owner_order_id": _optional_scalar(
+                entry.collision_owner_order_id, evidence._require_order_id
+            ),
+        }
+    if not isinstance(entry.tables, tuple):
+        raise ValueError("tables must be a tuple")
+    tables = sorted(
+        (_completion_table_row(table) for table in entry.tables),
+        key=lambda row: row["target_table"],
+    )
+    return {
+        "order_id": evidence._require_order_id(entry.order_id),
+        "scan_status": evidence._require_closed(
+            entry.scan_status, evidence._COMPLETION_SCAN_STATUSES, "scan_status"
+        ),
+        "completion": completion,
+        "reason": reason,
+        "action": action,
+        "notes": sorted(notes),
+        "reader_login": evidence._require_closed(
+            entry.reader_login, evidence._COMPLETION_READER_LOGINS, "reader_login"
+        ),
+        "last_run": last_run,
+        "last_published": last_published,
+        "collision": collision,
+        "tables": tables,
+    }
+
+
+def assemble_completion_report(
+    result: "inventory.InventoryResult",
+    *,
+    run_id: str,
+    entries: "tuple[CompletionOrderEntry, ...]",
+    tolerance_percent: int,
+    fingerprint_hex_chars: int,
+) -> dict[str, object]:
+    """Assemble the redacted completion report dict (RPT-04, D-185).
+
+    Every scalar is routed through an ``evidence`` validator or a closed set
+    (RPT-03); a ``ValueError`` is deliberately not caught, so an unsafe value
+    writes nothing. It raises when the entries' order IDs differ from the scan's
+    downloadable and expired order IDs, so no in-scope order can be omitted,
+    merged or invented (PROHIB-44).
+    """
+
+    in_scope = {}
+    for order in result.orders:
+        if type(order.status) is not inventory.OrderStatus:
+            raise ValueError("scan order status is not an OrderStatus")
+        if order.status in _COMPLETION_IN_SCOPE_STATUSES:
+            in_scope[order.order_id] = order.status.value
+    entry_ids = sorted(entry.order_id for entry in entries)
+    if entry_ids != sorted(in_scope):
+        raise ValueError("completion entries do not match the in-scope orders")
+    rows = [
+        _completion_order_row(entry, fingerprint_hex_chars=fingerprint_hex_chars)
+        for entry in sorted(entries, key=lambda entry: entry.order_id)
+    ]
+    for row in rows:
+        if row["scan_status"] != in_scope[row["order_id"]]:
+            raise ValueError("completion entry scan_status disagrees with the scan")
+
+    informational_orders = sorted(
+        (
+            {"order_id": evidence._require_order_id(order.order_id), "scan_status": order.status.value}
+            for order in result.orders
+            if order.status in _COMPLETION_INFORMATIONAL_ORDER_STATUSES
+        ),
+        key=lambda row: row["order_id"],
+    )
+    references = []
+    for reference in result.informational:
+        if not isinstance(reference.note, inventory.InventoryNote):
+            raise ValueError("informational note is not an InventoryNote")
+        references.append(
+            {
+                "order_id": evidence._require_order_id(reference.order_id),
+                "reason": reference.note.value,
+            }
+        )
+    references.sort(key=lambda row: (row["order_id"], row["reason"]))
+
+    complete = sum(1 for row in rows if row["completion"] == "complete")
+    incomplete = len(rows) - complete
+    by_reason = {reason: 0 for reason in sorted(evidence._COMPLETION_REASONS)}
+    for row in rows:
+        by_reason[row["reason"]] += 1
+    operator_actions = sorted(
+        (
+            {"action": row["action"], "order_id": row["order_id"]}
+            for row in rows
+            if row["completion"] == "incomplete"
+        ),
+        key=lambda row: (row["action"], row["order_id"]),
+    )
+    return {
+        "report": "completion",
+        "schema_version": COMPLETION_REPORT_SCHEMA_VERSION,
+        "run_id": evidence._require_report_directory(run_id),
+        "scan_reference_time": evidence._require_utc_timestamp(result.reference_time),
+        "result": "complete" if rows and incomplete == 0 else "incomplete",
+        "row_estimate_tolerance_percent": evidence._require_count(tolerance_percent),
+        "totals": {
+            "orders": len(rows),
+            "complete": complete,
+            "incomplete": incomplete,
+            "informational": len(informational_orders),
+            "untrusted_references": len(references),
+            "by_reason": by_reason,
+        },
+        "orders": rows,
+        "informational": {
+            "orders": informational_orders,
+            "untrusted_references": references,
+        },
+        "operator_actions": operator_actions,
+    }
+
+
+def write_completion_report(report_directory: Path, report: dict) -> Path:
+    """Durably write ``report`` as ``completion.json`` in an existing report
+    directory (the one ``write_inventory_report`` just created).
+
+    The same canonical JSON and ASCII refusal as the batch report, a
+    same-directory temp file, flush and fsync, then ``os.link`` as the one
+    commit point, so an existing ``completion.json`` is never replaced. Any
+    fault raises ``InventoryReportWriteFailed`` after removing this call's own
+    temp file; the directory and its inventory.json are left as they are.
+    """
+
+    report_directory = Path(report_directory)
+    report_path = report_directory / COMPLETION_REPORT_FILENAME
+    temp_path: Path | None = None
+    try:
+        try:
+            canonical = json.dumps(
+                report, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+            )
+            if not canonical.isascii():
+                raise ValueError("report is not pure ASCII")
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=report_directory,
+                prefix=".completion.",
+                suffix=".json.tmp",
+                delete=False,
+            ) as handle:
+                temp_path = Path(handle.name)
+                handle.write(canonical + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.link(temp_path, report_path)
+            _fsync_directory(report_directory)
+        finally:
+            if temp_path is not None:
+                try:
+                    os.unlink(temp_path)
+                except OSError:
+                    pass
+    except Exception:
+        raise InventoryReportWriteFailed() from None
+    return report_path

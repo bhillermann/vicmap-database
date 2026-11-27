@@ -709,6 +709,57 @@ _STAGING_RUN_TS = re.compile(r"[0-9]{8}T[0-9]{6}Z")
 _ARTIFACT_ORIGINS = frozenset({"email_download", "operator_zip"})
 _OWNERSHIP_SOURCES = frozenset({"publish", "adoption"})
 
+# Phase 10 closed sets (D-185, D-190). Each is mirrored exactly by an enum in
+# completion.py; tests pin that the sets and the enums agree.
+_COMPLETION_RESULTS = frozenset({"complete", "incomplete"})
+_COMPLETION_SCAN_STATUSES = frozenset({"downloadable", "expired"})
+_COMPLETION_INFORMATIONAL_STATUSES = frozenset(
+    {"no_ready_notification", "order_issue"}
+)
+_COMPLETION_REASONS = frozenset(
+    {
+        "complete",
+        "never_processed",
+        "waiting_for_zip",
+        "blocked_by_collision",
+        "failed",
+        "held_for_review",
+        "skipped_disk_space",
+        "ledger_published_tables_missing",
+        "no_publication_marker",
+        "table_missing",
+        "table_replaced_since_publication",
+        "reader_login_failed",
+        "select_denied",
+        "reader_query_failed",
+        "write_not_denied",
+        "row_estimate_mismatch",
+    }
+)
+_COMPLETION_NOTES = frozenset(
+    {
+        "newer_delivery_not_loaded",
+        "delivery_comparison_unavailable",
+        "estimate_unavailable",
+    }
+)
+_COMPLETION_ACTIONS = frozenset(
+    {
+        "supply_zip",
+        "resolve_target_table_collision",
+        "review_ready_message_anomaly",
+        "review_newer_unauthenticated_message",
+        "rerun_batch",
+        "check_reader_access",
+        "investigate_published_tables",
+    }
+)
+_COMPLETION_ESTIMATE_STATES = frozenset({"matched", "mismatch", "unavailable"})
+_COMPLETION_READER_FAILURES = frozenset(
+    {"select_denied", "table_missing", "query_failed"}
+)
+_COMPLETION_READER_LOGINS = frozenset({"ok", "failed", "not_run"})
+
 
 # D-57: a non-spatial layer's geometry, SRID, and extent checks are recorded
 # as this exact literal -- never as passed.
@@ -1574,6 +1625,99 @@ class SuccessEvent(_SafeEvent):
                     if published_at is None
                     else _require_utc_timestamp(published_at)
                 ),
+            }
+        )
+
+    @classmethod
+    def completion_order_checked(
+        cls,
+        *,
+        order_id: str,
+        scan_status: str,
+        completion: str,
+        reason: str,
+        table_count: int,
+        readable_count: int,
+        action: str | None,
+        notes: tuple[str, ...],
+    ) -> "SuccessEvent":
+        """D-185: one check_baseline line per in-scope order.
+
+        A complete order pairs with reason ``complete`` and no action; an
+        incomplete one pairs with a non-complete reason and an action, so the
+        operator is never told an order is incomplete without a next step.
+        """
+
+        completion = _require_closed(completion, _COMPLETION_RESULTS, "completion")
+        reason = _require_closed(reason, _COMPLETION_REASONS, "reason")
+        table_count = _require_count(table_count)
+        readable_count = _require_count(readable_count)
+        if readable_count > table_count:
+            raise ValueError("readable_count cannot exceed table_count")
+        if action is not None:
+            action = _require_closed(action, _COMPLETION_ACTIONS, "action")
+        if completion == "complete":
+            if reason != "complete" or action is not None:
+                raise ValueError("a complete order has reason complete and no action")
+        elif reason == "complete" or action is None:
+            raise ValueError("an incomplete order needs a non-complete reason and an action")
+        if not isinstance(notes, tuple):
+            raise ValueError("notes must be a tuple")
+        checked = [_require_closed(note, _COMPLETION_NOTES, "note") for note in notes]
+        if len(set(checked)) != len(checked):
+            raise ValueError("notes must be unique")
+        return cls(
+            {
+                "event": "completion_order_checked",
+                "order_id": _require_order_id(order_id),
+                "scan_status": _require_closed(
+                    scan_status, _COMPLETION_SCAN_STATUSES, "scan_status"
+                ),
+                "completion": completion,
+                "reason": reason,
+                "table_count": table_count,
+                "readable_count": readable_count,
+                "action": NOT_APPLICABLE if action is None else action,
+                "notes": sorted(checked),
+            }
+        )
+
+    @classmethod
+    def completion_check_finished(
+        cls,
+        *,
+        report_directory: str,
+        result: str,
+        order_count: int,
+        complete_count: int,
+        incomplete_count: int,
+        informational_count: int,
+        untrusted_reference_count: int,
+    ) -> "SuccessEvent":
+        """D-185, D-189: the closing line. The two counts must add up to
+        ``order_count`` and ``result`` is ``complete`` only when there is at
+        least one in-scope order and none is incomplete."""
+
+        order_count = _require_count(order_count)
+        complete_count = _require_count(complete_count)
+        incomplete_count = _require_count(incomplete_count)
+        result = _require_closed(result, _COMPLETION_RESULTS, "result")
+        if complete_count + incomplete_count != order_count:
+            raise ValueError("complete_count plus incomplete_count must equal order_count")
+        expected = "complete" if order_count >= 1 and incomplete_count == 0 else "incomplete"
+        if result != expected:
+            raise ValueError("result disagrees with the order counts")
+        return cls(
+            {
+                "event": "completion_check_finished",
+                "report_directory": _require_report_directory(report_directory),
+                "report_file": "completion.json",
+                "result": result,
+                "order_count": order_count,
+                "complete_count": complete_count,
+                "incomplete_count": incomplete_count,
+                "informational_count": _require_count(informational_count),
+                "untrusted_reference_count": _require_count(untrusted_reference_count),
             }
         )
 
