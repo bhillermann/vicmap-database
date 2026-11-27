@@ -2,6 +2,11 @@
 address = "automations@vegetationlink.com.au"
 folder = "Inbox"
 allowed_senders = ["noreply@datashare.maps.vic.gov.au"]
+# allowed_order_ids and lookback_days are read only by the four v0.1
+# single-order CLIs (read_mailbox, discover_order, stage_order and
+# publish_order), which need exactly one order ID here. run_baseline.py (the
+# inventory and the batch) ignores both (D-99): it scans the whole Inbox and
+# processes every trusted order, so this is not a list of approved orders.
 allowed_order_ids = ["OK0VUZ"]
 lookback_days = 15
 allow_order_id_mismatch = false
@@ -53,9 +58,9 @@ lock_timeout_seconds = 30
 reader_user = "vicmap_reader"
 
 # D-96: expiry_margin_seconds is the safety margin (about one hour) so Phase 9
-# never starts a download the link cannot outlast. D-99: the inventory ignores
-# [mailbox] lookback_days and allowed_order_ids, which stay for the four v0.1
-# CLIs. D-100: reports go to timestamped, git-ignored directories.
+# never starts a download the link cannot outlast. D-99: see the [mailbox]
+# note on allowed_order_ids and lookback_days. D-100: reports go to
+# timestamped, git-ignored directories.
 #
 # D-107: DataShare links are unsigned S3 object URLs with no expiry in them, so
 # a link is estimated to stay live for link_retention_days after the ready
