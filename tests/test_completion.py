@@ -23,7 +23,7 @@ from unittest import mock
 
 import check_baseline
 import run_baseline
-from vicmap_acquire import completion, evidence, report
+from vicmap_acquire import audit, completion, completion_runtime, evidence, publish, report
 from vicmap_acquire.completion import (
     Completion,
     CompletionAction,
@@ -1365,6 +1365,554 @@ class CompletionSourceScanTest(unittest.TestCase):
             for token in ("psycopg", "psycopg2", "sqlalchemy", "asyncpg", "pg8000"):
                 with self.subTest(file=relative, token=token):
                     self.assertNotIn(token, source)
+
+
+_ENVIRON = {"VICMAP_DB_PASSWORD": "loader-pw-canary", "VICMAP_READER_PASSWORD": "reader-pw-canary"}
+
+
+def _audit_table(name="vmadd_address", **overrides):
+    fields = dict(
+        target_table=name,
+        source="publish",
+        live_oid=1001,
+        marker_oid=1001,
+        marker_run_ts="20260930T040000Z",
+        loaded_row_count=4,
+    )
+    fields.update(overrides)
+    return audit.CompletionTableAudit(**fields)
+
+
+def _run_record(**overrides):
+    fields = dict(
+        run_id="20260929T040000000000Z",
+        order_id="AAA111",
+        status="skipped",
+        reason="pub_target_owned_by_other_order",
+        artifact_sha256=None,
+        message_fingerprint=None,
+        run_ts=None,
+        review_ack=(),
+        target_table="vmadd_other",
+        owner_order_id="BBB222",
+        link_age_seconds=None,
+        download_result=None,
+    )
+    fields.update(overrides)
+    return audit.RunOrderRecord(**fields)
+
+
+def _published_record(**overrides):
+    fields = dict(
+        artifact_sha256="d" * 64,
+        message_fingerprint="0123456789abcdef",
+        origin="operator_zip",
+        run_ts="20260928T030000Z",
+        status="published",
+        published_at=datetime(2026, 9, 28, 3, 5, tzinfo=timezone.utc),
+    )
+    fields.update(overrides)
+    return audit.LastPublishedRecord(**fields)
+
+
+def _reader_proof(name="vmadd_address", **overrides):
+    fields = dict(
+        target_table=name,
+        select_ok=True,
+        failure=None,
+        spatial=True,
+        spatial_row_count=3,
+        write_denied=True,
+        reltuples=4,
+    )
+    fields.update(overrides)
+    return publish.ReaderTableProof(**fields)
+
+
+class _CursorStub:
+    """A stand-in cursor; the patched audit functions never touch it."""
+
+
+class ProductionRuntimeTest(unittest.TestCase):
+    """production_completion_runtime with every database function patched and
+    ``psycopg.connect`` made to fail the test if anything reaches it."""
+
+    KEY = (0x4C495648, 4242)
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.config_path = self.root / "vicmap.toml"
+        self.config_path.write_text(_config_text(), encoding="utf-8")
+
+        import psycopg
+
+        connect = mock.patch.object(
+            psycopg, "connect", side_effect=AssertionError("a connection was opened")
+        )
+        connect.start()
+        self.addCleanup(connect.stop)
+
+        self.entered = []
+        self.cursor = _CursorStub()
+
+        @contextlib.contextmanager
+        def fake_read_transaction(policy, password):
+            self.entered.append((policy, password))
+            yield self.cursor
+
+        for target, replacement in (
+            (audit, ("read_transaction", fake_read_transaction)),
+        ):
+            patcher = mock.patch.object(target, *replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _build(self, environ=None, **kwargs):
+        return completion_runtime.production_completion_runtime(
+            self.config_path,
+            _ENVIRON if environ is None else environ,
+            graph_factory=lambda **kw: None,
+            clock=lambda: REFERENCE_TIME,
+            lock_key=self.KEY,
+            **kwargs,
+        )
+
+    def test_each_password_missing_or_empty_is_config_invalid_before_the_config_is_read(self):
+        for variable in ("VICMAP_DB_PASSWORD", "VICMAP_READER_PASSWORD"):
+            for value in (None, ""):
+                environ = dict(_ENVIRON)
+                if value is None:
+                    del environ[variable]
+                else:
+                    environ[variable] = value
+                with self.subTest(variable=variable, value=value):
+                    with mock.patch.object(
+                        completion_runtime,
+                        "load_inventory_config",
+                        side_effect=AssertionError("config read"),
+                    ), mock.patch.object(
+                        completion_runtime.read_mailbox,
+                        "load_database_config",
+                        side_effect=AssertionError("config read"),
+                    ):
+                        with self.assertRaises(AcquisitionFailure) as raised:
+                            self._build(environ)
+                    self.assertEqual("config_invalid", raised.exception.code)
+
+    def test_a_reader_equal_to_the_loader_is_config_invalid(self):
+        self.config_path.write_text(
+            _config_text().replace(
+                'reader_user = "vicmap_reader"', 'reader_user = "vicmap_loader"'
+            ),
+            encoding="utf-8",
+        )
+
+        with self.assertRaises(AcquisitionFailure) as raised:
+            self._build()
+
+        self.assertEqual("config_invalid", raised.exception.code)
+
+    def test_an_unreadable_config_is_a_closed_failure(self):
+        self.config_path.unlink()
+
+        with self.assertRaises(AcquisitionFailure):
+            self._build()
+
+    def test_building_the_runtime_contacts_nothing(self):
+        with mock.patch.object(
+            audit, "read_completion_audit", side_effect=AssertionError("read")
+        ), mock.patch.object(
+            audit, "read_batch_lock_held", side_effect=AssertionError("probe")
+        ), mock.patch.object(
+            publish, "verify_reader_tables", side_effect=AssertionError("proof")
+        ):
+            runtime = self._build()
+
+        self.assertEqual([], self.entered)
+        self.assertEqual(self.root / "reports", runtime.report_root)
+        self.assertEqual(FINGERPRINT_CHARS, runtime.fingerprint_hex_chars)
+
+    def test_lock_held_passes_the_injected_key_in_one_read_transaction(self):
+        runtime = self._build()
+        for answer in (True, False):
+            self.entered.clear()
+            with self.subTest(answer=answer), mock.patch.object(
+                audit, "read_batch_lock_held", return_value=answer
+            ) as probe:
+                self.assertIs(answer, runtime.lock_held())
+            probe.assert_called_once_with(self.cursor, key=self.KEY)
+            (policy, password), = self.entered
+            self.assertEqual("loader-pw-canary", password)
+            self.assertEqual("vicmap", policy.publish_schema)
+            self.assertEqual("vicmap_loader", policy.user)
+
+    def test_the_default_key_is_the_production_key(self):
+        runtime = completion_runtime.production_completion_runtime(
+            self.config_path,
+            _ENVIRON,
+            graph_factory=lambda **kw: None,
+            clock=lambda: REFERENCE_TIME,
+        )
+        with mock.patch.object(audit, "read_batch_lock_held", return_value=False) as probe:
+            runtime.lock_held()
+        probe.assert_called_once_with(self.cursor, key=audit.BATCH_LOCK_KEY)
+
+    def test_read_orders_maps_every_field(self):
+        records = (
+            audit.CompletionOrderAudit(
+                order_id="AAA111",
+                tables=(
+                    _audit_table("vmadd_address"),
+                    _audit_table(
+                        "vmadd_other",
+                        source="adoption",
+                        live_oid=2002,
+                        marker_oid=None,
+                        marker_run_ts=None,
+                        loaded_row_count=None,
+                    ),
+                ),
+                last_run=_run_record(),
+                last_published=_published_record(),
+            ),
+            audit.CompletionOrderAudit(
+                order_id="BBB222", tables=(), last_run=None, last_published=None
+            ),
+        )
+        runtime = self._build()
+
+        with mock.patch.object(
+            audit, "read_completion_audit", return_value=records
+        ) as read:
+            ledgers = runtime.read_orders(("AAA111", "BBB222"))
+
+        read.assert_called_once_with(
+            self.cursor, order_ids=("AAA111", "BBB222"), publish_schema="vicmap"
+        )
+        self.assertEqual(1, len(self.entered))
+        self.assertEqual(
+            (
+                OrderLedger(
+                    order_id="AAA111",
+                    tables=(
+                        TableLedger(
+                            target_table="vmadd_address",
+                            source="publish",
+                            live_oid=1001,
+                            marker_oid=1001,
+                            marker_run_ts="20260930T040000Z",
+                            loaded_row_count=4,
+                        ),
+                        TableLedger(
+                            target_table="vmadd_other",
+                            source="adoption",
+                            live_oid=2002,
+                            marker_oid=None,
+                            marker_run_ts=None,
+                            loaded_row_count=None,
+                        ),
+                    ),
+                    last_run=RunSummary(
+                        run_id="20260929T040000000000Z",
+                        status="skipped",
+                        reason="pub_target_owned_by_other_order",
+                        target_table="vmadd_other",
+                        owner_order_id="BBB222",
+                    ),
+                    last_published=LastDelivery(
+                        run_ts="20260928T030000Z",
+                        origin="operator_zip",
+                        message_fingerprint="0123456789abcdef",
+                    ),
+                ),
+                OrderLedger(
+                    order_id="BBB222", tables=(), last_run=None, last_published=None
+                ),
+            ),
+            ledgers,
+        )
+
+    def test_prove_tables_maps_every_field_and_passes_the_reader_credentials(self):
+        proofs = (
+            _reader_proof("vmadd_address"),
+            _reader_proof(
+                "vmadd_other",
+                select_ok=False,
+                failure="select_denied",
+                spatial=False,
+                spatial_row_count=None,
+                write_denied=None,
+                reltuples=-1,
+            ),
+        )
+        runtime = self._build()
+
+        with mock.patch.object(
+            publish, "verify_reader_tables", return_value=proofs
+        ) as verify:
+            outcome = runtime.prove_tables(("vmadd_address", "vmadd_other"))
+
+        (policy,), kwargs = verify.call_args
+        self.assertEqual("vicmap_reader", policy.reader_user)
+        self.assertEqual("vicmap_loader", policy.user)
+        self.assertEqual(
+            {"reader_password": "reader-pw-canary", "tables": ("vmadd_address", "vmadd_other")},
+            kwargs,
+        )
+        self.assertEqual(ReaderLogin.OK, outcome.login)
+        self.assertEqual(
+            (
+                TableReadProof("vmadd_address", True, None, True, 3, True, 4),
+                TableReadProof(
+                    "vmadd_other", False, "select_denied", False, None, None, -1
+                ),
+            ),
+            outcome.proofs,
+        )
+        self.assertEqual([], self.entered)
+
+    def test_a_failed_reader_login_is_data_not_a_failure(self):
+        runtime = self._build()
+
+        with mock.patch.object(
+            publish, "verify_reader_tables", side_effect=publish.ReaderRoleUnavailable()
+        ):
+            outcome = runtime.prove_tables(("vmadd_address",))
+
+        self.assertEqual(ReaderOutcome(ReaderLogin.FAILED, ()), outcome)
+
+    def test_a_reader_verification_failure_is_a_closed_completion_failure(self):
+        runtime = self._build()
+
+        with mock.patch.object(
+            publish, "verify_reader_tables", side_effect=publish.ReaderVerificationFailed()
+        ):
+            with self.assertRaises(completion.CompletionFailure) as raised:
+                runtime.prove_tables(("vmadd_address",))
+
+        self.assertEqual("reader_verification_failed", raised.exception.code)
+
+    def test_an_audit_failure_from_any_seam_keeps_its_closed_code(self):
+        runtime = self._build()
+        for error in (audit.ConnectionFailed(), audit.ReadFailed()):
+            with self.subTest(error=error.code, seam="lock_held"):
+                with mock.patch.object(
+                    audit, "read_batch_lock_held", side_effect=error
+                ):
+                    with self.assertRaises(completion.CompletionFailure) as raised:
+                        runtime.lock_held()
+                self.assertEqual(error.code, raised.exception.code)
+                self.assertEqual(error.code, str(raised.exception))
+            with self.subTest(error=error.code, seam="read_orders"):
+                with mock.patch.object(
+                    audit, "read_completion_audit", side_effect=error
+                ):
+                    with self.assertRaises(completion.CompletionFailure) as raised:
+                        runtime.read_orders(("AAA111",))
+                self.assertEqual(error.code, raised.exception.code)
+                self.assertIsNone(raised.exception.__cause__)
+
+    def test_a_connection_failure_on_entering_the_transaction_keeps_its_code(self):
+        runtime = self._build()
+
+        @contextlib.contextmanager
+        def failing(policy, password):
+            raise audit.ConnectionFailed()
+            yield  # pragma: no cover
+
+        with mock.patch.object(audit, "read_transaction", failing):
+            for seam in (runtime.lock_held, lambda: runtime.read_orders(("AAA111",))):
+                with self.assertRaises(completion.CompletionFailure) as raised:
+                    seam()
+                self.assertEqual("db_connection_failed", raised.exception.code)
+
+
+class CheckBaselineDefaultWiringTest(_CliCase):
+    """check_baseline.main with no runtime_factory reaches the production
+    runtime, and its database failures end as closed lines."""
+
+    def setUp(self):
+        super().setUp()
+
+        @contextlib.contextmanager
+        def fake_read_transaction(policy, password):
+            yield object()
+
+        patcher = mock.patch.object(audit, "read_transaction", fake_read_transaction)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _default_main(self, environ=None):
+        graph = _FakeGraph(_aaa111_inbox())
+        self.graph = graph
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = check_baseline.main(
+                ["--config", str(self.config_path)],
+                environ=_ENVIRON if environ is None else environ,
+                graph_factory=graph.factory,
+                clock=lambda: REFERENCE_TIME,
+            )
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def _ledger_records(self):
+        return (
+            audit.CompletionOrderAudit(
+                order_id="AAA111",
+                tables=(_audit_table(),),
+                last_run=None,
+                last_published=_published_record(),
+            ),
+        )
+
+    def test_the_default_factory_is_the_production_runtime_called_once(self):
+        seams = _Seams([_ledger()], [_proof()])
+        graph = _FakeGraph(_aaa111_inbox())
+        clock = lambda: REFERENCE_TIME  # noqa: E731
+        environ = dict(_ENVIRON)
+
+        with mock.patch.object(
+            completion_runtime,
+            "production_completion_runtime",
+            side_effect=seams.factory(),
+        ) as production:
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = check_baseline.main(
+                    ["--config", str(self.config_path)],
+                    environ=environ,
+                    graph_factory=graph.factory,
+                    clock=clock,
+                )
+
+        self.assertEqual(0, code)
+        production.assert_called_once_with(
+            self.config_path, environ, graph_factory=graph.factory, clock=clock
+        )
+
+    def test_a_missing_password_is_one_config_invalid_line(self):
+        code, stdout, stderr = self._default_main(environ={"VICMAP_DB_PASSWORD": "x"})
+
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        (line,) = _lines(stderr)
+        self.assertEqual("config_invalid", line["reason"])
+        self.assertEqual(0, self.graph.factory_calls)
+
+    def test_a_read_failure_is_one_db_audit_read_failed_line_and_no_report(self):
+        with mock.patch.object(audit, "read_batch_lock_held", return_value=False), \
+                mock.patch.object(
+                    audit, "read_completion_audit", side_effect=audit.ReadFailed()
+                ):
+            code, stdout, stderr = self._default_main()
+
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        (line,) = _lines(stderr)
+        self.assertEqual("failure", line["event"])
+        self.assertEqual("db_audit_read_failed", line["reason"])
+        self.assertEqual([], self._report_directories())
+        for secret in ("loader-pw-canary", "reader-pw-canary"):
+            self.assertNotIn(secret, stderr)
+
+    def test_a_connection_failure_on_the_first_probe_runs_no_scan(self):
+        with mock.patch.object(
+            audit, "read_batch_lock_held", side_effect=audit.ConnectionFailed()
+        ):
+            code, stdout, stderr = self._default_main()
+
+        self.assertEqual(1, code)
+        (line,) = _lines(stderr)
+        self.assertEqual("db_connection_failed", line["reason"])
+        self.assertEqual(0, self.graph.factory_calls)
+        self.assertEqual([], self._report_directories())
+
+    def test_a_reader_login_failure_reports_every_published_order(self):
+        with mock.patch.object(audit, "read_batch_lock_held", return_value=False), \
+                mock.patch.object(
+                    audit, "read_completion_audit", return_value=self._ledger_records()
+                ), mock.patch.object(
+                    publish,
+                    "verify_reader_tables",
+                    side_effect=publish.ReaderRoleUnavailable(),
+                ):
+            code, stdout, stderr = self._default_main()
+
+        self.assertEqual((1, ""), (code, stderr))
+        order_line, finished_line = _lines(stdout)
+        self.assertEqual("incomplete", order_line["completion"])
+        self.assertEqual("reader_login_failed", order_line["reason"])
+        self.assertEqual("check_reader_access", order_line["action"])
+        self.assertEqual("incomplete", finished_line["result"])
+        self.assertEqual("failed", self._completion_json()["orders"][0]["reader_login"])
+
+    def test_a_published_readable_order_is_complete_by_default(self):
+        with mock.patch.object(audit, "read_batch_lock_held", return_value=False), \
+                mock.patch.object(
+                    audit, "read_completion_audit", return_value=self._ledger_records()
+                ), mock.patch.object(
+                    publish, "verify_reader_tables", return_value=(_reader_proof(),)
+                ):
+            code, stdout, stderr = self._default_main()
+
+        self.assertEqual((0, ""), (code, stderr))
+        order_line, _ = _lines(stdout)
+        self.assertEqual("complete", order_line["completion"])
+
+    def test_help_reads_no_config_and_opens_no_connection(self):
+        with mock.patch.object(
+            completion_runtime,
+            "production_completion_runtime",
+            side_effect=AssertionError("runtime built"),
+        ):
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                with self.assertRaises(SystemExit) as raised:
+                    check_baseline.main(["--help"], environ={})
+        self.assertEqual(0, raised.exception.code)
+        self.assertIn("--config", out.getvalue())
+
+
+class CompletionRuntimeSourceScanTest(unittest.TestCase):
+    FORBIDDEN = (
+        "write_transaction",
+        "record_",
+        "INSERT",
+        "UPDATE",
+        "DELETE",
+        "acquire_run_lock",
+        "acquire_batch_lock",
+        "open(",
+    )
+    PATH = REPO_ROOT / "vicmap_acquire" / "completion_runtime.py"
+
+    def test_there_is_no_write_path_or_lock_acquisition(self):
+        source = self.PATH.read_text(encoding="utf-8")
+        for forbidden in self.FORBIDDEN:
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, source)
+        self.assertIsNone(re.search(r"(?<![A-Za-z0-9_])print\(", source))
+
+    def test_it_never_builds_the_batch_runtime_or_takes_its_locks(self):
+        import ast
+
+        names = set()
+        for node in ast.walk(ast.parse(self.PATH.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Name):
+                names.add(node.id)
+            elif isinstance(node, ast.Attribute):
+                names.add(node.attr)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                names.update(alias.name.split(".")[-1] for alias in node.names)
+        for forbidden in ("production_runtime", "_RunLocks", "batch", "BatchLockSession"):
+            with self.subTest(forbidden=forbidden):
+                self.assertNotIn(forbidden, names)
+
+    def test_no_driver_name_appears(self):
+        source = self.PATH.read_text(encoding="utf-8")
+        for token in ("psycopg", "psycopg2", "sqlalchemy", "asyncpg", "pg8000"):
+            with self.subTest(token=token):
+                self.assertNotIn(token, source)
 
 
 if __name__ == "__main__":
