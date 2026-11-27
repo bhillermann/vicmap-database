@@ -3016,5 +3016,182 @@ class LiveReadTransactionTest(_LiveAdoptionMixin, unittest.TestCase):
         self.assertEqual("db_audit_record_failed", str(raised.exception))
 
 
+class _CompletionScriptCursor:
+    """Answers the statements read_completion_audit and read_batch_lock_held
+    issue, from scripted per-order and per-table rows, and records each
+    rendered statement with its parameters."""
+
+    def __init__(self, *, owned=None, live=None, markers=None, lock_row=(False,)):
+        self.owned = owned or {}
+        self.live = live or {}
+        self.markers = markers or {}
+        self.lock_row = lock_row
+        self.statements: list[str] = []
+        self.params: list = []
+        self._rows: list = []
+
+    def execute(self, query, params=None):
+        text = query if isinstance(query, str) else query.as_string(None)
+        self.statements.append(text)
+        self.params.append(params)
+        if "pg_locks" in text:
+            self._rows = [] if self.lock_row is None else [self.lock_row]
+        elif "FROM pg_class" in text:
+            oid = self.live.get(params[1])
+            self._rows = [] if oid is None else [(oid,)]
+        elif "staging_validation" in text:
+            row = self.markers.get(params[0])
+            self._rows = [] if row is None else [row]
+        elif text.startswith("SELECT target_table, source"):
+            self._rows = list(self.owned.get(params[0], ()))
+        elif "run_orders" in text or "outcomes" in text:
+            self._rows = []
+        else:
+            raise AssertionError(text)
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+class CompletionAuditStatementTest(unittest.TestCase):
+    """No database: what read_completion_audit and read_batch_lock_held ask
+    for and refuse."""
+
+    def _cursor(self):
+        return _CompletionScriptCursor(
+            owned={
+                "BBB222": (("b_two", "publish"), ("b_one", "adoption")),
+                "AAA111": (("a_only", "publish"),),
+            },
+            live={"a_only": 501, "b_two": 502},
+            markers={"a_only": ("20000101T000000Z", 501, 4), "b_two": ("r2", 999, None)},
+        )
+
+    def test_it_returns_sorted_orders_and_tables_with_the_marker_facts(self):
+        cursor = self._cursor()
+
+        snapshot = audit.read_completion_audit(
+            cursor, order_ids=("BBB222", "AAA111", "AAA111"), publish_schema="vicmap"
+        )
+
+        self.assertEqual(("AAA111", "BBB222"), tuple(o.order_id for o in snapshot))
+        a, b = snapshot
+        self.assertEqual(
+            (audit.CompletionTableAudit("a_only", "publish", 501, 501,
+                                        "20000101T000000Z", 4),),
+            a.tables,
+        )
+        self.assertEqual(("b_one", "b_two"), tuple(t.target_table for t in b.tables))
+        no_marker, replaced = b.tables
+        self.assertEqual(
+            audit.CompletionTableAudit("b_one", "adoption", None, None, None, None),
+            no_marker,
+        )
+        # A marker with no validation row, on a replaced table: both OIDs.
+        self.assertEqual(
+            audit.CompletionTableAudit("b_two", "publish", 502, 999, "r2", None),
+            replaced,
+        )
+        self.assertIsNone(a.last_run)
+        self.assertIsNone(a.last_published)
+
+    def test_it_is_select_only_and_never_counts_rows(self):
+        cursor = self._cursor()
+
+        audit.read_completion_audit(
+            cursor, order_ids=("AAA111", "BBB222"), publish_schema="vicmap"
+        )
+
+        self.assertTrue(cursor.statements)
+        for text in cursor.statements:
+            lowered = text.lower()
+            self.assertNotIn("count(", lowered)
+            for verb in ("insert", "update", "delete", "create", "drop", "lock"):
+                self.assertNotRegex(lowered, rf"\b{verb}\b", text)
+            self.assertTrue(lowered.lstrip().startswith(("select", "with")), text)
+
+    def test_the_marker_read_orders_newest_first_and_joins_on_the_full_key(self):
+        cursor = self._cursor()
+        audit.read_completion_audit(cursor, order_ids=("AAA111",), publish_schema="vicmap")
+        marker = next(t for t in cursor.statements if "staging_validation" in t)
+        self.assertIn("ORDER BY p.published_at DESC, p.recorded_at DESC, p.run_ts DESC", marker)
+        self.assertIn("LIMIT 1", marker)
+        for column in ("run_ts", "manifest_digest", "target_table"):
+            self.assertIn(f"v.{column} = p.{column}", marker)
+
+    def test_an_empty_order_list_issues_no_statement(self):
+        cursor = self._cursor()
+        self.assertEqual(
+            (), audit.read_completion_audit(cursor, order_ids=(), publish_schema="vicmap")
+        )
+        self.assertEqual([], cursor.statements)
+
+    def test_an_order_with_no_ownership_row_has_no_tables(self):
+        cursor = self._cursor()
+        (only,) = audit.read_completion_audit(
+            cursor, order_ids=("CCC333",), publish_schema="vicmap"
+        )
+        self.assertEqual((), only.tables)
+
+    def test_bad_input_raises_before_any_statement(self):
+        cases = (
+            (["AAA111"], "vicmap"),
+            (None, "vicmap"),
+            ("AAA111", "vicmap"),
+            (("bad id",), "vicmap"),
+            (("AAA111", "A-1"), "vicmap"),
+            (("AAA111", ""), "vicmap"),
+            (("AAA111",), "Bad-Schema"),
+            (("AAA111",), "vicmap; drop"),
+            (("AAA111",), ""),
+        )
+        for order_ids, schema in cases:
+            with self.subTest(order_ids=order_ids, schema=schema):
+                cursor = self._cursor()
+                with self.assertRaises(ValueError):
+                    audit.read_completion_audit(
+                        cursor, order_ids=order_ids, publish_schema=schema
+                    )
+                self.assertEqual([], cursor.statements)
+
+    def test_the_lock_probe_is_one_pidless_statement_with_two_integer_binds(self):
+        for row, expected in (((True,), True), ((False,), False), (None, False),
+                              ((1,), False), ((None,), False)):
+            with self.subTest(row=row):
+                cursor = _CompletionScriptCursor(lock_row=row)
+                self.assertIs(
+                    expected,
+                    audit.read_batch_lock_held(cursor, key=(0x4C495645, 77)),
+                )
+                self.assertEqual(1, len(cursor.statements))
+                text = cursor.statements[0]
+                self.assertIn("pg_locks", text)
+                self.assertIn("locktype = 'advisory'", text)
+                self.assertNotIn("pg_backend_pid", text)
+                self.assertNotIn("pid =", text)
+                self.assertNotIn("pg_try_advisory", text)
+                self.assertEqual([(0x4C495645, 77)], cursor.params)
+
+    def test_the_probe_defaults_to_the_batch_key_and_validates_keys(self):
+        cursor = _CompletionScriptCursor()
+        audit.read_batch_lock_held(cursor)
+        self.assertEqual([audit.BATCH_LOCK_KEY], cursor.params)
+        for key in (
+            [1, 2], (1,), (1, 2, 3), (True, 2), (1, 2**31), (-(2**31) - 1, 0),
+            (1.0, 2), ("1", 2), None,
+        ):
+            with self.subTest(key=key):
+                cursor = _CompletionScriptCursor()
+                with self.assertRaises(ValueError):
+                    audit.read_batch_lock_held(cursor, key=key)
+                self.assertEqual([], cursor.statements)
+
+    def test_the_visible_probe_text_has_no_pid_filter(self):
+        self.assertNotIn("pg_backend_pid", audit._LOCK_VISIBLE_SQL)
+
+
 if __name__ == "__main__":
     unittest.main()

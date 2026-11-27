@@ -1405,6 +1405,15 @@ _LOCK_HELD_SQL = (
 )
 
 
+# The check's probe: the same view without the holder's pid filter, so it sees
+# a lock held by any session.
+_LOCK_VISIBLE_SQL = (
+    "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
+    "AND classid = %s::integer::oid "
+    "AND objid = %s::integer::oid AND objsubid = 2 AND granted)"
+)
+
+
 class BatchLockHeld(AuditFailure):
     """Another session holds the batch lock: another run is in progress."""
 
@@ -1520,6 +1529,19 @@ def acquire_batch_lock(
             connection.close()
         raise BatchLockHeld()
     return BatchLockSession(connection, (classid, objid))
+
+
+def read_batch_lock_held(cursor, *, key=BATCH_LOCK_KEY) -> bool:
+    """Whether any session holds the advisory lock ``key`` (D-190).
+
+    A passive read of ``pg_locks``, which is not MVCC, so it may share a
+    read-only snapshot; it never takes, releases or waits for a lock. Read
+    only."""
+
+    classid, objid = _require_lock_key(key)
+    cursor.execute(_LOCK_VISIBLE_SQL, (classid, objid))
+    row = cursor.fetchone()
+    return row is not None and row[0] is True
 
 
 _UNOWNED_SQL = (

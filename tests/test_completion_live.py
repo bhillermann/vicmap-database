@@ -18,6 +18,7 @@ fail -- without psycopg or either DSN. Isolation rules:
 from __future__ import annotations
 
 import os
+import time
 import unittest
 from datetime import datetime, timezone
 
@@ -309,17 +310,18 @@ class _LiveCompletionMixin:
         )
 
     def _mark(self, cursor, table, oid, *, run_ts=_RUN_TS, digest=_DIGEST,
-              published_at=None):
+              published_at=None, recorded_at=None):
         cursor.execute(
             "INSERT INTO vicmap_audit.publication (run_ts, manifest_digest, "
-            "target_table, table_oid, server_version, published_at) "
-            "VALUES (%s, %s, %s, %s, 'livetest', %s)",
+            "target_table, table_oid, server_version, published_at, recorded_at) "
+            "VALUES (%s, %s, %s, %s, 'livetest', %s, COALESCE(%s, now()))",
             (
                 run_ts,
                 digest,
                 _require_livetest_target(table),
                 oid,
                 published_at or datetime(2000, 1, 1, tzinfo=timezone.utc),
+                recorded_at,
             ),
         )
 
@@ -338,6 +340,27 @@ class _LiveCompletionMixin:
         cursor.execute("SET ROLE vicmap_loader")
         cursor.execute("SET TIME ZONE 'Australia/Melbourne'")
         cursor.execute("SET transaction_read_only = on")
+
+    def _transaction_with_tables(self, tag, count):
+        """A provisioned, rolled-back transaction holding a schema and ``count``
+        small tables created inside it (nothing is committed). Returns
+        (cursor, schema, names, oids); the cursor is still the superuser."""
+
+        from psycopg import sql
+
+        pid = os.getpid()
+        schema = f"livetest_caud_{tag}_{pid}"
+        connection, cursor = self._provisioned_transaction()
+        cursor.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        names, oids = [], []
+        for index in range(count):
+            name = f"livetest_c{tag}{index}_{pid}"
+            cursor.execute(
+                sql.SQL("CREATE TABLE {} (gid bigint)").format(sql.Identifier(schema, name))
+            )
+            names.append(name)
+            oids.append(self._table_oid(cursor, schema, name))
+        return cursor, schema, names, oids
 
     def _table_oid(self, cursor, schema, table):
         cursor.execute("SELECT %s::regclass::oid", (f"{schema}.{table}",))
@@ -528,6 +551,336 @@ class ReaderTablesPrivilegeOracleTest(_LiveCompletionMixin, unittest.TestCase):
             seen_writable += can_insert
             self.assertIs(not can_insert, proof.write_denied, proof.target_table)
         self.assertEqual((1, 1, 1), (seen_denied, seen_missing, seen_writable))
+
+
+class CompletionAuditLiveTest(_LiveCompletionMixin, unittest.TestCase):
+    """read_completion_audit as the loader, in a read-only rolled-back
+    transaction over tables created inside that transaction."""
+
+    def _snapshot(self, cursor, schema, orders):
+        self._read_only_as_loader(cursor)
+        return audit.read_completion_audit(cursor, order_ids=orders, publish_schema=schema)
+
+    def test_orders_and_tables_are_sorted(self):
+        self._require_live()
+        cursor, schema, names, oids = self._transaction_with_tables("s", 3)
+        for order in ("LIV211", "LIV212"):
+            self._require_order_absent(cursor, order)
+            audit.record_order(cursor, order_id=order)
+        # Claimed out of order: the second order's tables first, reversed.
+        self._own(cursor, names[2], "LIV212")
+        self._own(cursor, names[1], "LIV212")
+        self._own(cursor, names[0], "LIV211")
+
+        snapshot = self._snapshot(cursor, schema, ("LIV212", "LIV211"))
+
+        self.assertEqual(("LIV211", "LIV212"), tuple(o.order_id for o in snapshot))
+        self.assertEqual((names[0],), tuple(t.target_table for t in snapshot[0].tables))
+        self.assertEqual(
+            tuple(sorted((names[1], names[2]))),
+            tuple(t.target_table for t in snapshot[1].tables),
+        )
+
+    def test_a_table_without_a_marker_reports_only_its_live_oid(self):
+        self._require_live()
+        cursor, schema, names, oids = self._transaction_with_tables("n", 1)
+        self._require_order_absent(cursor, "LIV221")
+        audit.record_order(cursor, order_id="LIV221")
+        self._own(cursor, names[0], "LIV221")
+
+        (order,) = self._snapshot(cursor, schema, ("LIV221",))
+
+        self.assertEqual(
+            (audit.CompletionTableAudit(names[0], "publish", oids[0], None, None, None),),
+            order.tables,
+        )
+
+    def test_the_newest_marker_decides_the_oid_run_and_count(self):
+        self._require_live()
+        cursor, schema, names, oids = self._transaction_with_tables("m", 3)
+        for order in ("LIV231", "LIV232", "LIV233"):
+            self._require_order_absent(cursor, order)
+            audit.record_order(cursor, order_id=order)
+        older = datetime(2000, 1, 1, tzinfo=timezone.utc)
+        newer = datetime(2000, 2, 1, tzinfo=timezone.utc)
+        # Republished: the newer marker by published_at wins, though its run_ts
+        # sorts lower.
+        self._own(cursor, names[0], "LIV231")
+        self._mark(cursor, names[0], 1, run_ts="20000301T000000Z", published_at=older)
+        self._validated(cursor, names[0], 3, run_ts="20000301T000000Z")
+        self._mark(cursor, names[0], oids[0], run_ts="20000101T000000Z", published_at=newer)
+        self._validated(cursor, names[0], 9, run_ts="20000101T000000Z")
+        # Same published_at: the later recorded_at wins over a larger run_ts.
+        self._own(cursor, names[1], "LIV232")
+        self._mark(cursor, names[1], 1, run_ts="20000302T000000Z", published_at=older,
+                   recorded_at=datetime(2000, 1, 2, tzinfo=timezone.utc))
+        self._validated(cursor, names[1], 5, run_ts="20000302T000000Z")
+        self._mark(cursor, names[1], oids[1], run_ts="20000102T000000Z", published_at=older,
+                   recorded_at=datetime(2000, 1, 3, tzinfo=timezone.utc))
+        self._validated(cursor, names[1], 6, run_ts="20000102T000000Z")
+        # Same published_at and recorded_at: the larger run_ts wins.
+        self._own(cursor, names[2], "LIV233")
+        self._mark(cursor, names[2], 1, run_ts="20000103T000000Z", published_at=older,
+                   recorded_at=older)
+        self._validated(cursor, names[2], 7, run_ts="20000103T000000Z")
+        self._mark(cursor, names[2], oids[2], run_ts="20000104T000000Z", published_at=older,
+                   recorded_at=older)
+        self._validated(cursor, names[2], 8, run_ts="20000104T000000Z")
+
+        first, second, third = self._snapshot(
+            cursor, schema, ("LIV231", "LIV232", "LIV233")
+        )
+
+        (a,), (b,), (c,) = first.tables, second.tables, third.tables
+        self.assertEqual((oids[0], "20000101T000000Z", 9),
+                         (a.marker_oid, a.marker_run_ts, a.loaded_row_count))
+        self.assertEqual((oids[1], "20000102T000000Z", 6),
+                         (b.marker_oid, b.marker_run_ts, b.loaded_row_count))
+        self.assertEqual((oids[2], "20000104T000000Z", 8),
+                         (c.marker_oid, c.marker_run_ts, c.loaded_row_count))
+
+    def test_an_adoption_only_table_has_no_marker(self):
+        self._require_live()
+        cursor, schema, names, oids = self._transaction_with_tables("a", 1)
+        self._require_order_absent(cursor, "LIV241")
+        audit.record_order(cursor, order_id="LIV241")
+        self._own(cursor, names[0], "LIV241", source="adoption")
+
+        (order,) = self._snapshot(cursor, schema, ("LIV241",))
+
+        (table,) = order.tables
+        self.assertEqual("adoption", table.source)
+        self.assertEqual(oids[0], table.live_oid)
+        self.assertIsNone(table.marker_oid)
+        self.assertIsNone(table.marker_run_ts)
+        self.assertIsNone(table.loaded_row_count)
+
+    def test_a_marker_without_a_validation_row_has_no_loaded_count(self):
+        self._require_live()
+        cursor, schema, names, oids = self._transaction_with_tables("v", 1)
+        self._require_order_absent(cursor, "LIV251")
+        audit.record_order(cursor, order_id="LIV251")
+        self._own(cursor, names[0], "LIV251")
+        self._mark(cursor, names[0], oids[0])
+        # A validation row for the same table but another run is not its count.
+        self._validated(cursor, names[0], 99, run_ts="20000909T000000Z")
+
+        (order,) = self._snapshot(cursor, schema, ("LIV251",))
+
+        (table,) = order.tables
+        self.assertEqual(oids[0], table.marker_oid)
+        self.assertIsNone(table.loaded_row_count)
+
+    def test_a_dropped_table_has_no_live_oid_and_a_replaced_one_reports_both(self):
+        from psycopg import sql
+
+        self._require_live()
+        cursor, schema, names, oids = self._transaction_with_tables("d", 2)
+        self._require_order_absent(cursor, "LIV261")
+        audit.record_order(cursor, order_id="LIV261")
+        for name, oid in ((names[0], oids[0]), (names[1], oids[0])):
+            self._own(cursor, name, "LIV261")
+            self._mark(cursor, name, oid)
+        cursor.execute(sql.SQL("DROP TABLE {}").format(sql.Identifier(schema, names[0])))
+        # names[1] still exists but carries a different OID than its marker.
+
+        (order,) = self._snapshot(cursor, schema, ("LIV261",))
+
+        by_name = {t.target_table: t for t in order.tables}
+        self.assertIsNone(by_name[names[0]].live_oid)
+        self.assertEqual(oids[0], by_name[names[0]].marker_oid)
+        self.assertEqual(oids[1], by_name[names[1]].live_oid)
+        self.assertEqual(oids[0], by_name[names[1]].marker_oid)
+        self.assertNotEqual(by_name[names[1]].live_oid, by_name[names[1]].marker_oid)
+
+    def test_the_last_run_and_the_last_published_delivery_are_returned(self):
+        self._require_live()
+        cursor, schema, names, oids = self._transaction_with_tables("l", 1)
+        order = "LIV271"
+        self._require_order_absent(cursor, order)
+        pid = os.getpid()
+        digest = f"{pid:064x}"
+        fingerprint = f"{pid:016x}"
+        older_run = f"20000101T000000{pid % 1000000:06d}Z"
+        newer_run = f"20000102T000000{pid % 1000000:06d}Z"
+        audit.record_order(cursor, order_id=order)
+        audit.record_artifact(
+            cursor,
+            artifact_sha256=digest,
+            order_id=order,
+            byte_count=1,
+            origin="operator_zip",
+            message_fingerprint=fingerprint,
+        )
+        audit.record_outcome(
+            cursor, order_id=order, artifact_sha256=digest, run_ts=_RUN_TS,
+            status="published", reason=None,
+        )
+        for run_id, status, reason in (
+            (older_run, "failed", "download_expired_or_missing"),
+            (newer_run, "published", None),
+        ):
+            audit.record_run_order(
+                cursor,
+                audit.RunOrderRecord(
+                    run_id=run_id, order_id=order, status=status, reason=reason,
+                    artifact_sha256=None, message_fingerprint=None, run_ts=None,
+                    review_ack=(), target_table=None, owner_order_id=None,
+                    link_age_seconds=None, download_result=None,
+                ),
+            )
+        self._own(cursor, names[0], order)
+        self._mark(cursor, names[0], oids[0])
+
+        (snapshot,) = self._snapshot(cursor, schema, (order,))
+
+        self.assertEqual(newer_run, snapshot.last_run.run_id)
+        self.assertEqual("published", snapshot.last_run.status)
+        self.assertEqual(
+            (digest, fingerprint, _RUN_TS, "published"),
+            (snapshot.last_published.artifact_sha256,
+             snapshot.last_published.message_fingerprint,
+             snapshot.last_published.run_ts,
+             snapshot.last_published.status),
+        )
+
+    def test_an_order_with_no_ownership_row_has_no_tables_and_no_orders_gives_none(self):
+        self._require_live()
+        cursor, schema, _, _ = self._transaction_with_tables("e", 0)
+        self._require_order_absent(cursor, "LIV281")
+
+        self._read_only_as_loader(cursor)
+        (order,) = audit.read_completion_audit(
+            cursor, order_ids=("LIV281",), publish_schema=schema
+        )
+        self.assertEqual((), order.tables)
+        self.assertIsNone(order.last_run)
+        self.assertIsNone(order.last_published)
+        self.assertEqual(
+            (), audit.read_completion_audit(cursor, order_ids=(), publish_schema=schema)
+        )
+
+
+class _CountingCursor:
+    """Delegates to a real cursor and records each statement's text."""
+
+    def __init__(self, cursor):
+        self._cursor = cursor
+        self.statements = []
+
+    def execute(self, query, params=None):
+        self.statements.append(query if isinstance(query, str) else query.as_string(None))
+        return self._cursor.execute(query, params)
+
+    def fetchone(self):
+        return self._cursor.fetchone()
+
+    def fetchall(self):
+        return self._cursor.fetchall()
+
+
+class CompletionAuditCountOracleTest(_LiveCompletionMixin, unittest.TestCase):
+    """The seeded loaded count equals a superuser's exact count of the fixture,
+    and the audit read returns it without issuing any counting statement."""
+
+    def test_the_loaded_count_is_the_exact_count_and_nothing_is_counted(self):
+        from psycopg import sql
+
+        self._require_live()
+        pid = os.getpid()
+        order = "LIV291"
+        schema = f"livetest_cpub_cnt_{pid}"
+        role = f"livetest_crdr_cnt_{pid}"
+        table = f"livetest_ccnt_{pid}"
+        setup = self._open_superuser(autocommit=True)
+        self._register_fixture_cleanup(setup, schemas=(schema,), roles=(role,))
+        with setup.cursor() as cursor:
+            self._create_publish_schema(cursor, schema, role)
+            self._create_point_table(
+                cursor, schema, table, gist_index=f"livetest_ccnt_gix_{pid}",
+                points=self._VICTORIA_POINTS + (self._OUTSIDE_POINT,),
+            )
+            cursor.execute(
+                sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(schema, table))
+            )
+            exact = cursor.fetchone()[0]
+
+        connection, cursor = self._provisioned_transaction()
+        self._require_order_absent(cursor, order)
+        oid = self._table_oid(cursor, schema, table)
+        audit.record_order(cursor, order_id=order)
+        self._own(cursor, table, order)
+        self._mark(cursor, table, oid)
+        self._validated(cursor, table, exact)
+        self._read_only_as_loader(cursor)
+        recording = _CountingCursor(cursor)
+
+        (snapshot,) = audit.read_completion_audit(
+            recording, order_ids=(order,), publish_schema=schema
+        )
+
+        self.assertEqual(4, exact)
+        self.assertEqual(exact, snapshot.tables[0].loaded_row_count)
+        self.assertTrue(recording.statements)
+        for text in recording.statements:
+            self.assertNotIn("count(", text.lower())
+
+
+class BatchLockProbeLiveTest(_LiveCompletionMixin, unittest.TestCase):
+    """read_batch_lock_held sees a lock another session holds, without taking
+    it. The key is pid-derived and never the production key."""
+
+    _RELEASE_DEADLINE_SECONDS = 10.0
+
+    def _policy_and_password(self):
+        from psycopg.conninfo import conninfo_to_dict
+
+        self._require_live()
+        info = conninfo_to_dict(os.environ[self._DSN_ENV_VAR])
+        if not info.get("host") or not info.get("user") or not info.get("dbname"):
+            self.skipTest("the loader DSN does not name host, user and dbname")
+        policy = audit.AuditPolicy(
+            host=info["host"],
+            port=int(info.get("port", 5432)),
+            dbname=info["dbname"],
+            user=info["user"],
+            publish_schema="vicmap",
+            connect_timeout_seconds=5,
+            statement_timeout_seconds=60,
+            lock_timeout_seconds=10,
+        )
+        return policy, info.get("password", "")
+
+    def _held(self, policy, password, key):
+        with audit.read_transaction(policy, password) as cursor:
+            return audit.read_batch_lock_held(cursor, key=key)
+
+    def test_the_probe_sees_a_held_key_only_while_it_is_held(self):
+        policy, password = self._policy_and_password()
+        pid = os.getpid()
+        key = (0x4C495645, pid)
+        other = (0x4C495646, pid)
+        self.assertNotEqual(audit.BATCH_LOCK_KEY, key)
+        self.assertNotEqual(audit.BATCH_LOCK_KEY[0], key[0])
+
+        self.assertIs(False, self._held(policy, password, key))
+
+        holder = audit.acquire_batch_lock(
+            policy, password, key=key, application_name=f"livetest_cprobe_{pid}"
+        )
+        self.addCleanup(holder.close)
+        self.assertIs(True, self._held(policy, password, key))
+        self.assertIs(False, self._held(policy, password, other))
+        # Probing took nothing: the holder still holds, and a second probe agrees.
+        holder.check_alive()
+        self.assertIs(True, self._held(policy, password, key))
+
+        holder.close()
+        deadline = time.monotonic() + self._RELEASE_DEADLINE_SECONDS
+        while self._held(policy, password, key):
+            self.assertLess(time.monotonic(), deadline, "the lock was not released")
+            time.sleep(0.05)
+        self.assertIs(False, self._held(policy, password, key))
 
 
 if __name__ == "__main__":
