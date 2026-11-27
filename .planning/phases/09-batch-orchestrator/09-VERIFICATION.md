@@ -1,7 +1,7 @@
 ---
 phase: 09-batch-orchestrator
 verified: 2026-11-27T07:10:00Z
-status: human_needed
+status: passed
 score: 12/12 must-haves verified
 covered_files:
   - .planning/phases/09-batch-orchestrator/09-01-PLAN.md
@@ -241,3 +241,17 @@ No gaps. All five roadmap success criteria and the seven plan-level truths are v
 
 _Verified: 2026-11-27T07:10:00Z_
 _Verifier: Claude (gsd-verifier)_
+
+
+## Human Verification Results (operator, 2026-11-27)
+
+Status changed from `human_needed` to `passed` after these results and decisions.
+
+| # | Item | Result |
+|---|------|--------|
+| 1 | Review fixes in a live run | **Partly exercised, accepted.** Local dev run `dev-run2.log` (20261127T063818490074Z) with the fixed code: exit 0, 28 skipped_published, 7 not_processed, 0 failed, report written. No order loaded, so the per-order lock re-checks (CR-01) and WR-04 paths ran only in tests. They will be exercised by the next real delivery. Accepted. |
+| 2 | Host-drive free-space precondition | **Accepted as operator configuration.** The WR-02 keys stay opt-in. The `vicmap.toml` example was moved inside `[batch]` (97c3622), because uncommenting it in its old place would have put the keys in the wrong table. The operator enables the keys in their local config. |
+| 3 | D-169 database-server disk | **Moved to Phase 10** (unattended operation), as the orchestrator recommended. The operator did not object. |
+| 4 | BATCH-04 collision in a live run | **Accepted as test-backed** (LiveOwnershipGuardTest, LiveClaimRaceTest, preflight tests). |
+| 5 | `prune_staging.py` live | **Verified live on the local dev database.** `--older-than 1d --yes` dropped exactly the two orphaned tables from the interrupted 2026-11-24 run: `vmprop_centroid_20261125t063543z` and `vmprop_parcel_property_20261124t054817z` (449,134,592 bytes). Exit 0. `vicmap_staging` now holds 0 tables, and `vicmap` still holds 78. |
+| 6 | PROHIB-32..42 dispositions | **Accepted as recorded.** This includes PROHIB-37 (traced, not re-proven live) and PROHIB-38 (test-backed redaction). |
