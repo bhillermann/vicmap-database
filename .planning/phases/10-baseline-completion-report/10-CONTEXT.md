@@ -128,3 +128,12 @@ The operator accepted every proposal ("go with your proposals"). Decisions conti
 - Systemd timer and failure-only email: OPS-05, a future milestone.
 
 </deferred>
+
+## Research-time resolutions (orchestrator defaults, 2026-11-27)
+
+These answer the questions 10-RESEARCH.md left open, using the recommended option, in the same way as Phase 9's D-175..D-180. The operator may override any of them.
+- **D-186 (refines D-184):** the row-estimate tolerance is **5% relative**, using integer arithmetic, with no absolute floor and one code constant (not a config key). This is based on a measured max deviation of 0.68% across the 78 dev tables. `reltuples = -1`, a missing estimate or an unknown loaded count is "estimate unavailable", which is not a failure. The loaded count comes from `vicmap_audit.staging_validation.row_count`, joined to the newest publication marker.
+- **D-187 (refines D-183):** a table whose live OID differs from its newest publication marker's OID counts as not complete (`table_replaced_since_publication`).
+- **D-188 (refines D-185):** the check writes `inventory.json` next to `completion.json` in the same `reports/<ts>/` folder, as the batch does, because `adoption.read_inventory_statuses` reads the newest folder's `inventory.json`.
+- **D-189 (refines D-185):** zero in-scope orders is **not** complete and exits 1, so a vacuous success is impossible.
+- **D-190 (Claude's discretion settled):** the check refuses with the existing `batch_lock_held` reason when the batch advisory lock is visible. It uses a passive `pg_locks` probe that takes no lock, and runs it before the scan and again after the reader proof. New operator actions are `rerun_batch`, `check_reader_access` and `investigate_published_tables`. The one new failure reason is `completion_report_write_failed`.
