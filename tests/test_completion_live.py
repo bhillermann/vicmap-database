@@ -18,6 +18,7 @@ fail -- without psycopg or either DSN. Isolation rules:
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import io
 import json
 import os
@@ -521,13 +522,37 @@ class ReaderTablesLiveTest(_LiveCompletionMixin, unittest.TestCase):
 
     def test_a_wrong_password_is_reader_role_unavailable_without_driver_text(self):
         policy, names = self._reader_fixture("g")
-        with self.assertRaises(publish.ReaderRoleUnavailable) as caught:
+        with self.assertRaises(publish.ReaderLoginRefused) as caught:
             publish.verify_reader_tables(
                 policy, reader_password="not-the-password", tables=(names["spatial"],)
             )
         self.assertEqual("reader_role_unavailable", str(caught.exception))
         self.assertIsNone(caught.exception.__cause__)
         self.assertTrue(caught.exception.__suppress_context__)
+
+    def test_wr03_a_missing_role_is_a_refused_login(self):
+        policy, names = self._reader_fixture("h")
+        missing = dataclasses.replace(policy, reader_user=policy.reader_user + "_absent")
+        with self.assertRaises(publish.ReaderLoginRefused):
+            publish.verify_reader_tables(
+                missing, reader_password=self._READER_PASSWORD, tables=(names["spatial"],)
+            )
+
+    def test_wr03_an_unreachable_server_is_not_a_refused_login(self):
+        # Port 1 on the loopback host refuses the connection outright: a
+        # network fault, which must not be reported as a login the server
+        # refused.
+        policy, names = self._reader_fixture("i")
+        unreachable = dataclasses.replace(policy, host="127.0.0.1", port=1)
+        with self.assertRaises(publish.ReaderRoleUnavailable) as caught:
+            publish.verify_reader_tables(
+                unreachable,
+                reader_password=self._READER_PASSWORD,
+                tables=(names["spatial"],),
+            )
+        self.assertNotIsInstance(caught.exception, publish.ReaderLoginRefused)
+        self.assertEqual("reader_role_unavailable", str(caught.exception))
+        self.assertIsNone(caught.exception.__cause__)
 
 
 class ReaderTablesPrivilegeOracleTest(_LiveCompletionMixin, unittest.TestCase):

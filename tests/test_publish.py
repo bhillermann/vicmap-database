@@ -847,6 +847,7 @@ class ClosedFailureVocabularyTest(unittest.TestCase):
     def test_reader_failures_are_a_closed_hierarchy(self):
         for failure in (
             publish.ReaderRoleUnavailable,
+            publish.ReaderLoginRefused,
             publish.ReaderVerificationFailed,
             publish.ReaderWriteNotDenied,
         ):
@@ -2007,6 +2008,67 @@ class ReaderVerificationTest(unittest.TestCase):
         with patch.object(
             publish.psycopg, "connect", side_effect=RuntimeError("boom")
         ):
+            with self.assertRaises(publish.ReaderRoleUnavailable):
+                publish.verify_reader_access(
+                    _publish_policy(),
+                    reader_password="sentinel-secret",
+                    published_tables=("vmadd_address",),
+                )
+
+    def test_wr03_only_a_refused_login_is_reader_login_refused(self):
+        refused = (
+            publish.psycopg.errors.InvalidPassword("x"),
+            publish.psycopg.errors.InvalidAuthorizationSpecification("x"),
+            publish.psycopg.OperationalError(
+                'connection failed: connection to server at "h", port 5432 failed: '
+                'FATAL:  password authentication failed for user "u"'
+            ),
+            publish.psycopg.OperationalError(
+                'connection to server at "h", port 5432 failed: FATAL:  no pg_hba.conf '
+                'entry for host "1.2.3.4", user "u", database "d", no encryption'
+            ),
+            publish.psycopg.OperationalError('FATAL:  role "u" is not permitted to log in'),
+            publish.psycopg.OperationalError('FATAL:  role "u" does not exist'),
+        )
+        not_refused = (
+            RuntimeError("boom"),
+            TimeoutError("timed out"),
+            publish.psycopg.OperationalError(
+                'connection failed: connection to server at "h", port 5432 failed: '
+                "Connection refused\n\tIs the server running on that host?"
+            ),
+            publish.psycopg.OperationalError("connection timeout expired"),
+            publish.psycopg.errors.TooManyConnections("x"),
+            publish.psycopg.OperationalError("FATAL:  sorry, too many clients already"),
+            publish.psycopg.OperationalError(
+                'FATAL:  remaining connection slots are reserved for roles with the '
+                "SUPERUSER attribute"
+            ),
+            publish.psycopg.OperationalError('FATAL:  database "d" does not exist'),
+            publish.psycopg.OperationalError("FATAL:  the database system is starting up"),
+            # Text that merely mentions authentication, without a server FATAL.
+            publish.psycopg.OperationalError("authentication failed (client side)"),
+        )
+        for error in refused:
+            with self.subTest(refused=repr(error)[:60]):
+                with patch.object(publish.psycopg, "connect", side_effect=error):
+                    with self.assertRaises(publish.ReaderLoginRefused) as raised:
+                        publish._connect_as_reader(_publish_policy(), "sentinel-secret")
+                self.assertEqual("reader_role_unavailable", raised.exception.code)
+                self.assertEqual("reader_role_unavailable", str(raised.exception))
+                self.assertIsNone(raised.exception.__cause__)
+        for error in not_refused:
+            with self.subTest(not_refused=repr(error)[:60]):
+                with patch.object(publish.psycopg, "connect", side_effect=error):
+                    with self.assertRaises(publish.ReaderRoleUnavailable) as raised:
+                        publish._connect_as_reader(_publish_policy(), "sentinel-secret")
+                self.assertNotIsInstance(raised.exception, publish.ReaderLoginRefused)
+                self.assertEqual("reader_role_unavailable", str(raised.exception))
+
+    def test_wr03_a_refused_login_stays_a_reader_role_unavailable_for_callers(self):
+        # The batch's reader proof catches the parent class; it is unchanged.
+        error = publish.psycopg.errors.InvalidPassword("x")
+        with patch.object(publish.psycopg, "connect", side_effect=error):
             with self.assertRaises(publish.ReaderRoleUnavailable):
                 publish.verify_reader_access(
                     _publish_policy(),

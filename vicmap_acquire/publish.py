@@ -93,6 +93,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime
@@ -445,6 +446,18 @@ class ReaderRoleUnavailable(PublishFailure):
     exposing no secret and no driver text (must-have)."""
 
     code = "reader_role_unavailable"
+
+
+class ReaderLoginRefused(ReaderRoleUnavailable):
+    """Review WR-03: the server was reached and REFUSED the reader's login --
+    an authentication or authorisation failure (SQLSTATE class 28: wrong or
+    missing password, no such role, ``pg_hba.conf`` rejection, a role that
+    may not log in). A subclass of ``ReaderRoleUnavailable`` with the same
+    code, so every caller that catches the parent behaves exactly as before;
+    only a caller that must tell a refused login from an unreachable server
+    (the completion check) catches this one first. Every other connect
+    failure -- network, timeout, connection slots exhausted -- stays the
+    plain parent."""
 
 
 class ReaderVerificationFailed(PublishFailure):
@@ -1227,6 +1240,43 @@ def promote_or_resume(
     raise PublicationAmbiguous()  # pragma: no cover -- defensive, see docstring
 
 
+# libpq reports a refused login as text only: ``psycopg.connect`` raises an
+# ``OperationalError`` whose ``sqlstate`` is None even for SQLSTATE 28P01, so
+# the class-28 conditions are recognised by the server's FATAL message. The
+# text is inspected in memory and never stored, raised or printed. Anything
+# unmatched (another locale, any other fault) is NOT an authentication failure,
+# so a misread can only turn a refused login into a connectivity failure, never
+# the reverse.
+_AUTH_FAILURE_MARKERS = (
+    "authentication failed",
+    "no pg_hba.conf entry",
+    "is not permitted to log in",
+)
+_ROLE_MISSING = re.compile(r'role "[^"]*" does not exist')
+
+
+def _is_authentication_failure(error: BaseException) -> bool:
+    """True only for an authentication or authorisation failure of a connect
+    (SQLSTATE class 28, review WR-03); network faults, connect timeouts and
+    connection-slot exhaustion (class 53) are not."""
+
+    sqlstate = getattr(error, "sqlstate", None)
+    if isinstance(sqlstate, str) and sqlstate.startswith("28"):
+        return True
+    if isinstance(
+        error, (pg_errors.InvalidPassword, pg_errors.InvalidAuthorizationSpecification)
+    ):
+        return True
+    if not isinstance(error, psycopg.OperationalError):
+        return False
+    message = str(error).lower()
+    if "fatal:" not in message:
+        return False
+    return any(marker in message for marker in _AUTH_FAILURE_MARKERS) or (
+        _ROLE_MISSING.search(message) is not None
+    )
+
+
 def _connect_as_reader(policy: PublishPolicy, reader_password: str) -> "psycopg.Connection":
     """Open a fresh, genuinely independent connection authenticated as
     ``policy.reader_user`` -- never ``SET ROLE`` from the loader connection
@@ -1235,7 +1285,10 @@ def _connect_as_reader(policy: PublishPolicy, reader_password: str) -> "psycopg.
     role). Mirrors ``_connect``'s timeout setup so no reader query can hang
     the operator's database. Any failure -- wrong/missing password, the role
     not existing, the server unreachable, the timeout SETs failing -- maps to
-    the one closed ``ReaderRoleUnavailable``, discarding all driver text."""
+    the one closed ``ReaderRoleUnavailable``, discarding all driver text.
+    Review WR-03: a login the server refused (an authentication failure) is
+    the ``ReaderLoginRefused`` subclass, so a caller can tell it from a
+    network or capacity fault; both are still ``ReaderRoleUnavailable``."""
 
     try:
         connection = psycopg.connect(
@@ -1246,7 +1299,9 @@ def _connect_as_reader(policy: PublishPolicy, reader_password: str) -> "psycopg.
             password=reader_password,
             connect_timeout=policy.connect_timeout_seconds,
         )
-    except Exception:
+    except Exception as error:
+        if _is_authentication_failure(error):
+            raise ReaderLoginRefused() from None
         raise ReaderRoleUnavailable() from None
 
     try:

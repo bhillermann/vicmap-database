@@ -1843,11 +1843,26 @@ class ProductionRuntimeTest(unittest.TestCase):
         runtime = self._build()
 
         with mock.patch.object(
-            publish, "verify_reader_tables", side_effect=publish.ReaderRoleUnavailable()
+            publish, "verify_reader_tables", side_effect=publish.ReaderLoginRefused()
         ):
             outcome = runtime.prove_tables(("vmadd_address",))
 
         self.assertEqual(ReaderOutcome(ReaderLogin.FAILED, ()), outcome)
+
+    def test_wr03_a_connect_fault_that_is_not_a_refused_login_fails_closed(self):
+        # Network, timeout and connection-slot faults reach prove_tables as the
+        # plain ReaderRoleUnavailable: no reader_login_failed is ever recorded.
+        runtime = self._build()
+
+        with mock.patch.object(
+            publish, "verify_reader_tables", side_effect=publish.ReaderRoleUnavailable()
+        ):
+            with self.assertRaises(completion.CompletionFailure) as raised:
+                runtime.prove_tables(("vmadd_address",))
+
+        self.assertEqual("db_connection_failed", raised.exception.code)
+        self.assertEqual("db_connection_failed", str(raised.exception))
+        self.assertIsNone(raised.exception.__cause__)
 
     def test_a_reader_verification_failure_is_a_closed_completion_failure(self):
         runtime = self._build()
@@ -2001,7 +2016,7 @@ class CheckBaselineDefaultWiringTest(_CliCase):
                 ), mock.patch.object(
                     publish,
                     "verify_reader_tables",
-                    side_effect=publish.ReaderRoleUnavailable(),
+                    side_effect=publish.ReaderLoginRefused(),
                 ):
             code, stdout, stderr = self._default_main()
 
@@ -2012,6 +2027,23 @@ class CheckBaselineDefaultWiringTest(_CliCase):
         self.assertEqual("check_reader_access", order_line["action"])
         self.assertEqual("incomplete", finished_line["result"])
         self.assertEqual("failed", self._completion_json()["orders"][0]["reader_login"])
+
+    def test_wr03_a_reader_connect_fault_writes_no_report_and_no_login_reason(self):
+        with mock.patch.object(audit, "read_batch_lock_held", return_value=False), \
+                mock.patch.object(
+                    audit, "read_completion_audit", return_value=self._ledger_records()
+                ), mock.patch.object(
+                    publish,
+                    "verify_reader_tables",
+                    side_effect=publish.ReaderRoleUnavailable(),
+                ):
+            code, stdout, stderr = self._default_main()
+
+        self.assertEqual((1, ""), (code, stdout))
+        (line,) = _lines(stderr)
+        self.assertEqual("db_connection_failed", line["reason"])
+        self.assertNotIn("reader_login_failed", stdout + stderr)
+        self.assertEqual([], self._report_directories())
 
     def test_a_published_readable_order_is_complete_by_default(self):
         with mock.patch.object(audit, "read_batch_lock_held", return_value=False), \

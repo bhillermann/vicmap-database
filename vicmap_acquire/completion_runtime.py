@@ -175,8 +175,15 @@ def production_completion_runtime(
             proofs = publish.verify_reader_tables(
                 publish_policy, reader_password=reader_password, tables=tuple(tables)
             )
-        except publish.ReaderRoleUnavailable:
+        except publish.ReaderLoginRefused:
+            # Review WR-03: only a login the server refused is the fact "the
+            # reader cannot log in", and only that is recorded as data.
             return completion.ReaderOutcome(completion.ReaderLogin.FAILED, ())
+        except publish.ReaderRoleUnavailable:
+            # A network fault, connect timeout or exhausted connection slots
+            # says nothing about the reader's access: fail closed with no
+            # report rather than write a reason that was never established.
+            raise completion.CompletionFailure("db_connection_failed") from None
         except publish.ReaderVerificationFailed as error:
             raise completion.CompletionFailure(error.code) from None
         return completion.ReaderOutcome(
