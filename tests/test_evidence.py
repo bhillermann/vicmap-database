@@ -3395,6 +3395,11 @@ class Phase10VocabularyTest(unittest.TestCase):
                 evidence._COMPLETION_INFORMATIONAL_STATUSES,
                 None,
             ),
+            (
+                frozenset({"review_unclassified_mail"}),
+                evidence._COMPLETION_SCAN_ACTIONS,
+                None,
+            ),
             (reasons, evidence._COMPLETION_REASONS, "CompletionReason"),
             (notes, evidence._COMPLETION_NOTES, "CompletionNote"),
             (actions, evidence._COMPLETION_ACTIONS, "CompletionAction"),
@@ -3426,6 +3431,12 @@ class Phase10VocabularyTest(unittest.TestCase):
             frozenset({"complete", "incomplete"}),
             frozenset(member.value for member in completion.Completion),
         )
+        self.assertEqual(
+            evidence._COMPLETION_SCAN_ACTIONS,
+            frozenset({completion.SCAN_ACTION_REVIEW_UNCLASSIFIED_MAIL}),
+        )
+        # The scan action is not an order action.
+        self.assertFalse(evidence._COMPLETION_SCAN_ACTIONS & evidence._COMPLETION_ACTIONS)
 
 
 class CompletionEventTest(unittest.TestCase):
@@ -3463,6 +3474,8 @@ class CompletionEventTest(unittest.TestCase):
             "incomplete_count": 0,
             "informational_count": 2,
             "untrusted_reference_count": 1,
+            "unclassified_mail_count": 0,
+            "scan_action": None,
         }
         kwargs.update(overrides)
         return kwargs
@@ -3555,9 +3568,39 @@ class CompletionEventTest(unittest.TestCase):
                 "incomplete_count": 0,
                 "informational_count": 2,
                 "untrusted_reference_count": 1,
+                "unclassified_mail_count": 0,
+                "scan_action": "not_applicable",
             },
             self._rendered(evidence.SuccessEvent.completion_check_finished(**self._finished())),
         )
+
+    def test_wr01_unrecognised_mail_makes_the_closing_line_incomplete(self):
+        event = evidence.SuccessEvent.completion_check_finished(
+            **self._finished(
+                result="incomplete",
+                unclassified_mail_count=2,
+                scan_action="review_unclassified_mail",
+            )
+        )
+        rendered = self._rendered(event)
+        self.assertEqual("incomplete", rendered["result"])
+        self.assertEqual(2, rendered["unclassified_mail_count"])
+        self.assertEqual("review_unclassified_mail", rendered["scan_action"])
+        self.assertEqual(3, rendered["complete_count"])
+        for override in (
+            # complete while unrecognised mail was counted
+            {"unclassified_mail_count": 2, "scan_action": "review_unclassified_mail"},
+            # a count without its action, an action without a count
+            {"result": "incomplete", "unclassified_mail_count": 2},
+            {"result": "incomplete", "scan_action": "review_unclassified_mail"},
+            # an action outside the closed scan set
+            {"result": "incomplete", "unclassified_mail_count": 2, "scan_action": "check_reader_access"},
+            {"unclassified_mail_count": -1},
+            {"unclassified_mail_count": True},
+        ):
+            with self.subTest(override=override):
+                with self.assertRaises(ValueError):
+                    evidence.SuccessEvent.completion_check_finished(**self._finished(**override))
 
     def test_completion_check_finished_refuses_bad_values(self):
         for override in (
@@ -3571,6 +3614,7 @@ class CompletionEventTest(unittest.TestCase):
             {"informational_count": -1},
             {"informational_count": True},
             {"untrusted_reference_count": "1"},
+            {"unclassified_mail_count": "1"},
             {"result": "incomplete"},
             {"order_count": 0, "complete_count": 0, "incomplete_count": 0},
             {"order_count": 3, "complete_count": 2, "incomplete_count": 1},

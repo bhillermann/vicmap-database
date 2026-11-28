@@ -1191,6 +1191,12 @@ def assemble_completion_report(
 
     complete = sum(1 for row in rows if row["completion"] == "complete")
     incomplete = len(rows) - complete
+    # Review WR-01: allowlisted mail the scan could not classify means it may
+    # have missed an order, so the report is never "complete" while it is above
+    # zero, and the cause is named by one scan-wide action.
+    unrecognised_subject = evidence._require_count(
+        result.allowlisted_unrecognised_subject
+    )
     by_reason = {reason: 0 for reason in sorted(evidence._COMPLETION_REASONS)}
     for row in rows:
         by_reason[row["reason"]] += 1
@@ -1207,7 +1213,20 @@ def assemble_completion_report(
         "schema_version": COMPLETION_REPORT_SCHEMA_VERSION,
         "run_id": evidence._require_report_directory(run_id),
         "scan_reference_time": evidence._require_utc_timestamp(result.reference_time),
-        "result": "complete" if rows and incomplete == 0 else "incomplete",
+        "result": (
+            "complete"
+            if rows and incomplete == 0 and unrecognised_subject == 0
+            else "incomplete"
+        ),
+        "scan_action": (
+            evidence.NOT_APPLICABLE
+            if unrecognised_subject == 0
+            else evidence._require_closed(
+                "review_unclassified_mail",
+                evidence._COMPLETION_SCAN_ACTIONS,
+                "scan_action",
+            )
+        ),
         "row_estimate_tolerance_percent": evidence._require_count(tolerance_percent),
         "totals": {
             "orders": len(rows),
@@ -1215,6 +1234,7 @@ def assemble_completion_report(
             "incomplete": incomplete,
             "informational": len(informational_orders),
             "untrusted_references": len(references),
+            "unclassified_mail": unrecognised_subject,
             "by_reason": by_reason,
         },
         "orders": rows,

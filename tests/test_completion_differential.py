@@ -25,6 +25,9 @@ string tables:
 * D-187: a live table whose OID differs from its newest marker's OID is not
   complete.
 * D-189: zero verdicts is not complete and exits 1.
+* Review WR-01: a scan that counted allowlisted mail it could not classify
+  (an unrecognised subject) cannot vouch it saw every order, so the run exits 1
+  whatever the verdicts say, even when every order is complete.
 * D-190: the operator actions (``rerun_batch``, ``check_reader_access``,
   ``investigate_published_tables``) and the reason-to-action table.
 
@@ -268,11 +271,12 @@ def _oracle_decide(ledger, scan_status, selected_fingerprint, reader):
     )
 
 
-def _oracle_exit(completions) -> int:
-    """D-185, D-189: 0 only for at least one order, every one complete."""
+def _oracle_exit(completions, unrecognised: int = 0) -> int:
+    """D-185, D-189, review WR-01: 0 only for at least one order, every one
+    complete and no allowlisted mail the scan could not classify."""
 
     completions = tuple(completions)
-    if len(completions) == 0:
+    if len(completions) == 0 or unrecognised > 0:
         return 1
     return 0 if all(value == "complete" for value in completions) else 1
 
@@ -863,11 +867,15 @@ def _exit_cases():
     return cases
 
 
+_UNRECOGNISED_COUNTS = (0, 1, 7)
+
+
 def _run_exit_cases(cases, decide_fn, exit_fn):
     """Return ``(leaks, strands, others)`` for ``exit_fn`` over verdict tuples.
 
-    Each case is a tuple of zero or more decide cases. The code's exit code is
-    judged against ``_oracle_exit`` over the oracle's completion values: an
+    Each case is a tuple of zero or more decide cases, paired with each of
+    ``_UNRECOGNISED_COUNTS``. The code's exit code is judged against
+    ``_oracle_exit`` over the oracle's completion values and the same count: an
     exit 0 where the oracle says 1 is a leak, the reverse a strand.
     """
 
@@ -882,16 +890,18 @@ def _run_exit_cases(cases, decide_fn, exit_fn):
             )
             for ledger, status, selected, reader in case
         )
-        expected = _oracle_exit(_oracle_decide(*decide_case)[0] for decide_case in case)
-        actual = exit_fn(verdicts)
-        if actual == expected:
-            continue
-        if actual == 0 and expected == 1:
-            leaks.append((case, expected, actual))
-        elif actual == 1 and expected == 0:
-            strands.append((case, expected, actual))
-        else:
-            others.append((case, expected, actual))
+        completions = tuple(_oracle_decide(*decide_case)[0] for decide_case in case)
+        for unrecognised in _UNRECOGNISED_COUNTS:
+            expected = _oracle_exit(completions, unrecognised)
+            actual = exit_fn(verdicts, unrecognised_subject=unrecognised)
+            if actual == expected:
+                continue
+            if actual == 0 and expected == 1:
+                leaks.append((case, unrecognised, expected, actual))
+            elif actual == 1 and expected == 0:
+                strands.append((case, unrecognised, expected, actual))
+            else:
+                others.append((case, unrecognised, expected, actual))
     return leaks, strands, others
 
 
@@ -906,6 +916,17 @@ class ExitCodeOracleTest(_DisagreementAssertions, unittest.TestCase):
             for case in cases
         }
         self.assertEqual({0, 1}, expected)
+        # The WR-01 rule must bite: some all-complete tuple exits 1 only
+        # because the scan counted unrecognised mail.
+        self.assertTrue(
+            any(
+                _oracle_exit(completions) == 0 and _oracle_exit(completions, 1) == 1
+                for completions in (
+                    tuple(_oracle_decide(*decide_case)[0] for decide_case in case)
+                    for case in cases
+                )
+            )
+        )
 
         leaks, strands, others = _run_exit_cases(cases, decide_order, completion_exit_code)
 
@@ -1184,10 +1205,16 @@ class DecisionOracleAnchorTest(unittest.TestCase):
 
     def test_d189_an_empty_verdict_tuple_exits_1(self):
         self.assertEqual(1, _oracle_exit(()))
-        self.assertEqual(1, completion_exit_code(()))
+        self.assertEqual(1, completion_exit_code((), unrecognised_subject=0))
         self.assertEqual(0, _oracle_exit(("complete",)))
         self.assertEqual(1, _oracle_exit(("complete", "incomplete")))
         self.assertEqual(1, _oracle_exit(("incomplete",)))
+
+    def test_wr01_unrecognised_subject_mail_exits_1_even_when_all_complete(self):
+        self.assertEqual(1, _oracle_exit(("complete",), 1))
+        self.assertEqual(1, _oracle_exit(("complete", "complete"), 7))
+        self.assertEqual(0, _oracle_exit(("complete",), 0))
+        self.assertEqual(1, _oracle_exit((), 3))
 
     # Ordering.
 

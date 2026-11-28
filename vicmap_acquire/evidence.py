@@ -762,6 +762,12 @@ _COMPLETION_ACTIONS = frozenset(
     }
 )
 _COMPLETION_ESTIMATE_STATES = frozenset({"matched", "mismatch", "unavailable"})
+# Review WR-01: the one scan-wide operator action. It is not an order action, so
+# it is not in _COMPLETION_ACTIONS and can never appear on an order line. "Mail
+# the scan could not classify" is the scan's allowlisted_unrecognised_subject
+# count; output names say "unclassified mail" so no output key or value carries
+# the word "subject" (the events' no-message-identity guard).
+_COMPLETION_SCAN_ACTIONS = frozenset({"review_unclassified_mail"})
 _COMPLETION_READER_FAILURES = frozenset(
     {"select_denied", "table_missing", "query_failed"}
 )
@@ -1700,18 +1706,36 @@ class SuccessEvent(_SafeEvent):
         incomplete_count: int,
         informational_count: int,
         untrusted_reference_count: int,
+        unclassified_mail_count: int,
+        scan_action: str | None,
     ) -> "SuccessEvent":
         """D-185, D-189: the closing line. The two counts must add up to
         ``order_count`` and ``result`` is ``complete`` only when there is at
-        least one in-scope order and none is incomplete."""
+        least one in-scope order, none is incomplete and the scan saw no
+        allowlisted mail it could not classify (review WR-01). A non-zero
+        ``unclassified_mail_count`` pairs with the scan action and a zero
+        count with none."""
 
         order_count = _require_count(order_count)
         complete_count = _require_count(complete_count)
         incomplete_count = _require_count(incomplete_count)
+        unclassified_mail_count = _require_count(unclassified_mail_count)
         result = _require_closed(result, _COMPLETION_RESULTS, "result")
         if complete_count + incomplete_count != order_count:
             raise ValueError("complete_count plus incomplete_count must equal order_count")
-        expected = "complete" if order_count >= 1 and incomplete_count == 0 else "incomplete"
+        if scan_action is not None:
+            scan_action = _require_closed(
+                scan_action, _COMPLETION_SCAN_ACTIONS, "scan_action"
+            )
+        if (scan_action is not None) != (unclassified_mail_count > 0):
+            raise ValueError("scan_action and unclassified_mail_count disagree")
+        expected = (
+            "complete"
+            if order_count >= 1
+            and incomplete_count == 0
+            and unclassified_mail_count == 0
+            else "incomplete"
+        )
         if result != expected:
             raise ValueError("result disagrees with the order counts")
         return cls(
@@ -1725,6 +1749,8 @@ class SuccessEvent(_SafeEvent):
                 "incomplete_count": incomplete_count,
                 "informational_count": _require_count(informational_count),
                 "untrusted_reference_count": _require_count(untrusted_reference_count),
+                "unclassified_mail_count": unclassified_mail_count,
+                "scan_action": NOT_APPLICABLE if scan_action is None else scan_action,
             }
         )
 

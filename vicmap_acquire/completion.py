@@ -43,6 +43,11 @@ _COLLISION_REASONS = frozenset(
 )
 _NEWER_UNAUTHENTICATED_HOLD = PlanReason.NEEDS_REVIEW_NEWER_UNAUTHENTICATED.value
 
+# Review WR-01: the one scan-wide operator action. Allowlisted mail whose
+# subject the scan could not classify means the check cannot vouch that it saw
+# every order, so the run is never complete while the count is above zero.
+SCAN_ACTION_REVIEW_UNCLASSIFIED_MAIL = "review_unclassified_mail"
+
 
 class Completion(str, Enum):
     COMPLETE = "complete"
@@ -466,10 +471,19 @@ def decide_order(
     )
 
 
-def completion_exit_code(verdicts: tuple[OrderVerdict, ...]) -> int:
-    """D-185, D-189: 0 only for at least one order, every one complete."""
+def completion_exit_code(
+    verdicts: tuple[OrderVerdict, ...], *, unrecognised_subject: int
+) -> int:
+    """D-185, D-189: 0 only for at least one order, every one complete and no
+    allowlisted mail the scan could not classify (review WR-01).
 
-    if not verdicts:
+    ``unrecognised_subject`` is the scan's count and has no default: a caller
+    that forgot it must fail rather than read a blind scan as complete.
+    """
+
+    if not _is_integer(unrecognised_subject) or unrecognised_subject < 0:
+        raise ValueError("unrecognised_subject must be a non-negative integer")
+    if not verdicts or unrecognised_subject > 0:
         return 1
     return 0 if all(v.completion is Completion.COMPLETE for v in verdicts) else 1
 
@@ -551,6 +565,7 @@ def _events_for(
     report_directory: str,
     informational_count: int,
     untrusted_reference_count: int,
+    unclassified_mail_count: int,
 ) -> tuple[evidence.SuccessEvent, ...]:
     events = [
         evidence.SuccessEvent.completion_order_checked(
@@ -570,12 +585,22 @@ def _events_for(
     events.append(
         evidence.SuccessEvent.completion_check_finished(
             report_directory=report_directory,
-            result="complete" if verdicts and incomplete == 0 else "incomplete",
+            result=(
+                "complete"
+                if verdicts and incomplete == 0 and unclassified_mail_count == 0
+                else "incomplete"
+            ),
             order_count=len(verdicts),
             complete_count=complete,
             incomplete_count=incomplete,
             informational_count=informational_count,
             untrusted_reference_count=untrusted_reference_count,
+            unclassified_mail_count=unclassified_mail_count,
+            scan_action=(
+                SCAN_ACTION_REVIEW_UNCLASSIFIED_MAIL
+                if unclassified_mail_count > 0
+                else None
+            ),
         )
     )
     return tuple(events)
@@ -655,6 +680,7 @@ def run_completion_check(runtime: CompletionRuntime) -> CompletionOutcome:
         report_directory=run_id,
         informational_count=totals["informational"],
         untrusted_reference_count=totals["untrusted_references"],
+        unclassified_mail_count=totals["unclassified_mail"],
     )
 
     try:
@@ -668,7 +694,9 @@ def run_completion_check(runtime: CompletionRuntime) -> CompletionOutcome:
         # D-185, D-190: the completion report is the deliverable.
         raise CompletionFailure("completion_report_write_failed") from None
     return CompletionOutcome(
-        exit_code=completion_exit_code(verdicts),
+        exit_code=completion_exit_code(
+            verdicts, unrecognised_subject=totals["unclassified_mail"]
+        ),
         report_path=completion_path,
         events=events,
         verdicts=verdicts,

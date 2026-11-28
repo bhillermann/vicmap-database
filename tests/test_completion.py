@@ -215,6 +215,19 @@ def _order_issue(order_id):
     )
 
 
+def _unrecognised(order_id, *, graph_id=None):
+    """Mail from the allowlisted sender whose subject matches no template
+    (review WR-01): the scan counts it and can never classify it."""
+
+    return _message(
+        graph_id or f"graph-id-unrecognised-{order_id}",
+        order_id,
+        REFERENCE_TIME - timedelta(hours=2),
+        "A changed notification subject for {order_id}",
+        "Your order may be ready.\n",
+    )
+
+
 def _aaa111_inbox():
     return [_ready("AAA111")]
 
@@ -407,6 +420,8 @@ class CompletionTracerTest(_CliCase):
                 "incomplete_count": 0,
                 "informational_count": 0,
                 "untrusted_reference_count": 0,
+                "unclassified_mail_count": 0,
+                "scan_action": "not_applicable",
             },
             finished_line,
         )
@@ -417,6 +432,8 @@ class CompletionTracerTest(_CliCase):
         )
         document = self._completion_json()
         self.assertEqual("complete", document["result"])
+        self.assertEqual("not_applicable", document["scan_action"])
+        self.assertEqual(0, document["totals"]["unclassified_mail"])
         (order,) = document["orders"]
         self.assertEqual("AAA111", order["order_id"])
         (table,) = order["tables"]
@@ -639,9 +656,84 @@ class CompletionExitCodeTest(unittest.TestCase):
     def test_exit_code_is_zero_only_for_a_non_empty_all_complete_set(self):
         complete = _decide(_ledger(), _outcome(_proof()))
         incomplete = _decide(_ledger("BBB222", tables=()), None)
-        self.assertEqual(0, completion.completion_exit_code((complete,)))
-        self.assertEqual(1, completion.completion_exit_code((complete, incomplete)))
-        self.assertEqual(1, completion.completion_exit_code(()))
+        code = completion.completion_exit_code
+        self.assertEqual(0, code((complete,), unrecognised_subject=0))
+        self.assertEqual(1, code((complete, incomplete), unrecognised_subject=0))
+        self.assertEqual(1, code((), unrecognised_subject=0))
+
+    def test_wr01_unrecognised_subject_mail_exits_one_even_when_all_complete(self):
+        complete = _decide(_ledger(), _outcome(_proof()))
+        code = completion.completion_exit_code
+        self.assertEqual(1, code((complete,), unrecognised_subject=1))
+        self.assertEqual(1, code((complete, complete), unrecognised_subject=40))
+        self.assertEqual(1, code((), unrecognised_subject=1))
+
+    def test_the_unrecognised_count_is_required_and_validated(self):
+        complete = _decide(_ledger(), _outcome(_proof()))
+        with self.assertRaises(TypeError):
+            completion.completion_exit_code((complete,))
+        for bad in (-1, True, 1.0, None, "0"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    completion.completion_exit_code((complete,), unrecognised_subject=bad)
+
+
+class UnrecognisedSubjectFailsClosedTest(_CliCase):
+    """Review WR-01: allowlisted mail the scan could not classify means the
+    check cannot vouch it saw every order, so it is never complete."""
+
+    def test_a_clean_scan_with_one_unrecognised_subject_is_not_complete(self):
+        seams = _Seams([_ledger()], [_proof()])
+
+        code, stdout, stderr = self._main(
+            seams, [_ready("AAA111"), _unrecognised("NEW999")]
+        )
+
+        self.assertEqual((1, ""), (code, stderr))
+        order_line, finished_line = _lines(stdout)
+        # The order itself is still judged on its own evidence.
+        self.assertEqual(("complete", "complete"), (order_line["completion"], order_line["reason"]))
+        self.assertEqual("incomplete", finished_line["result"])
+        self.assertEqual(1, finished_line["order_count"])
+        self.assertEqual(1, finished_line["complete_count"])
+        self.assertEqual(0, finished_line["incomplete_count"])
+        self.assertEqual(1, finished_line["unclassified_mail_count"])
+        self.assertEqual("review_unclassified_mail", finished_line["scan_action"])
+        document = self._completion_json()
+        self.assertEqual("incomplete", document["result"])
+        self.assertEqual(1, document["totals"]["unclassified_mail"])
+        self.assertEqual("review_unclassified_mail", document["scan_action"])
+        self.assertEqual(1, document["totals"]["complete"])
+        self.assertEqual([], document["operator_actions"])
+        (directory,) = self._report_directories()
+        inventory = json.loads((directory / "inventory.json").read_text("utf-8"))
+        self.assertEqual(1, inventory["totals"]["allowlisted_unrecognised_subject"])
+
+    def test_the_count_is_carried_exactly(self):
+        seams = _Seams([_ledger()], [_proof()])
+
+        code, stdout, _stderr = self._main(
+            seams,
+            [
+                _ready("AAA111"),
+                _unrecognised("NEW111"),
+                _unrecognised("NEW222"),
+                _unrecognised("NEW333"),
+            ],
+        )
+
+        self.assertEqual(1, code)
+        self.assertEqual(3, _lines(stdout)[-1]["unclassified_mail_count"])
+        self.assertEqual(3, self._completion_json()["totals"]["unclassified_mail"])
+
+    def test_an_unrecognised_subject_with_no_orders_still_exits_one(self):
+        code, stdout, _stderr = self._main(_Seams(), [_unrecognised("NEW999")])
+
+        self.assertEqual(1, code)
+        (finished,) = _lines(stdout)
+        self.assertEqual(("incomplete", 0, 1), (finished["result"], finished["order_count"],
+                                                finished["unclassified_mail_count"]))
+        self.assertEqual("review_unclassified_mail", finished["scan_action"])
 
 
 class NoDeliveryMappingTest(unittest.TestCase):
@@ -923,6 +1015,42 @@ class CompletionReportShapeTest(unittest.TestCase):
             tolerance_percent=completion.ROW_ESTIMATE_TOLERANCE_PERCENT,
             fingerprint_hex_chars=FINGERPRINT_CHARS,
         )
+
+    def test_wr01_unrecognised_subject_downgrades_an_all_complete_report(self):
+        result = dataclasses.replace(
+            _scan(self, [_ready("AAA111")]), allowlisted_unrecognised_subject=2
+        )
+        entries = _entries(_decide(_ledger("AAA111"), _outcome(_proof())))
+        document = report.assemble_completion_report(
+            result,
+            run_id=REPORT_DIRECTORY,
+            entries=entries,
+            tolerance_percent=completion.ROW_ESTIMATE_TOLERANCE_PERCENT,
+            fingerprint_hex_chars=FINGERPRINT_CHARS,
+        )
+        self.assertEqual("incomplete", document["result"])
+        self.assertEqual("review_unclassified_mail", document["scan_action"])
+        self.assertEqual(2, document["totals"]["unclassified_mail"])
+        self.assertEqual((1, 0), (document["totals"]["complete"], document["totals"]["incomplete"]))
+        self.assertIn(document["scan_action"], evidence._COMPLETION_SCAN_ACTIONS)
+        self.assertEqual(
+            completion.SCAN_ACTION_REVIEW_UNCLASSIFIED_MAIL, document["scan_action"]
+        )
+
+    def test_a_bad_unrecognised_count_writes_nothing(self):
+        for bad in (-1, True, None):
+            with self.subTest(bad=bad):
+                result = dataclasses.replace(
+                    _scan(self, [_ready("AAA111")]), allowlisted_unrecognised_subject=bad
+                )
+                with self.assertRaises(ValueError):
+                    report.assemble_completion_report(
+                        result,
+                        run_id=REPORT_DIRECTORY,
+                        entries=_entries(_decide(_ledger("AAA111"), _outcome(_proof()))),
+                        tolerance_percent=completion.ROW_ESTIMATE_TOLERANCE_PERCENT,
+                        fingerprint_hex_chars=FINGERPRINT_CHARS,
+                    )
 
     def test_entries_must_match_the_in_scope_orders_exactly(self):
         entries = _entries(self.a, self.b)
