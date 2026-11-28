@@ -51,7 +51,7 @@ Requirements for this milestone. Each maps to roadmap phases.
 - [x] **RPT-02a**: The report lists outstanding operator actions, including orders needing a zip (with the evidencing message)
 - [x] **RPT-02b**: The report's operator actions also list target-table collisions to resolve
 - [x] **RPT-03**: The report contains no presigned URLs, credentials, or unredacted message content, following the closed-vocabulary evidence conventions
-- [ ] **RPT-04**: Operator can confirm baseline completion: every downloadable or expired order has its layers published and readable by `vicmap_reader`
+- [x] **RPT-04**: Operator can confirm baseline completion: every downloadable or expired order has its layers published and readable by `vicmap_reader`
 
 ## Future Requirements
 
@@ -107,7 +107,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | RPT-02a | Phase 6 | Complete |
 | RPT-02b | Phase 9 | Complete |
 | RPT-03 | Phase 6 | Complete |
-| RPT-04 | Phase 10 | Pending |
+| RPT-04 | Phase 10 | Complete |
 
 **Coverage:**
 - v0.2 requirements: 27 total (RPT-01 and RPT-02 split into a/b, 2026-11-04)

@@ -5,17 +5,17 @@ milestone_name: Load All Layers
 current_phase: 10 — Baseline Completion Report
 current_phase_name: Baseline Completion Report
 current_plan: 5
-status: executing
-stopped_at: Completed 10-04-PLAN.md
-last_updated: "2026-11-27T08:34:01.365Z"
-last_activity: 2026-11-27
-last_activity_desc: Phase 10 plan 10-04 complete (differential oracle for the completion verdict, 12 mutants caught)
-state_head: b741bc84fa7e3b7aac4fb9e3cf94f8478d5ac179
+status: verifying
+stopped_at: Completed 10-05-PLAN.md
+last_updated: "2026-11-28T05:57:46.932Z"
+last_activity: 2026-11-28
+last_activity_desc: Phase 10 plan 10-05 complete (RPT-04 live proof: 28 of 28 complete, exit 0; snapshots identical)
+state_head: 1bb26f3d7992b98874bf0a85257f6808628acada
 progress:
   total_phases: 5
   completed_phases: 4
   total_plans: 34
-  completed_plans: 33
+  completed_plans: 34
   percent: 80
 ---
 
@@ -32,7 +32,7 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 
 **Milestone:** v0.2 Load All Layers
 **Current phase:** 10 — Baseline Completion Report
-**Status:** Executing Phase 10 (4 of 5 plans complete)
+**Status:** Phase complete — ready for verification
 
 ## Session Log
 
@@ -50,18 +50,18 @@ See: .planning/PROJECT.md (updated 2026-11-04)
 Phase: 10 (Baseline Completion Report) — EXECUTING
 Current Plan: 5
 Total Plans in Phase: 5
-Status: 10-04 complete (completion verdict proven against an independent oracle, leak 0 strand 0, 12 mutants caught; 2059 tests OK); next 10-05 (BLOCKING RPT-04 live proof)
-Last activity: 2026-11-27 — Phase 10 plan 10-04 complete
+Status: 10-05 complete (RPT-04 live proof: dev run 28 of 28 complete, 9 informational, exit 0; work-server run also complete; pre- and post-run snapshots identical); Phase 10 ready for verification
+Last activity: 2026-11-28 — Phase 10 plan 10-05 complete
 
-Progress: [████████░░] 4/5 Phase 10 plans; phases 4/5 ([████████░░] 80%)
+Progress: [██████████] 5/5 Phase 10 plans; phases 4/5 ([████████░░] 80%)
 
 ## Session
 
-**Last session:** 2026-11-27T08:34:01.002Z
-**Stopped at:** Completed 10-04-PLAN.md
+**Last session:** 2026-11-28T05:57:46.780Z
+**Stopped at:** Completed 10-05-PLAN.md
 **Resume file:** None
 
-Next: verify Phase 9 (/gsd-verify-work 9); follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space, D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB)
+Next: verify Phase 10 (/gsd-verify-work 10), then verify Phase 9 (/gsd-verify-work 9); follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space, D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB)
 
 ## Performance Metrics
 
@@ -134,6 +134,7 @@ Next: verify Phase 9 (/gsd-verify-work 9); follow-ups from 09-11: batch-lock kee
 | Phase 10 P02 | 35min | 3 tasks | 5 files |
 | Phase 10 P03 | 30min | 3 tasks | 3 files |
 | Phase 10 P04 | 35min | 2 tasks | 2 files |
+| Phase 10 P05 | live proof (operator run) | 2 tasks | 1 files |
 
 ## Decisions
 
@@ -297,6 +298,7 @@ Next: verify Phase 9 (/gsd-verify-work 9); follow-ups from 09-11: batch-lock kee
 - [Phase 10]: 10-02: verify_reader_tables records write_denied False (never raises) on a permitted zero-row insert; only InsufficientPrivilege counts as denied
 - [Phase 10]: 10-02: loaded row count comes from staging_validation joined on the newest marker (published_at, recorded_at, run_ts desc); no count(*)
 - [Phase 10]: 10-04: a reader proof without a successful login (not_run) is never complete; oracle-proven hardening in decide_order
+- [Phase 10]: 10-05: informational count 9 (not 7) accepted; two new orders placed after the last batch run have no ready notification yet (D-182)
 
 ### Pending Todos
 
