@@ -137,3 +137,8 @@ These answer the questions 10-RESEARCH.md left open, using the recommended optio
 - **D-188 (refines D-185):** the check writes `inventory.json` next to `completion.json` in the same `reports/<ts>/` folder, as the batch does, because `adoption.read_inventory_statuses` reads the newest folder's `inventory.json`.
 - **D-189 (refines D-185):** zero in-scope orders is **not** complete and exits 1, so a vacuous success is impossible.
 - **D-190 (Claude's discretion settled):** the check refuses with the existing `batch_lock_held` reason when the batch advisory lock is visible. It uses a passive `pg_locks` probe that takes no lock, and runs it before the scan and again after the reader proof. New operator actions are `rerun_batch`, `check_reader_access` and `investigate_published_tables`. The one new failure reason is `completion_report_write_failed`.
+
+## Review-time refinements (2026-11-28)
+
+- **D-189 (amended by review WR-01):** exit 0 also requires that the fresh scan found no allowlisted mail it could not classify. A non-zero count makes the result incomplete, exits 1, and adds the scan-wide action `review_unclassified_mail`.
+- **D-190 (amended by review WR-02, WR-03):** a writable reader gets the action `revoke_reader_write`. `reader_login_failed` is recorded only for a refused login (`ReaderLoginRefused`). Any other reader connect fault aborts with `db_connection_failed`: exit 1, no report.

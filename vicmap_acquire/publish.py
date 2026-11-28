@@ -1646,7 +1646,8 @@ def verify_reader_tables(
     An empty password raises ``ReaderRoleUnavailable`` and an empty ``tables``
     raises ``ReaderVerificationFailed``, both before any connection; an invalid
     or duplicate table name raises ``ValueError``. ``ReaderRoleUnavailable`` is
-    otherwise raised only for a failed login. A failing table is recorded in
+    otherwise raised for a refused login or any other connect fault
+    (``ReaderLoginRefused`` marks the refused case). A failing table is recorded in
     its proof, never raised, and never disturbs the next table: the session is
     rolled back after every table. Any other failure becomes
     ``ReaderVerificationFailed`` with no driver text. The session is not

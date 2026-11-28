@@ -7,7 +7,8 @@ reader role. It proves readability by logging in as the reader, never by
 trusting the audit ledger alone. It writes ``reports/<UTC ts>/inventory.json``
 and ``reports/<UTC ts>/completion.json`` and prints one closed-vocabulary line
 per order plus one closing line. It exits 0 only when at least one order was
-checked and every one is complete (D-185, D-189).
+checked, every one is complete, and the scan saw no allowlisted mail it could
+not classify (D-185, D-189, review WR-01).
 
 It never downloads, stages, publishes, locks or writes an audit row. Both
 database passwords (the loader's and the reader's) come only from the
