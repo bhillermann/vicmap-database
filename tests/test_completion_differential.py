@@ -29,7 +29,9 @@ string tables:
   (an unrecognised subject) cannot vouch it saw every order, so the run exits 1
   whatever the verdicts say, even when every order is complete.
 * D-190: the operator actions (``rerun_batch``, ``check_reader_access``,
-  ``investigate_published_tables``) and the reason-to-action table.
+  ``revoke_reader_write``, ``investigate_published_tables``) and the
+  reason-to-action table. Review WR-02: a reader whose write is not denied
+  names ``revoke_reader_write``, never the routine ``check_reader_access``.
 
 If this file ever imports ``ROW_ESTIMATE_TOLERANCE_PERCENT``, the output enums,
 ``in_scope_orders``, ``run_completion_check`` or any underscore helper from
@@ -114,7 +116,8 @@ _PUBLISHED_ACTION = {
     "reader_login_failed": "check_reader_access",
     "select_denied": "check_reader_access",
     "reader_query_failed": "check_reader_access",
-    "write_not_denied": "check_reader_access",
+    # Review WR-02: a writable reader gets its own, more urgent action.
+    "write_not_denied": "revoke_reader_write",
 }
 
 # D-184: a failure the reader proof reports -> the reason it gives.
@@ -1305,7 +1308,7 @@ class DecisionOracleAnchorTest(unittest.TestCase):
     def test_d184_a_write_that_is_not_denied_is_not_complete(self):
         for write_denied in (False, None):
             self.assertBoth(
-                ("incomplete", "write_not_denied", "check_reader_access"),
+                ("incomplete", "write_not_denied", "revoke_reader_write"),
                 [_table(ONE)],
                 [_proof(ONE, write_denied=write_denied)],
             )

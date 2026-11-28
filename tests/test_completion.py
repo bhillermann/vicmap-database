@@ -469,6 +469,44 @@ class CompletionTracerTest(_CliCase):
         self.assertEqual("incomplete", self._completion_json()["result"])
 
 
+class WritableReaderActionTest(_CliCase):
+    """Review WR-02: a reader that can write is the most urgent reader finding
+    and its operator action is not the routine reader access check."""
+
+    def test_a_writable_reader_names_revoke_reader_write(self):
+        proof = _proof(write_denied=False)
+        seams = _Seams([_ledger()], [proof])
+
+        code, stdout, stderr = self._main(seams)
+
+        self.assertEqual((1, ""), (code, stderr))
+        order_line, finished_line = _lines(stdout)
+        self.assertEqual("write_not_denied", order_line["reason"])
+        self.assertEqual("revoke_reader_write", order_line["action"])
+        self.assertEqual("incomplete", finished_line["result"])
+        document = self._completion_json()
+        self.assertEqual(
+            [{"action": "revoke_reader_write", "order_id": "AAA111"}],
+            document["operator_actions"],
+        )
+
+    def test_only_a_writable_reader_maps_to_revoke_reader_write(self):
+        mapped = {
+            reason: action
+            for reason, action in completion._PUBLISHED_PATH_ACTIONS.items()
+            if action is CompletionAction.REVOKE_READER_WRITE
+        }
+        self.assertEqual({CompletionReason.WRITE_NOT_DENIED: CompletionAction.REVOKE_READER_WRITE}, mapped)
+        for reason in (
+            CompletionReason.READER_LOGIN_FAILED,
+            CompletionReason.SELECT_DENIED,
+            CompletionReason.READER_QUERY_FAILED,
+        ):
+            self.assertIs(
+                CompletionAction.CHECK_READER_ACCESS, completion._PUBLISHED_PATH_ACTIONS[reason]
+            )
+
+
 class EstimateStateTest(unittest.TestCase):
     def test_adjacency_is_integer_only(self):
         for reltuples, expected in (
@@ -593,7 +631,7 @@ class PublishedPathTest(unittest.TestCase):
                 self.assertIncomplete(
                     verdict,
                     CompletionReason.WRITE_NOT_DENIED,
-                    CompletionAction.CHECK_READER_ACCESS,
+                    CompletionAction.REVOKE_READER_WRITE,
                 )
 
     def test_a_row_estimate_mismatch(self):

@@ -3380,6 +3380,7 @@ class Phase10VocabularyTest(unittest.TestCase):
                 "review_newer_unauthenticated_message",
                 "rerun_batch",
                 "check_reader_access",
+                "revoke_reader_write",
                 "investigate_published_tables",
             }
         )

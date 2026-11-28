@@ -86,6 +86,10 @@ class CompletionAction(str, Enum):
     REVIEW_NEWER_UNAUTHENTICATED_MESSAGE = "review_newer_unauthenticated_message"
     RERUN_BATCH = "rerun_batch"
     CHECK_READER_ACCESS = "check_reader_access"
+    # Review WR-02: a reader that can write is a broken grant model, the most
+    # urgent reader finding (publish.ReaderWriteNotDenied, T-04-02), so it has
+    # its own action rather than the routine check_reader_access.
+    REVOKE_READER_WRITE = "revoke_reader_write"
     INVESTIGATE_PUBLISHED_TABLES = "investigate_published_tables"
 
 
@@ -294,7 +298,7 @@ _PUBLISHED_PATH_ACTIONS = {
     CompletionReason.READER_LOGIN_FAILED: CompletionAction.CHECK_READER_ACCESS,
     CompletionReason.SELECT_DENIED: CompletionAction.CHECK_READER_ACCESS,
     CompletionReason.READER_QUERY_FAILED: CompletionAction.CHECK_READER_ACCESS,
-    CompletionReason.WRITE_NOT_DENIED: CompletionAction.CHECK_READER_ACCESS,
+    CompletionReason.WRITE_NOT_DENIED: CompletionAction.REVOKE_READER_WRITE,
     CompletionReason.NO_PUBLICATION_MARKER: CompletionAction.INVESTIGATE_PUBLISHED_TABLES,
     CompletionReason.TABLE_MISSING: CompletionAction.INVESTIGATE_PUBLISHED_TABLES,
     CompletionReason.TABLE_REPLACED_SINCE_PUBLICATION: CompletionAction.INVESTIGATE_PUBLISHED_TABLES,
