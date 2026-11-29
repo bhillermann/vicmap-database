@@ -3,9 +3,9 @@ phase: "10"
 slug: "baseline-completion-report"
 # status lifecycle: draft (seeded by plan-phase) → validated (set by validate-phase §6)
 # audit-milestone §5.5 distinguishes NOT-VALIDATED (draft) from PARTIAL (validated + nyquist_compliant: false) (#2117)
-status: draft
-nyquist_compliant: false
-wave_0_complete: false
+status: validated
+nyquist_compliant: true
+wave_0_complete: true
 created: "2026-11-27"
 ---
 
@@ -47,19 +47,19 @@ The live tier needs `VICMAP_TEST_POSTGRES_DSN` and `VICMAP_TEST_POSTGRES_SUPERUS
 
 | Task ID | Plan | Wave | Requirement | Threat Ref | Secure Behavior | Test Type | Automated Command | File Exists | Status |
 |---------|------|------|-------------|------------|-----------------|-----------|-------------------|-------------|--------|
-| 10-01-T1 | 10-01 | 1 | RPT-04 | T-10-01, T-10-06 | Complete only with marker, matching OID and passing reader proof per table; only downloadable/expired rows reach the seams | tracer (CLI + unit, injected runtime) | `python -m unittest tests.test_completion -v` | ❌ W0 (this task creates tests/test_completion.py) | ⬜ pending |
-| 10-01-T2 | 10-01 | 1 | RPT-04 | T-10-08 | Every in-scope order is in completion.json with reason and action; informational orders listed, never counted | unit | `python -m unittest tests.test_completion tests.test_report tests.test_batch_report -v` | ✅ after 10-01-T1 | ⬜ pending |
-| 10-01-T3 | 10-01 | 1 | RPT-04 | T-10-02, T-10-03, T-10-04, T-10-05, T-10-07 | Canary redaction; no write path; batch_lock_held at both probes; zero in-scope exits 1; atomic report; 24 stages / 93 reasons | unit + vocabulary pins | `python -m unittest tests.test_evidence tests.test_completion tests.test_staging.DriverImportPolicyTest tests.test_run_baseline -v` | ✅ | ⬜ pending |
-| 10-02-T1 | 10-02 | 1 | RPT-04 | T-10-10, T-10-14 | Loader snapshot and reader-login proof of one pid-scoped table; audit rows rolled back | tracer (live) | `python -m unittest tests.test_completion_live -v` | ❌ W0 (this task creates tests/test_completion_live.py) | ⬜ pending |
-| 10-02-T2 | 10-02 | 1 | RPT-04 | T-10-09, T-10-11, T-10-15 | Per-table select/write probes agree with has_table_privilege; a denied table never poisons the next | live oracle + unit | `python -m unittest tests.test_completion_live tests.test_publish -v` | ✅ | ⬜ pending |
-| 10-02-T3 | 10-02 | 1 | RPT-04 | T-10-12, T-10-13 | No count statement; loaded count equals exact count; batch lock seen without being taken (pid-derived key) | live + recording-cursor unit | `python -m unittest tests.test_completion_live tests.test_audit -v` | ✅ | ⬜ pending |
-| 10-03-T1 | 10-03 | 2 | RPT-04 | T-10-16, T-10-18 | Real CLI + real scan classification + real audit SQL + real reader login report one table complete | tracer (live end to end) | `python -m unittest tests.test_completion_live -v` | ✅ | ⬜ pending |
-| 10-03-T2 | 10-03 | 2 | RPT-04 | T-10-17, T-10-18, T-10-19 | Revoked table, wrong reader password and far-off estimate exit 1; lock refusal at both probes; audit counts unchanged | live end to end | `python -m unittest tests.test_completion_live -v` | ✅ | ⬜ pending |
-| 10-03-T3 | 10-03 | 2 | RPT-04 | T-10-16, T-10-20 | Both passwords required before any config read; DB failures map to closed codes; default CLI wiring | unit | `python -m unittest tests.test_completion tests.test_staging.DriverImportPolicyTest -v` | ✅ | ⬜ pending |
-| 10-04-T1 | 10-04 | 2 | RPT-04 | T-10-21, T-10-23 | Oracle agrees on one-table published-path enumeration and estimate boundaries; leak 0, strand 0 | differential | `python -m unittest tests.test_completion_differential -v` | ❌ W0 (this task creates tests/test_completion_differential.py) | ⬜ pending |
-| 10-04-T2 | 10-04 | 2 | RPT-04 | T-10-21, T-10-22 | No-delivery, multi-table, exit rule and 5000-case fuzz agree; import independence; twelve mutants caught | differential + fuzz + mutants | `python -m unittest tests.test_completion_differential tests.test_completion -v` | ✅ | ⬜ pending |
-| 10-05-T1 | 10-05 | 3 | RPT-04 | T-10-24 | Suite green with no skips; read-only pre-run snapshot of the local dev database | full suite + read-only snapshot | `python -m unittest discover -s tests -p 'test_*.py'` | ✅ | ⬜ pending |
-| 10-05-T2 | 10-05 | 3 | RPT-04 | T-10-24, T-10-25, T-10-26 | Operator-run live check: 28 complete, 7 informational, exit 0; post-run snapshot unchanged | manual (operator) + read-only report check | `python -c` newest-completion.json check in 10-05-PLAN.md Task 2 | ✅ | ⬜ pending |
+| 10-01-T1 | 10-01 | 1 | RPT-04 | T-10-01, T-10-06 | Complete only with marker, matching OID and passing reader proof per table; only downloadable/expired rows reach the seams | tracer (CLI + unit, injected runtime) | `python -m unittest tests.test_completion -v` | ✅ | ✅ green |
+| 10-01-T2 | 10-01 | 1 | RPT-04 | T-10-08 | Every in-scope order is in completion.json with reason and action; informational orders listed, never counted | unit | `python -m unittest tests.test_completion tests.test_report tests.test_batch_report -v` | ✅ | ✅ green |
+| 10-01-T3 | 10-01 | 1 | RPT-04 | T-10-02, T-10-03, T-10-04, T-10-05, T-10-07 | Canary redaction; no write path; batch_lock_held at both probes; zero in-scope exits 1; atomic report; 24 stages / 93 reasons | unit + vocabulary pins | `python -m unittest tests.test_evidence tests.test_completion tests.test_staging.DriverImportPolicyTest tests.test_run_baseline -v` | ✅ | ✅ green |
+| 10-02-T1 | 10-02 | 1 | RPT-04 | T-10-10, T-10-14 | Loader snapshot and reader-login proof of one pid-scoped table; audit rows rolled back | tracer (live) | `python -m unittest tests.test_completion_live -v` | ✅ | ✅ green |
+| 10-02-T2 | 10-02 | 1 | RPT-04 | T-10-09, T-10-11, T-10-15 | Per-table select/write probes agree with has_table_privilege; a denied table never poisons the next | live oracle + unit | `python -m unittest tests.test_completion_live tests.test_publish -v` | ✅ | ✅ green |
+| 10-02-T3 | 10-02 | 1 | RPT-04 | T-10-12, T-10-13 | No count statement; loaded count equals exact count; batch lock seen without being taken (pid-derived key) | live + recording-cursor unit | `python -m unittest tests.test_completion_live tests.test_audit -v` | ✅ | ✅ green |
+| 10-03-T1 | 10-03 | 2 | RPT-04 | T-10-16, T-10-18 | Real CLI + real scan classification + real audit SQL + real reader login report one table complete | tracer (live end to end) | `python -m unittest tests.test_completion_live -v` | ✅ | ✅ green |
+| 10-03-T2 | 10-03 | 2 | RPT-04 | T-10-17, T-10-18, T-10-19 | Revoked table, wrong reader password and far-off estimate exit 1; lock refusal at both probes; audit counts unchanged | live end to end | `python -m unittest tests.test_completion_live -v` | ✅ | ✅ green |
+| 10-03-T3 | 10-03 | 2 | RPT-04 | T-10-16, T-10-20 | Both passwords required before any config read; DB failures map to closed codes; default CLI wiring | unit | `python -m unittest tests.test_completion tests.test_staging.DriverImportPolicyTest -v` | ✅ | ✅ green |
+| 10-04-T1 | 10-04 | 2 | RPT-04 | T-10-21, T-10-23 | Oracle agrees on one-table published-path enumeration and estimate boundaries; leak 0, strand 0 | differential | `python -m unittest tests.test_completion_differential -v` | ✅ | ✅ green |
+| 10-04-T2 | 10-04 | 2 | RPT-04 | T-10-21, T-10-22 | No-delivery, multi-table, exit rule and 5000-case fuzz agree; import independence; twelve mutants caught | differential + fuzz + mutants | `python -m unittest tests.test_completion_differential tests.test_completion -v` | ✅ | ✅ green |
+| 10-05-T1 | 10-05 | 3 | RPT-04 | T-10-24 | Suite green with no skips; read-only pre-run snapshot of the local dev database | full suite + read-only snapshot | `python -m unittest discover -s tests -p 'test_*.py'` | ✅ | ✅ green |
+| 10-05-T2 | 10-05 | 3 | RPT-04 | T-10-24, T-10-25, T-10-26 | Operator-run live check: 28 complete, 7 informational, exit 0; post-run snapshot unchanged | manual (operator) + read-only report check | `python -c` newest-completion.json check in 10-05-PLAN.md Task 2 | ✅ | ✅ green (operator, 9 informational: two new orders awaiting ready mail) |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
@@ -90,11 +90,11 @@ A second, live oracle compares the reader-login verdict with the catalogue's `ha
 
 ## Wave 0 Requirements
 
-- [ ] `tests/test_completion.py` (created by 10-01-T1)
-- [ ] `tests/test_completion_differential.py` (created by 10-04-T1)
-- [ ] `tests/test_completion_live.py` (created by 10-02-T1)
-- [ ] Edit `tests/test_evidence.py` (pins 92 -> 93, plus `Phase10VocabularyTest` and `CompletionEventTest`; 10-01-T3)
-- [ ] Framework install: none
+- [x] `tests/test_completion.py` (created by 10-01-T1)
+- [x] `tests/test_completion_differential.py` (created by 10-04-T1)
+- [x] `tests/test_completion_live.py` (created by 10-02-T1)
+- [x] Edit `tests/test_evidence.py` (pins 92 -> 93, plus `Phase10VocabularyTest` and `CompletionEventTest`; 10-01-T3)
+- [x] Framework install: none
 
 Each Wave 0 file is created by the tracer task that first needs it, so no task runs against a missing test file.
 
@@ -104,17 +104,25 @@ Each Wave 0 file is created by the tracer task that first needs it, so no task r
 
 | Behavior | Requirement | Why Manual | Test Instructions |
 |----------|-------------|------------|-------------------|
-| Live completion check against the real inbox and the dev database | RPT-04 | Needs the real O365 scan and the operator's database | `python check_baseline.py --config vicmap.dev.toml; echo "exit code: $?"`. Expect 28 complete, 7 informational, exit 0. Optionally repeat with `vicmap.local.toml` (work server). |
+| Live completion check against the real inbox and the dev database | RPT-04 | Needs the real O365 scan and the operator's database | `python check_baseline.py --config vicmap.dev.toml; echo "exit code: $?"`. Expect 28 complete, 7 informational, exit 0. **Done:** 2026-11-27 (dev and work server) and post-fix re-run 2026-11-30 (report 20261129T212119566365Z): 28 complete, 9 informational (74GB9W and K6N7VI are new orders awaiting ready mail), unclassified_mail_count 0, exit 0. Optionally repeat with `vicmap.local.toml` (work server). |
 
 ---
 
 ## Validation Sign-Off
 
-- [ ] All tasks have an `<automated>` verify or a Wave 0 dependency
-- [ ] Sampling continuity: no 3 consecutive tasks without an automated verify
-- [ ] Wave 0 covers all MISSING references
-- [ ] No watch-mode flags
-- [ ] Feedback latency < 60s
-- [ ] `nyquist_compliant: true` set in frontmatter
+- [x] All tasks have an `<automated>` verify or a Wave 0 dependency
+- [x] Sampling continuity: no 3 consecutive tasks without an automated verify
+- [x] Wave 0 covers all MISSING references
+- [x] No watch-mode flags
+- [x] Feedback latency < 60s
+- [x] `nyquist_compliant: true` set in frontmatter
 
-**Approval:** pending
+**Approval:** validated 2026-11-30
+
+---
+
+## Validation Audit
+
+| Audit Date | Gaps found | Resolved | Escalated | Notes |
+|------------|------------|----------|-----------|-------|
+| 2026-11-30 | 0 | 0 | 0 | Every task row covered by committed tests; Phase 10 modules 640 OK and full suite 2076 OK with no skips (live tier on the local dev database). Review fixes WR-01..WR-03 added tests in test_completion, test_completion_live, test_completion_differential, test_evidence and test_publish. 10-05-T2 is the operator-run live proof. |
