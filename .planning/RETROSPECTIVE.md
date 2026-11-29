@@ -51,6 +51,46 @@
 
 ---
 
+## Milestone: v0.2 — Load All Layers
+
+**Shipped:** 2026-11-30
+**Phases:** 5 (6-10) | **Plans:** 34 | **Tasks:** 67
+
+### What Was Built
+- Inbox-wide inventory and redacted report, with origin verification pinned to Exchange's authserv-id (Phase 6)
+- `vicmap_audit` ownership, replace guard and operator-confirmed adoption of `vmadd_address` (Phase 7)
+- Operator-supplied zips by argument or drop folder, gated on trusted evidence (Phase 8)
+- `run_baseline.py` batch with locks, isolation, collision hard-stops, free-space gates, `show_audit.py` and `prune_staging.py` (Phase 9)
+- `check_baseline.py` read-only completion proof through a real reader login; 28/28 complete live (Phase 10)
+
+### What Worked
+- Independent differential oracles plus measured mutants caught real defects in every decision module, including one hardening defect in Phase 10.
+- Operator checkpoints for every live action: the operator ran every real CLI, and the record carries pasted outputs and read-only before/after snapshots.
+- Review → fix → re-review loops closed every critical and warning finding before verification.
+
+### What Was Inefficient
+- The live run filled the Windows host drive under WSL because the free-space checks measured the virtual disk (Phase 9, WR-02). This was fixed with opt-in host-path keys.
+- Work-network instability (a reboot, the Sophos VPN) interrupted long runs until the work server was reached over Tailscale.
+- Bookkeeping slips: `nyquist_compliant` edits landed on the comment line twice, and backlog numbers 999.2/999.3 were reused. Both were fixed at the milestone audit.
+- `phase.complete` repeatedly left STATE progress and the requirement checkboxes stale, so they needed fixing by hand.
+
+### Patterns Established
+- Thin CLI over a library module with an injected runtime; closed-vocabulary output pinned by tests (24 stages, 93 reasons).
+- A passive `pg_locks` probe for read-only tools versus a real advisory lock for writers.
+- A live tier that uses only the local dev database with pid-scoped `livetest_*` objects, never the work server.
+- `index_columns` in the toml for indexes that must survive the drop-and-swap publish.
+
+### Key Lessons
+1. Measure the real disk and the real tool output before framing options; asserted trade-offs get challenged.
+2. A record-keeping field edited by pattern must be checked by its key, not its first match.
+3. A safety rule that fails closed (unclassified mail, unknown login errors) is cheap when the live count is 0. Record the trade-off as an accepted risk.
+
+### Cost Observations
+- Model mix: orchestration on opus; executors, reviewers, verifiers and auditors on sonnet.
+- Notable: the subagent-per-plan model kept the orchestrator context lean across ten-plus checkpoints.
+
+---
+
 ## Cross-Milestone Trends
 
 ### Process Evolution
@@ -58,13 +98,16 @@
 | Milestone | Active days | Phases | Key Change |
 |-----------|-------------|--------|------------|
 | v0.1 | 17 | 6 | Live verification and differential oracles became the acceptance bar; WINDOWS.md ledger for deviations |
+| v0.2 | 61 | 5 | Operator-run live checkpoints with read-only snapshots; review/fix/re-review loops; security and Nyquist audits per phase |
 
 ### Cumulative Quality
 
 | Milestone | Tests | Skipped (live DSNs set) | Test LOC |
 |-----------|-------|-------------------------|----------|
 | v0.1 | 704 | 0 | ~18,300 |
+| v0.2 | 2076 | 0 | ~58,100 |
 
 ### Top Lessons (Verified Across Milestones)
 
-1. (Needs a second milestone to cross-validate.)
+1. Independent differential oracles find defects that hand-written tests miss (v0.1 parsing; v0.2 batch and completion decisions).
+2. Live proof by the operator, with redacted pasted output, is the acceptance bar; agents never run real CLIs.
