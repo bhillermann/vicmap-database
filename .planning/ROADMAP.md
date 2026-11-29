@@ -27,7 +27,7 @@
 - [x] **Phase 7: Audit Foundation and Legacy Adoption** - Durable audit schema exists, every published table has one owning order, and the legacy `vmadd_address` table is adopted by an operator-confirmed action (completed 2026-11-09)
 - [x] **Phase 8: Operator-Supplied Zip Ingestion** - Operator can supply zips for expired orders via CLI arg or drop folder, gated on trusted inbox evidence (completed 2026-11-18)
 - [x] **Phase 9: Batch Orchestrator** - Operator can run one command to process every eligible order with failure isolation, collision protection, and durable idempotent audit records (completed 2026-11-27)
-- [ ] **Phase 10: Baseline Completion Report** - Operator can confirm every downloadable or expired order is published and reader-readable
+- [x] **Phase 10: Baseline Completion Report** - Operator can confirm every downloadable or expired order is published and reader-readable (completed 2026-11-30)
 
 ## Phase Details
 
@@ -168,7 +168,7 @@ Plans:
   2. For every downloadable or expired order confirmed complete, the report reflects that its published tables are readable by `vicmap_reader`, not merely marked published in the audit ledger
   3. Any order not yet complete (awaiting a zip, blocked by a collision, or failed) is named explicitly, so the operator knows exactly what remains before baseline is reached
 
-**Plans**: 5/5 plans executed
+**Plans**: 5/5 plans complete
 
 Plans:
 **Wave 1**
