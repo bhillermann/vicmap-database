@@ -77,7 +77,7 @@ human_verification:
 
 ### Deferred Items
 
-None. Backlog items 999.2 (database-server disk check) and 999.3 (superseded zip retention) are explicitly out of Phase 10's scope per CONTEXT and are backlog entries, not later milestone phases; nothing Phase 10 owes is deferred to them.
+None. Backlog items 999.5 (database-server disk check) and 999.6 (superseded zip retention) are explicitly out of Phase 10's scope per CONTEXT and are backlog entries, not later milestone phases; nothing Phase 10 owes is deferred to them.
 
 ### Required Artifacts
 

@@ -60,7 +60,7 @@ covered_files:
   - vicmap_acquire/report.py
   - vicmap_acquire/runlock.py
   - vicmap_acquire/staging_prune.py
-covered_digest: "v4:sha256:ee45b8ecad1d67f05b7e6f5b1be28b6955f27d0b80ccbc270fd6011a6f6daaae"
+covered_digest: "v4:sha256:f3f06ebf58730fd79add79f74c6d02ec7b434730f968204ef564e317663cfa9b"
 behavior_unverified: 0
 overrides_applied: 0
 coincidental_reliance_items:
@@ -251,7 +251,7 @@ Status changed from `human_needed` to `passed` after these results and decisions
 |---|------|--------|
 | 1 | Review fixes in a live run | **Partly exercised, accepted.** Local dev run `dev-run2.log` (20261127T063818490074Z) with the fixed code: exit 0, 28 skipped_published, 7 not_processed, 0 failed, report written. No order loaded, so the per-order lock re-checks (CR-01) and WR-04 paths ran only in tests. They will be exercised by the next real delivery. Accepted. |
 | 2 | Host-drive free-space precondition | **Accepted as operator configuration.** The WR-02 keys stay opt-in. The `vicmap.toml` example was moved inside `[batch]` (97c3622), because uncommenting it in its old place would have put the keys in the wrong table. The operator enables the keys in their local config. |
-| 3 | D-169 database-server disk | **Deferred to backlog Phase 999.2** (ROADMAP). Phase 10 is the completion report, not unattended operation, so the gap was not moved there. |
+| 3 | D-169 database-server disk | **Deferred to backlog Phase 999.5** (first recorded as 999.2, a number already taken; renumbered 2026-11-30) (ROADMAP). Phase 10 is the completion report, not unattended operation, so the gap was not moved there. |
 | 4 | BATCH-04 collision in a live run | **Accepted as test-backed** (LiveOwnershipGuardTest, LiveClaimRaceTest, preflight tests). |
 | 5 | `prune_staging.py` live | **Verified live on the local dev database.** `--older-than 1d --yes` dropped exactly the two orphaned tables from the interrupted 2026-11-24 run: `vmprop_centroid_20261125t063543z` and `vmprop_parcel_property_20261124t054817z` (449,134,592 bytes). Exit 0. `vicmap_staging` now holds 0 tables, and `vicmap` still holds 78. |
 | 6 | PROHIB-32..42 dispositions | **Accepted as recorded.** This includes PROHIB-37 (traced, not re-proven live) and PROHIB-38 (test-backed redaction). |

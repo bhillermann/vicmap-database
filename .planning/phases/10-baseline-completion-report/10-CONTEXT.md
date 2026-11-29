@@ -14,8 +14,8 @@ The check never downloads, stages, publishes, or writes any audit or table row.
 
 Not in this phase:
 - the systemd timer and failure email (OPS-05);
-- checking the database server's free disk space (backlog 999.2);
-- retention for superseded zips (backlog 999.3);
+- checking the database server's free disk space (backlog 999.5);
+- retention for superseded zips (backlog 999.6);
 - any change to how the batch loads orders.
 
 </domain>
@@ -75,7 +75,7 @@ The operator accepted every proposal ("go with your proposals"). Decisions conti
 
 ### Requirement and roadmap
 - `.planning/REQUIREMENTS.md`: RPT-04 (this phase), plus RPT-03 (redaction) and PUB-04/PUB-05 (the reader contract).
-- `.planning/ROADMAP.md` §Phase 10: the goal and three success criteria. Backlog 999.2 and 999.3 are explicitly out of scope.
+- `.planning/ROADMAP.md` §Phase 10: the goal and three success criteria. Backlog 999.5 and 999.6 are explicitly out of scope.
 
 ### Prior decisions this phase builds on
 - `.planning/phases/09-batch-orchestrator/09-CONTEXT.md`: D-158..D-180. Covers the batch statuses and reasons, the `run_orders` and `outcomes` meaning, `show_audit.py` (D-173), the locks (D-171), and the D-169 gap.
@@ -123,8 +123,8 @@ The operator accepted every proposal ("go with your proposals"). Decisions conti
 ## Deferred Ideas
 
 - First-seen order approval hold: the operator chose automatic loading of genuine DataShare orders. Could return with OPS-05.
-- Database server disk check: backlog 999.2.
-- Superseded zip retention: backlog 999.3.
+- Database server disk check: backlog 999.5.
+- Superseded zip retention: backlog 999.6.
 - Systemd timer and failure-only email: OPS-05, a future milestone.
 
 </deferred>

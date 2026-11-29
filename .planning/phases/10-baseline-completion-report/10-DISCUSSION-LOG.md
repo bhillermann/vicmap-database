@@ -22,5 +22,5 @@ Operator reply: "go with your proposals".
 
 ## Deferred
 - First-seen order hold.
-- Backlog 999.2 and 999.3.
+- Backlog 999.5 and 999.6 (database-server disk check, superseded zip retention).
 - OPS-05.

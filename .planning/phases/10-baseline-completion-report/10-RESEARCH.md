@@ -54,8 +54,8 @@ The operator accepted every proposal ("go with your proposals"). Decisions conti
 
 ### Deferred Ideas (OUT OF SCOPE)
 - First-seen order approval hold: the operator chose automatic loading of genuine DataShare orders. Could return with OPS-05.
-- Database server disk check: backlog 999.2.
-- Superseded zip retention: backlog 999.3.
+- Database server disk check: backlog 999.5.
+- Superseded zip retention: backlog 999.6.
 - Systemd timer and failure-only email: OPS-05, a future milestone.
 </user_constraints>
 
