@@ -12,6 +12,7 @@ Out-of-scope discoveries logged during execution. Not fixed here.
   two real rows (`20260921T060958Z`, `20260924T083137Z`) are canonical, so the D-128 listing is not
   affected. Failing closed may be the intended behaviour; 07-05 or 07-06 should decide whether to
   skip such rows as evidence instead of failing the whole listing.
+  status: acknowledged
 
 ## From 07-06
 
@@ -31,3 +32,4 @@ Out-of-scope discoveries logged during execution. Not fixed here.
   artifact's sha256 (`6a786809...`), so a newer delivery at the live path can no longer change it;
   pointing it at the November file fails on the sha256 assertion (measured). Full suite 1201 OK,
   0 skipped. WINDOWS #17 marked fixed.
+  status: acknowledged

@@ -1,5 +1,27 @@
 # Milestones
 
+## v0.2 Load All Layers (Shipped: 2026-11-30)
+
+**Delivered:** A verified PostGIS baseline of every Vicmap order in the `automations@` inbox. One batch command loads each trusted downloadable or expired order, operator zips complete the expired ones, and a read-only check proves all 28 in-scope orders are published and readable by `vicmap_reader` (78 tables, on the local dev copy and on the work server).
+
+**Phases completed:** 5 phases (6-10), 34 plans, 67 tasks. 236 commits since v0.1 (2026-09-30 to 2026-11-30); 76 source files changed. About 81,400 lines of Python and SQL (about 58,100 tests); 2076 tests pass.
+
+**Key accomplishments:**
+- Inbox-wide inventory (Phase 6): classifies every order from trusted, authenticated DataShare mail, with Exchange's authserv-id pinned, expiry estimated offline, and a redacted report. Differential oracles found 0 leaks.
+- Audit foundation and adoption (Phase 7): append-only `vicmap_audit`, one owning order per published table enforced inside the promotion transaction, and the legacy `vicmap.vmadd_address` adopted for `OK0VUZ` by an operator-confirmed action.
+- Operator zips (Phase 8): `ingest_zip.py --file` and `--drop-folder` accept zips only for cleanly evidenced expired orders, by verified copy with SHA-256 provenance. Proven live with order 1MJGW0.
+- Batch orchestrator (Phase 9): `run_baseline.py` with per-order failure isolation, file and advisory locks, collision hard-stops, free-space gates, idempotent re-runs, `show_audit.py` and `prune_staging.py`. Proven on the work server and the local dev copy.
+- Baseline completion report (Phase 10): `check_baseline.py` proves each order through a real reader login. It reported 28/28 complete with exit 0, and the review fixes make unclassified mail and reader connect faults fail closed.
+
+**Closeout:** override_closeout.
+- Known verification overrides: 0 newly acknowledged, 0 carried forward.
+- The Phase 6-8 verification fingerprints read stale only because Phases 9-10 extended shared files. The operator accepted this at close, with the full suite green and the milestone audit and integration check clean.
+- Four deferred notes from Phases 6-7 were acknowledged (see STATE.md Deferred Items).
+
+**Tech debt:** non-blocking; see [milestones/v0.2-MILESTONE-AUDIT.md](milestones/v0.2-MILESTONE-AUDIT.md) and backlog 999.5 (database-server disk check) and 999.6 (superseded zip retention).
+
+---
+
 ## v0.1 End-to-End Vicmap Import Proof (Shipped: 2026-09-30)
 
 **Delivered:** One real Vicmap ready-order email (order `OK0VUZ`) processed end to end — mailbox → checksummed artifact → immutable manifest → validated PostGIS staging → atomic publication of `vicmap.vmadd_address` (4,222,035 rows) with reader access proven and a redacted EVID-01 summary.
