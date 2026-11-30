@@ -1,334 +1,360 @@
-# Architecture Research
+# Architecture Patterns: v0.3 Scheduling
 
-**Domain:** Batch-orchestrated, fail-closed geospatial ETL pipeline (Vicmap → PostGIS)
-**Researched:** 2026-09-30
-**Confidence:** HIGH — every claim below is grounded in direct reading of this repository's current code (`vicmap_acquire/*.py`, the four CLIs, `vicmap.toml`, `db/provision_vicmap_loader.sql`), not external documentation. Line/function references are cited so they can be re-verified. The one open question (exact subject text for confirmation/issue emails) is flagged explicitly rather than guessed.
+**Domain:** Unattended, systemd-scheduled operation of an existing fail-closed Vicmap -> PostGIS pipeline (NixOS module, failure-only Graph email, retention, disk gates)
+**Researched:** 2026-11-30
+**Scope:** Integration of the v0.3 features with the shipped v0.2 code. Everything about the existing code is read from the repository at HEAD (file and function names cited). Statements about NixOS, systemd, opnix and Exchange are from documentation and are marked with a confidence level.
+**Overall confidence:** HIGH for integration with existing code; MEDIUM for opnix env-file format and Exchange Mail.Send scoping (verify in the phase that builds them).
 
-## Standard Architecture
+## Existing Facts That Constrain The Design
 
-### System Overview
+These were checked in the code and drive every recommendation below.
 
-v0.1 built four sequential, single-order CLIs. v0.2 does **not** replace them — it wraps them with a fifth, additive entry point (a batch orchestrator) that drives the same per-order library functions in a loop, adds an inbox-wide inventory step in front, and adds a durable Postgres audit ledger alongside.
+| Fact | Where | Consequence for v0.3 |
+|------|-------|----------------------|
+| `output_dir`, `run_dir`, `report_dir` are resolved against the **config file's parent directory**, not CWD: `config_root = path.parent.resolve()`. They must be relative, contain no `.`/`..`, and stay under `config_root`. | `config.py` `load_config` (l.437-445), `load_inventory_config` (l.506-516), `read_mailbox.load_discovery_config` (l.592-604) | The TOML must sit **inside** the StateDirectory. A config path in `/nix/store` would put artifacts/runs/reports in the store. `.parent.resolve()` resolves the *directory*, not the file, so a symlink `/var/lib/vicmap-database/vicmap.toml -> /nix/store/...-vicmap.toml` works and needs no core code change. |
+| Every loader enforces **exact key sets** per section; unknown top-level sections other than `inventory`, `operator_zips`, `batch` fail with `config_invalid`. | `config.py` `_OPTIONAL_SECTIONS`, `_INVENTORY_KEYS`, `_BATCH_*_KEYS` | `settings` -> TOML cannot be a free-for-all. Any new section (`notify`, `retention`) or key must be added to `config.py` first, additively and optional, as `[batch]` did for the WR-02 keys. |
+| `drop_dir` must be absolute, not a symlink, and must not equal, contain or sit inside artifacts/runs/reports. Ingested files are **deleted** from it (D-136). | `config.validate_operator_zip_policy` | Default `<state>/drop` is legal (sibling, not inside). It must be writable by the service user (`ReadWritePaths` if outside the StateDirectory). |
+| Secrets are **env vars only**: `O365_AUTH_ID`, `O365_AUTH_SECRET`, `TENANT_ID` (read in `GraphMailbox.__init__`), `VICMAP_DB_PASSWORD`, `VICMAP_READER_PASSWORD` (read in `batch.production_runtime` and `completion_runtime.production_completion_runtime`; both raise `config_invalid` before any other work if missing). | `graph.py` l.94-99, `batch.py` l.2025-2026, `completion_runtime.py` l.109-110 | systemd `EnvironmentFile=` (KEY=VALUE, not the dev shell's `export` shell format) satisfies the contract with zero code change. |
+| Exit codes: `run_baseline.py` batch returns 1 iff any order `failed`/`skipped_disk_space` or the drop folder failed (`batch_plan.exit_code`); `check_baseline.py` returns 0 only when >=1 order checked, all complete, and `unrecognised_subject == 0` (`completion.completion_exit_code`); `prune_staging.py` returns 1 on the first failed drop; argparse usage is 2. `waiting_for_zip` and `held_for_review` are **not** batch failures, but they **do** make the completion check exit 1. | `batch_plan.py` l.428-442, `completion.py` l.478-497, `prune_staging.py` | The scheduled unit's verdict is `check_baseline`'s. An expired order with no operator zip will fail every run (and send email every run) until someone acts. That is correct, but 999.3 and the email body must make it legible. |
+| Stdout carries success events, stderr carries `failure` JSON lines. A failure line is `{"event":"failure","stage":...,"reason":...,"hint":...}` plus optional `order_id`, `target_table`, etc. All values pass project validators (closed `Stage` and `ReasonCode`). | `evidence.SafeFailure`, `render_failure` | Failure lines are already redaction-safe. They can be parsed and put into the email body with no new redaction layer, **if** re-validated against the closed enums first. |
+| Vocabulary pins: `len(Stage) == 24`, `len(ReasonCode) == 93` asserted in three places in `tests/test_evidence.py` (l.1859-1860, 1947-1948, 2109-2110), and a totality test over `_FAILURE_POLICY`. | `evidence.py`, `tests/test_evidence.py` | Every new `ReasonCode` is a deliberate test edit in three places plus a `_FAILURE_POLICY` entry. Budget for it; keep new codes few. |
+| Single-run exclusion: `runlock.acquire_run_lock(run_root)` is a non-blocking `flock` on `<run_root>/.batch.lock` (stdlib only, `O_NOFOLLOW`, `O_CLOEXEC`), plus a Postgres advisory lock (`audit.BATCH_LOCK_KEY`). `ingest_zip.py`, `stage_order.py`, `publish_order.py`, `prune_staging.py` refuse with `batch_lock_held`. `check_baseline` fails if the advisory lock is held. | `runlock.py`, `audit.py` l.1381+ | Anything that mutates `artifacts/` (retention) must take the file lock. Sequential steps in one unit never contend; a manual run overlapping the timer fails closed, as designed. |
+| SIGTERM inside the batch raises `SystemExit` so the run records `interrupted` and keeps its zip and run folder (D-25). | `batch._sigterm_as_exit` | The unit needs a generous `TimeoutStopSec` and the orchestrator must not SIGKILL or race its children. |
+| D-137: an existing `Order_<ID>.zip` + `.provenance.json` are **renamed** into an exclusively created `artifacts/superseded-<%Y%m%dT%H%M%S%fZ>/` (one order per directory). **Nothing in `artifacts/` is ever unlinked today.** Nothing in the code reads `superseded-*` (only `operator_zip.py` creates them; `read_local_zip` looks only at the top level; `leftover_run_directories` scans `runs/`). | `operator_zip._archive_existing`, `archive_existing_pair`, `restore_archived_pair`; `batch.read_local_zip` | Retention is safe with respect to every reader. It is the first code that deletes under `artifacts/`, so it must be narrow, locked and symlink-proof. |
+| Free-space gates: `batch_local.download_space_ok` (>= `[download] max_bytes` free where the zip lands), `unpack_space_ok` (>= `free_space_multiple` x zip size on the `runs/` filesystem), `extra_space_ok` (every `[batch] free_space_check_paths` dir >= `min_free_bytes`, as-configured, OSError = fail). Wired in `batch.production_runtime` as `acquire`'s `space_ok` and `ensure_unpack_space`. Report field `database_free_space` is the constant `"not_checked"` (`report.DATABASE_FREE_SPACE_NOT_CHECKED`, D-169). | `batch_local.py` l.409-470, `batch.py` l.2150-2195, `report.py` l.428, 862 | DB-disk gate = one more closure in the same two places, plus one report-field value and one skip reason. |
+| The audit schema is created **by hand by a superuser** from `db/provision_vicmap_loader.sql` then `db/provision_vicmap_audit_v2.sql`. The loader holds `SELECT, INSERT` only on each audit table. The v2 file has a text test that forbids `REVOKE`, `ALTER`, `DROP`, `TRUNCATE`, `DELETE`, `UPDATE`; D-170 says extend only by **appending new tables**. `provision_vicmap_loader.sql` starts with a non-idempotent `CREATE ROLE ... PASSWORD 'REPLACE_WITH_1PASSWORD_VALUE'` and is structurally text-tested in `tests/test_staging.py`. | `db/*.sql`, `tests/test_audit_provision.py` l.126 | 999.2 (bootstrap) is a prerequisite for any new audit table (999.3) being deployed unattended. |
+| `run_baseline.py --inventory-only` must load no database code (INV-06, WR-07, checked transitively by `tests/test_run_baseline.py`). The batch path imports `vicmap_acquire.batch` lazily. | `run_baseline.py` | A DB-backed annotation (999.3) can never be applied to `--inventory-only` output. It applies to the batch and completion reports, which already hold DB sessions. |
+| The root scripts are **top-level modules**, not a package: `vicmap_acquire/batch.py` does `import run_baseline`, `read_mailbox` etc. There is no `pyproject.toml`. | `batch.py` l.2020, `completion_runtime.py` | `packages.default` is a copy-and-wrap derivation (`lib/vicmap-database/{*.py,vicmap_acquire/}` + `makeWrapper`), not `buildPythonPackage`. The script directory is `sys.path[0]` automatically. |
 
-```
-┌──────────────────────────────────────────────────────────────────────────┐
-│  NEW: Batch Orchestrator (run_baseline.py)                               │
-│  single-run advisory lock → inventory → per-order loop → baseline report │
-└───────────────────────────┬────────────────────────────────────────────┬─┘
-                            │                                            │
-                            ▼                                            │
-┌───────────────────────────────────────────┐                            │
-│  NEW: Inventory (vicmap_acquire/inventory.py)                           │
-│  One mailbox scan → group candidates by order_id → classify each order: │
-│  downloadable | expired_link | confirmation_only | no_notification |    │
-│  order_issue                                                            │
-│  (depends on MODIFIED candidates.py + unchanged graph.py)               │
-└───────────────────────────┬───────────────────────────────────────────┘│
-                            │ per order, sequential, isolated try/except   │
-                            ▼                                             │
-      ┌─────────────────────────────────────────────────────┐            │
-      │  Per-order pipeline — LIBRARY CALLS, not subprocess  │            │
-      │                                                       │            │
-      │  acquire   → download.download_artifact()  (UNCHANGED)│            │
-      │              OR operator_zip.ingest()       (NEW)     │            │
-      │  discover  → discover_order.run_discovery() (UNCHANGED)│           │
-      │  stage     → staging.run_staging()          (UNCHANGED)│           │
-      │  publish   → publish.promote_or_resume()    (UNCHANGED)│           │
-      │                                                       │            │
-      │  guarded by: NEW cross-order collision check          │            │
-      │              NEW audit idempotency short-circuit      │            │
-      └─────────────────────────┬─────────────────────────────┘          │
-                                │ writes                                  │
-                                ▼                                         │
-┌───────────────────────────────────────────────────────────┐            │
-│  NEW: Audit ledger (vicmap_acquire/audit.py)               │            │
-│  vicmap_audit.messages / orders / artifacts / order_layers │            │
-│  / outcomes  — psycopg-isolated, mirrors staging.py's       │            │
-│  connection pattern. Extends the EXISTING vicmap_audit      │            │
-│  schema (staging_validation, publication tables unchanged). │            │
-└───────────────────────────┬───────────────────────────────┘            │
-                            │ read back at end of run                    │
-                            └────────────────────────────────────────────┘
-                                            ▼
-                              NEW: one redacted baseline report
-                              (vicmap_acquire/report.py)
-```
-
-**What does NOT change:** `read_mailbox.py`, `discover_order.py`, `stage_order.py`, `publish_order.py` remain as manual, single-order operator CLIs (still useful for ad-hoc reprocessing, debugging, and the operator-zip re-publish path). `vicmap_acquire/discovery.py`, `naming.py`, `manifest.py`, `extraction.py`, `origin.py` are untouched — none of their contracts are order-count-shaped.
-
-### Component Responsibilities
-
-| Component | Status | Responsibility |
-|-----------|--------|-----------------|
-| `vicmap_acquire/candidates.py` | **MODIFIED** | Subject recognition must stop being an allowlist match (`_subject_order_id` today formats `f"Your DataShare Order {order_id} is ready to download"` once per entry of a pre-known `allowed_order_ids` tuple — candidates.py:171-176) and become a regex-based classifier that extracts `order_id` from *any* subject matching either recognized ready-subject shape, plus confirmation and order-issue shapes. `allowed_order_ids` moves from mandatory allowlist to optional narrowing filter (empty/absent = accept any order from a trusted sender). Sender allowlist and DKIM/DMARC/compauth checks (origin.py) are untouched — they are the real trust boundary and are order-identity-independent already. |
-| `vicmap_acquire/graph.py` | **UNCHANGED** | `iter_message_metadata(cutoff_utc)` already streams *all* messages since a cutoff with no order filtering — it was already inbox-wide. Only the cutoff needs to move far enough back (or become configurable/absent) to cover the full inbox; no code change. |
-| `read_mailbox.py: select_candidate` | **NOT REUSED for inventory** | Picks a single global max across *all* candidates by `(received_datetime, message_id)` (candidates.py:312-335) with no grouping by order — this is fine for today's one-order config but **silently collapses multiple orders into one** if reused as-is. The new inventory step must group by `order_id` first, then apply the same total-order tie-break (`Candidate.selection_key`) *within each group*. This is the most important single-order assumption in the codebase to not carry forward unmodified. |
-| `read_mailbox.py: run_acquisition` | **NOT REUSED for batch acquire** | Re-scans the whole mailbox and single-selects on every call (read_mailbox.py:525-652). Calling it once per order in a loop would re-scan the inbox 34×. The batch orchestrator instead calls the inventory step once, then calls `download.download_artifact` + `write_provenance_sidecar` directly per order (the tail of `run_acquisition`, already independently importable) using the candidate the inventory already found. `run_acquisition`/`run_provenance` remain as the single-order CLI's own orchestration — untouched. |
-| `vicmap_acquire/download.py` | **UNCHANGED** | `download_artifact` already writes to `output_dir / f"Order_{order_id}.zip"` — naturally namespaced per order. `DownloadExpiredOrMissing` (download.py:50-51) already exists as a typed failure and is the exact signal expired-link classification needs; it is currently fatal in `run_acquisition` but the batch orchestrator just needs to catch it per-order instead of letting it abort the whole run. |
-| `discover_order.py: run_discovery` / `DiscoveryConfig` | **UNCHANGED, already order-parametric** | `DiscoveryConfig` carries a single `order_id: str` field (discover_order.py:62-74), not a tuple — it was already built to run for one order at a time. Only `main()` (discover_order.py:257-260) hard-codes `len(run_config.allowed_order_ids) != 1` to pick that one order from `vicmap.toml`. The batch orchestrator calls `run_discovery(config, event_sink=...)` directly with a `DiscoveryConfig` it constructs per order — no changes needed to the function itself. |
-| `vicmap_acquire/naming.py` | **UNCHANGED, but insufficient alone** | Collision detection (`assign_target_table_names`) is deliberately scoped to "two distinct source layers in the same delivery" (naming.py:169-182) and explicitly never persists across calls or opens a connection. It correctly stays that way — cross-*order* collision is a different, new concern layered on top (see below), not a naming.py change. |
-| `vicmap_acquire/staging.py: run_staging` / `StagingPolicy` | **UNCHANGED, already order-agnostic** | `StagingPolicy` (staging.py:138-156) has no order field at all — connection/schema/index config only. Order identity flows entirely through the `manifest` argument passed at call time. Multi-order-safe as-is. |
-| `vicmap_acquire/publish.py: promote_or_resume` / `PublishPolicy` | **UNCHANGED, already order-agnostic** | Same shape as `StagingPolicy` — `PublishPolicy` (publish.py:108-127) carries no order field. `promote_or_resume` runs the D-68 gate and a per-manifest (i.e., per-order) transaction already — this already satisfies "per-order publish transactions." No change needed. |
-| `publish_order.py: main()` / `stage_order.py: main()` | **UNCHANGED** (not reused by the batch path) | Both hard-stop on `len(run_config.allowed_order_ids) != 1` (publish_order.py:112-113, stage_order.py:92-93) and both re-implement an identical `_most_recent_run_directory` helper. These CLI shells stay as manual single-order tools; the batch orchestrator does not invoke their `main()` — it imports and calls `staging.run_staging`/`publish.promote_or_resume` itself. |
-| `vicmap_acquire/inventory.py` | **NEW** | One inbox scan (`graph.iter_message_metadata`), recognizes every trusted-sender message via the modified `candidates.py`, groups by `order_id`, and classifies each order: `downloadable` (has a live-looking ready link), `expired_link` (ready email present but link presumed/verified expired), `confirmation_only` (only a confirmation email, no ready notification yet), `no_notification` (order known only from prior audit history, nothing in current scan window), `order_issue` (an "issue with your order" email present). Returns one record per order with its selected latest candidate. |
-| `vicmap_acquire/audit.py` | **NEW** | The v0.2 durable audit boundary — a new psycopg-isolated module (same isolation discipline as `staging.py`/`publish.py`) owning `vicmap_audit.messages`, `.orders`, `.artifacts`, `.order_layers`, `.outcomes`. Does **not** touch the existing `vicmap_audit.staging_validation`/`.publication` tables — those stay exactly as Phase 3/4 built them. |
-| `vicmap_acquire/operator_zip.py` | **NEW** | Accepts an operator-supplied zip via CLI argument or a drop-folder scan, requires the target order to already have a trusted-email-evidenced row in `vicmap_audit.orders`/`.messages` (confirmation or a now-expired ready email — never a zip with no matching mailbox history), computes SHA-256, writes a provenance sidecar with `source=operator` (extending `download.ArtifactProvenance`'s shape or adding a sibling field), and lands the file at the exact same path `download_artifact` would have used (`artifacts/Order_{id}.zip`) so `discover_order.run_discovery` is completely unaware of provenance. |
-| `run_baseline.py` (or similar) | **NEW** | The batch orchestrator: takes a single-run lock, runs inventory once, iterates orders in a deterministic order, checks audit idempotency (skip if already fully published for the current artifact digest), enforces the cross-order collision hard-stop, calls acquire → discover → stage → publish as library calls with per-order try/except isolation, records an outcome row per order per stage, and finally builds the baseline report. |
-| `vicmap_acquire/report.py` | **NEW** | Reads back `vicmap_audit.orders`/`.artifacts`/`.outcomes` (not the `runs/` filesystem tree — Postgres audit is the authoritative history per the project's own constraint) and assembles the one redacted baseline report: every order, its layers, status, and outstanding operator actions. Decoupled from any single run — can be regenerated at any time from durable state alone. |
-
-## Recommended Project Structure
+## Recommended Architecture
 
 ```
-vicmap_acquire/
-├── candidates.py        # MODIFIED — subject classifier, not allowlist matcher
-├── graph.py              # unchanged
-├── origin.py             # unchanged
-├── download.py           # unchanged
-├── extraction.py         # unchanged
-├── discovery.py          # unchanged
-├── naming.py              # unchanged
-├── manifest.py            # unchanged
-├── staging.py             # unchanged
-├── publish.py             # unchanged
-├── evidence.py            # MODIFIED — new ReasonCode/Stage entries only (additive)
-├── inventory.py           # NEW — inbox-wide scan + per-order classification
-├── operator_zip.py        # NEW — CLI-arg / drop-folder intake, trust-bound
-├── audit.py               # NEW — vicmap_audit ledger boundary (psycopg-isolated)
-└── report.py              # NEW — baseline report assembly from audit state
+ systemd timer  vicmap-database.timer  (OnCalendar raw string, Persistent=true, RandomizedDelaySec)
+        |
+        v
+ vicmap-database.service   Type=oneshot, User=scheduler.user, StateDirectory=vicmap-database
+   EnvironmentFile=<environmentFile>   (O365_*, TENANT_ID, VICMAP_DB_PASSWORD, VICMAP_READER_PASSWORD)
+   OnFailure=vicmap-database-notify.service
+   ExecStart=vicmap-run-scheduled --config <store toml> --state-dir $STATE_DIRECTORY     [NEW]
+        |
+        |  step 0  preflight (in-process): link <state>/vicmap.toml -> store toml, load_* all configs,
+        |          secrets present, write last-run.json {state: "running"}
+        |  step 1  prune_artifacts.py   --keep N --yes                                  [NEW CLI, 999.6]
+        |  step 2  run_baseline.py      --config <state>/vicmap.toml   (drop folder inside batch)
+        |  step 3  check_baseline.py    --config <state>/vicmap.toml
+        |  step 4  prune_staging.py     --older-than 7d --yes                          [existing CLI, first automated use]
+        |  (each is a subprocess; stdout/stderr forwarded to journal; failure lines captured)
+        |  final   last-run.json {state: "finished", steps: [...], failures: [...]}; exit 0 or 1
+        v
+ on non-zero / timeout / signal / exec failure
+ vicmap-database-notify.service   Type=oneshot, separate EnvironmentFile (Mail.Send credential only)
+   ExecStart=vicmap-notify-failure --config <state>/vicmap.toml                        [NEW CLI]
+        -> reads last-run.json (and the unit result systemd passes via %n / MONITOR_* env) -> Graph sendMail
 
-read_mailbox.py             # unchanged (single-order CLI kept for manual use)
-discover_order.py           # unchanged
-stage_order.py              # unchanged
-publish_order.py            # unchanged
-run_baseline.py             # NEW — batch orchestrator CLI (the fifth entry point)
-
-db/
-├── provision_vicmap_loader.sql       # unchanged
-├── provision_vicmap_audit_v2.sql     # NEW — messages/orders/artifacts/order_layers/outcomes DDL + grants
-└── adopt_promarker_publication.sql   # NEW, one-time — backfills a vicmap_audit.publication row for
-                                       # vicmap.vmadd_address so OK0VUZ resumes instead of UNPROVEN
-
-drop/                        # NEW, gitignored — operator-zip drop folder (name TBD in planning)
+ Optional, off by default:
+ vicmap-database-bootstrap.service  Type=oneshot, User=postgres, Before=vicmap-database.service     [NEW, 999.2]
+   CREATE DATABASE guard, provision SQL, audit v2 SQL (idempotent)
 ```
 
-### Structure Rationale
+### Component Boundaries
 
-- **New files stay inside `vicmap_acquire/` alongside their siblings**, matching this repo's existing convention of one boundary module per architectural concern (evidence.py, staging.py, publish.py) rather than introducing a new top-level package.
-- **`run_baseline.py` sits at the repo root next to the other four CLIs**, following the established `verb_noun.py` naming and "frozen policy loaded from `vicmap.toml`, one ordered orchestration seam" shape — but it is explicitly a fifth, additive entry point, never a replacement for the other four.
-- **`audit.py` is a new psycopg-importing boundary module.** The codebase-map's stated constraint "Only `vicmap_acquire/staging.py` imports psycopg (D-41)" is already stale — `publish.py` independently opens its own connections (`publish.py:_connect`, `_connect_for_audit_read`, `_connect_as_reader`). The real, still-live pattern is: *each* boundary module isolates its own driver import and defines its own typed exception hierarchy; nothing shares a connection pool or a base exception across modules. `audit.py` should follow that same discipline (its own `AuditStoreFailure` hierarchy, its own `_connect`), not try to route through `staging.py` or `publish.py`.
-- **DDL lives in `db/` as a second reviewable, by-hand-run script**, matching `provision_vicmap_loader.sql`'s own pattern (D-60: no Phase 3/4 code path ever executes it; an operator runs it once as superuser). The v0.2 audit tables should follow the same append-only-grant discipline already proven for `staging_validation`/`publication` (SELECT+INSERT only, no UPDATE/DELETE, to `vicmap_loader`).
+| Component | New / Modified | Responsibility | Communicates With |
+|-----------|----------------|----------------|-------------------|
+| `flake.nix` | **Modified** | Share one `pythonEnv` between devShell and `packages.default`; add `packages.default`; add `flake.nixosModules.default`; optional `checks`. | nixpkgs, existing `python-o365`, `projDataDir` |
+| `nix/module.nix` (new file) | **New** | Options, TOML rendering (`pkgs.formats.toml`), timer, service, notify unit, optional bootstrap unit, hardening. | `self.packages` |
+| `run_scheduled.py` + `vicmap_acquire/scheduled.py` | **New** | Sequence the steps, own the config symlink, capture failure lines, write `last-run.json`, aggregate exit code. Thin CLI + library with injected `runner`/`clock` (house style). | The four existing CLIs as subprocesses; `config.load_*` in-process |
+| `prune_artifacts.py` + `vicmap_acquire/artifact_prune.py` | **New** | List-by-default, `--yes` to delete: superseded-zip retention (and optionally old `reports/`). Takes the run lock. No DB driver. | `runlock`, `config`, `evidence` |
+| `notify_failure.py` + `vicmap_acquire/notify.py` | **New** | Build a closed-vocabulary email from `last-run.json`; send via Graph. | `graph` (shared credential helpers), `evidence` enums |
+| `vicmap_acquire/config.py` | **Modified (additive)** | Optional `[notify]`, `[retention]` sections and optional `[batch]` DB-disk keys, each with its own loader and `_OPTIONAL_SECTIONS` entry. | `read_mailbox`, new loaders |
+| `vicmap_acquire/batch.py` (`production_runtime`) | **Modified (small)** | One `db_space_ok` closure wired beside `extra_space_ok`; read resolutions once for the report (999.3). | `batch_local`, `audit` |
+| `vicmap_acquire/batch_local.py` | **Modified (small)** | `db_space_ok(path, minimum)` (same shape as `extra_space_ok`). | none |
+| `vicmap_acquire/report.py` | **Modified** | `database_free_space` value set; `resolved_actions` + `totals.resolved_actions` for batch and completion reports. Both are schema-visible changes with test updates. | `audit` read model |
+| `vicmap_acquire/evidence.py` | **Modified (additive)** | New `ReasonCode`s (target: 1-3), `_FAILURE_POLICY` rows, pin edits. | everything |
+| `vicmap_acquire/audit.py` | **Modified (additive)** | `read_order_resolutions`, `record_order_resolution` (SELECT/INSERT only). | `db/provision_vicmap_audit_v2.sql` |
+| `db/provision_vicmap_audit_v2.sql` | **Modified (append only)** | `vicmap_audit.order_resolutions` table + `GRANT SELECT, INSERT` to the loader. | provisioning |
+| `db/bootstrap_vicmap_database.*` + loader SQL guard | **New / Modified** | 999.2, see below. | postgres superuser (peer auth) |
+| `resolve_order.py` | **New** | Operator CLI that records a resolution (999.3). | `audit`, `run_baseline.scan_inventory` |
+| `read_mailbox.py`, `discover_order.py`, `stage_order.py`, `publish_order.py`, `ingest_zip.py`, `run_baseline.py`, `check_baseline.py`, `prune_staging.py`, `graph.py` read path | **Unchanged** | The scheduled run composes them as they are. | |
 
-## Architectural Patterns
+### Data Flow
 
-### Pattern 1: Batch orchestrator calls library seams directly, not CLI subprocesses
+1. Timer fires; systemd starts `vicmap-database.service` with `StateDirectory` created and owned by the scheduler user, secrets in the environment.
+2. `run_scheduled.py` links `<state>/vicmap.toml` to the store TOML (atomic `symlink` + `os.replace`), then loads every config section (`load_config`, `load_inventory_config`, `read_mailbox.load_discovery_config`/`load_database_config`, `load_batch_config`, the new loaders) so a bad `settings` fails in seconds with `config_invalid`, before Graph or Postgres are touched.
+3. Each step runs as `sys.executable <script>.py --config <state>/vicmap.toml`. The orchestrator forwards both streams line by line to its own stdout/stderr (journal) and keeps the last few **valid** `failure` lines per step. Validity means: parses as a JSON object, `event == "failure"`, `reason` in `{r.value for r in ReasonCode}`, `stage` in `{s.value for s in Stage}`; only those keys are kept. Anything else is journaled but never reaches the status file or email.
+4. All steps always run once preflight passes (a failed batch must still get a completion verdict and staging prune). Exit code is 1 if any step is non-zero.
+5. `last-run.json` is written `running` at the start and `finished` at the end (atomic temp + rename, mode 0600), holding step names, exit codes, durations, report directory names and the captured failure lines. No paths other than bare report directory names.
+6. systemd evaluates the unit result. On failure it starts the notify unit, which reads `last-run.json` and sends one email. A `running` state or a missing/stale file is itself diagnostic: "unit failed before the orchestrator finished (timeout, kill, exec failure); see `journalctl -u vicmap-database`".
 
-**What:** The three later stages (`discover_order.run_discovery`, `staging.run_staging`, `publish.promote_or_resume`) are already fully order-parametric functions that take an explicit config/manifest object and an injectable `event_sink`. None of the three has an order-count assumption baked into its own body — the `len(allowed_order_ids) != 1` guard lives only in each CLI's `main()`.
+## Decisions On The Specific Questions
 
-**When to use:** For every stage after inventory/acquire, in the batch orchestrator's per-order loop.
+### 1. Single entrypoint: a new Python orchestrator, not a shell wrapper
 
-**Trade-offs:** In-process library calls avoid 4×N process-startup costs (Nix/Python/O365-SDK/psycopg init), keep the single-run lock and audit connection alive across the whole batch, and let per-order exception handling use the exact typed exception hierarchies these functions already raise (`ArchiveFailure`, `DiscoveryFailure`, `NamingFailure`, `ManifestFailure`, `StagingFailure`, `PublishFailure`) — no new failure taxonomy needed. The cost is that a single Python process failure (OOM, unhandled signal) can now take down an in-flight batch rather than just one CLI invocation; the single-run lock and per-order outcome recording (write *before* attempting the next stage, not just at the end) mitigate this by making a crash mid-batch resumable rather than silently incomplete.
+**Recommendation: `run_scheduled.py` (+ `vicmap_acquire/scheduled.py`), invoking the existing CLIs as subprocesses.**
 
-**Example (conceptual, not literal code from the repo):**
+Why not shell:
+- The project rule is that **every behaviour is pinned by tests with injected seams** (2076 tests, differential oracles). A bash wrapper is untested glue at exactly the place where exit-code aggregation, "run all steps then fail" and failure-line capture live. In Python it is a small library with a `runner` seam.
+- It must do things shell does badly and safely: validate captured stderr lines against the closed enums, write an atomic status file, and honour SIGTERM without killing a batch that is recording `interrupted`.
+- It needs the config-loading preflight (a Python call, not a CLI), and the config symlink step.
+
+Why subprocess rather than calling `main()` in-process:
+- Preserves each CLI's own exit-code contract, lazy-import discipline (INV-06) and SIGTERM handler without sharing process state. The batch holds `flock` and an advisory-lock session; `O_CLOEXEC` already keeps `ogr2ogr` from inheriting it.
+- Per-step timeouts and stream capture are one `subprocess` argument.
+- Tests inject a fake runner returning `(exit_code, stderr_lines)`; nothing needs a database.
+
+Rules for the orchestrator:
+- No secrets handling beyond passing `os.environ` through. It never prints, logs or stores env values.
+- On SIGTERM: set a flag, **forward nothing extra** (systemd already signals the whole cgroup), wait for the current child, skip remaining steps, write `finished` with `interrupted`, exit 1. Module sets `TimeoutStopSec = "10min"` so the batch can record its finish.
+- Exit codes: 0 all steps 0; 1 any step non-zero or orchestrator fault; 2 usage. No new numeric vocabulary; the per-step detail is in `last-run.json`.
+- Step list is data (an ordered tuple), so a future phase can add a step without restructuring.
+
+Step order and the one deliberate deviation from the milestone text: put **zip retention first**, then batch, check, staging prune. Reason: the free-space gates fail an order with `skipped_disk_space` (exit 1). With a fortnightly schedule, pruning *after* the batch means a disk-full skip persists for two weeks; pruning before lets the run self-heal. Retention before the batch costs nothing (it only touches `superseded-*`, and the batch will add at most one new directory per updated order, so the steady state is `keep + 1`). If the operator prefers the literal order, it is a one-line change in the step tuple.
+
+Staging prune automation is a **decision change**: `prune_staging.py`'s docstring says "It is never run automatically" (D-168). Automating a `DROP TABLE` needs operator sign-off. Mitigations already in the tool: no CASCADE, per-table transaction, marker re-check under the table lock, strict `--older-than`. Recommend `7d` (not `24h`) as the module default and an option `retention.stagingOlderThan`, because a hand-staged table may be waiting on `publish_order.py`.
+
+### 2. Failure email: `OnFailure=` unit, fed by a status file (not in-process)
+
+**Recommendation: a separate `vicmap-database-notify.service` triggered by `OnFailure=`, running `notify_failure.py`, which reads `last-run.json`.** The orchestrator never sends mail.
+
+| Concern | In-process at end of run | `OnFailure=` + notifier (recommended) |
+|---------|--------------------------|----------------------------------------|
+| Missing `EnvironmentFile`, `StateDirectory` fault, exec failure | Never sent (Python did not start) | Sent |
+| `TimeoutStartSec` kill, OOM-kill, SIGKILL, node crash mid-run | Never sent | Sent (unit result is failure) |
+| Mail.Send credential exposure | Lives in the process that unzips untrusted archives and drives GDAL | Lives only in the notify unit's environment |
+| Per-run context | Native | Needs a status file (small, closed vocabulary) |
+| Mail failure masks run failure | Possible | Independent; notify unit failing is separately visible, and it has **no** `OnFailure=` (no loops) |
+
+The Mail.Send credential is the strongest reason. PROJECT.md already flags that Mail.Send changes the trust posture of a read-only-but-tenant-wide credential. Keeping the send credential out of the batch process is the one structural mitigation available inside this repo; Exchange-side scoping (below) is the other.
+
+Notify unit details:
+- Same user as the scheduler (it must read `last-run.json`), its own `EnvironmentFile` (`notify.environmentFile`) holding **only** the mail credential, `ReadOnlyPaths=<state>`, no `StateDirectory` write needs.
+- Non-secret mail settings (`sender`, `recipients`) go in an optional `[notify]` section of `vicmap.toml` (additive in `config.py`, own loader, keys exact, recipients validated as plain addresses, bounded count). This keeps the "one toml is the whole non-secret policy" convention (D-152) instead of inventing a second config file.
+- Email content is **closed**: subject `vicmap-database: run failed (<step> <reason>)`, body = step table (name, exit code, duration), the validated failure lines (`stage`, `reason`, `hint`, optional `order_id`), report directory names, counts from `batch.json`/`completion.json` totals if readable, and the pointer `journalctl -u vicmap-database`. No paths, URLs, senders, subjects or message IDs (PROHIB-38, RPT-03).
+- Failure-only (project decision). One known blind spot to record, not solve: failure-only email cannot detect that the timer **never fired** (host off beyond Persistent catch-up, unit disabled). Note for the roadmap as an accepted gap.
+
+Exchange-side scoping (MEDIUM confidence, from Microsoft Learn: "Role Based Access Control for Applications in Exchange Online"): application `Mail.Send` granted in Entra is tenant-wide. Microsoft documents RBAC for Applications as the replacement for Application Access Policies, assigning the "Application Mail.Send" role to a service principal with a custom management scope limited to the sending mailbox. The Mail.ReadWrite application role does not include send. Use a **second app registration** for notification (separate secret, only Mail.Send, scoped to one sender mailbox) rather than adding Mail.Send to the existing read credential. Whether an Entra-level `Mail.Send` grant overrides the RBAC scope must be confirmed in the tenant before sign-off; this is the operator decision the milestone already reserves.
+
+### 3. Config and state paths under StateDirectory
+
+Facts: paths resolve from the config file's directory; dirs are relative; the config root must be where state lives.
+
+**Recommendation: no change to path resolution. The orchestrator maintains `<state>/vicmap.toml` as a symlink to the Nix-rendered file and passes that path as `--config` to every child.**
+
+- Module: `settings` rendered with `pkgs.formats.toml` into the store. Defaults mirror the tracked `vicmap.toml` for every required key (`[mailbox]`, `[download]`, `[extraction]`, `[discovery]`, `[database]`, `[inventory]`, `[batch]`). Relative dirs stay `artifacts`, `runs`, `reports`, so `<state>/artifacts`, `<state>/runs`, `<state>/reports`.
+- `StateDirectory=vicmap-database`, `StateDirectoryMode=0750`, `UMask=0077`. `WorkingDirectory=<state>` is set for tidiness only; nothing depends on CWD.
+- `drop_dir` defaults to `<state>/drop` (legal: sibling of artifacts/runs/reports). Option `dropFolder` accepts another absolute path; the module then adds it to `ReadWritePaths`. It must not be a symlink and the service user must be able to write it (the drop-folder step refuses otherwise, `ingest_zip.py` exit 1 semantics).
+- The symlink is refreshed on every run (atomic `os.symlink` to a temp name + `os.replace`). Operators can run the CLIs by hand with `--config /var/lib/vicmap-database/vicmap.toml` as the same user (e.g. `sudo -u <user> vicmap-run-baseline ...`), seeing exactly what the timer sees.
+- Do **not** add a `--state-dir` override to `config.py`. It would touch three loaders and the containment tests for no gain.
+- Do not use `DynamicUser=` (the option set names a `scheduler.user`, and `/var/lib/private` indirection plus opnix file ownership make it awkward). `.parent.resolve()` would still work, but the benefit is not there.
+
+Validation: a Nix `checks` derivation that renders the default `settings` and runs the five `load_*` functions against it in a temp dir (needs the free-space paths to exist if set; keep them unset in the check). This catches a mis-typed default at `nix flake check` instead of at 03:00. The runtime preflight (step 0) is the second net.
+
+Secrets (default path): `environmentFile` (KEY=VALUE) -> `EnvironmentFile=`. systemd reads it as root, so the service user needs no read access.
+
+opnix (MEDIUM/LOW; verify in the module phase): the opnix README documents `services.onepassword-secrets` with `secrets.<name>.{reference, owner, services}` producing per-secret **files**, and does not document a dotenv or `EnvironmentFile` output (its env export is for devshells). So the optional opnix integration should use per-secret files and systemd `LoadCredential=NAME:/path`, and the orchestrator should copy `$CREDENTIALS_DIRECTORY/<NAME>` into the child environment for the five known names (about 15 lines, allow-listed, in `scheduled.py`; no change to the env-var contract in `graph.py`/`batch.py`). Do not make the module import opnix; gate on `config.services ? onepassword-secrets` or just accept paths.
+
+### 4. Reusing the Graph auth module for sending
+
+`GraphMailbox` is deliberately read-only and closed: it rejects any folder but `Inbox`, never exposes SDK message objects, and its tests expect GETs only. **Do not extend or subclass it.** Add a sibling `GraphMailer` in `vicmap_acquire/notify.py` that reuses the same *pieces*:
+
+- the same `Account(credential_pair, auth_flow_type="credentials", tenant_id=..., token_backend=MemoryTokenBackend())` construction and the same `.default` scope request;
+- `graph._suppress_provider_logging()` (dependency logs stay silenced) and `graph._is_nonblank`;
+- the same `GraphAuthenticationFailed`/`GraphFailure` family so authentication faults keep the existing closed reasons (`authentication_failed`, `graph_auth_failed`).
+
+If the duplication of ~10 lines of credential parsing bothers review, extract a private `_build_account(credentials, tenant_id, account_factory)` in `graph.py` used by both, with the existing graph tests as the regression net. Either is fine; extracting touches a hot, heavily tested file, so prefer the sibling.
+
+Sending via O365 2.1: `account.new_message(resource=<sender>)`, set `.to`, `.subject`, `.body` (plain text), then `message.send(save_to_sent_folder=False)`. Verified in the installed `O365/message.py`: a new (draft-with-no-id) message posts to `/sendMail` with `saveToSentItems=false` and **returns `False` on a 4xx/5xx response rather than raising**, so the caller must check the return value and map it to a closed failure (`notify_send_failed`). Inject an `account_factory` exactly as `GraphMailbox` does so tests never touch the network.
+
+New credential env var names (distinct from the read credential so the two can never be confused): `VICMAP_NOTIFY_AUTH_ID`, `VICMAP_NOTIFY_AUTH_SECRET`, `VICMAP_NOTIFY_TENANT_ID`. Closed failure reasons to add (keep to the minimum): `notify_config_invalid`/reuse `config_invalid`, `notify_send_failed`. The notifier's own failure is rendered as one stderr failure line and exit 1, visible in the journal and in the notify unit's failed state.
+
+### 5. Where resolved-order annotations live (999.3)
+
+**Recommendation: a new append-only table `vicmap_audit.order_resolutions`, read by the batch and completion runtimes and applied as an annotation in their reports. Report-only: it changes no exit code and no processing decision.**
+
+Why the audit table and not `settings`/TOML:
+- The 999.3 contract is "visible and auditable; annotate, never hide or rewrite; untrusted sender must not drive processing (D-95)". A table gives who, when, why and the evidence it was bound to, append-only (loader has `SELECT, INSERT` only; "unresolve" is a later row, latest wins). A Nix list loses timestamps and can be edited silently.
+- It follows D-170 exactly (append a table and a grant to `provision_vicmap_audit_v2.sql`; no column added to an existing table; the text test forbids `ALTER`/`DROP`/`UPDATE`/`DELETE`/`REVOKE`/`TRUNCATE`).
+
+Shape (columns validated like their neighbours): `order_id` (`^[A-Za-z0-9]+$`), `message_fingerprint` (`^[0-9a-f]{8,64}$`, the **evidence message being resolved**), `action` (the `OperatorAction` value, closed `^[a-z_]+$`), `resolution` (closed set, e.g. `cancelled`, `belongs_to_other_order`, `zip_already_held`, `not_needed`), `resolved_by` (short token `^[a-z0-9_-]{1,32}$`), `recorded_at`. Primary key `(order_id, message_fingerprint, action, recorded_at)`; read = latest row per `(order_id, message_fingerprint, action)`.
+
+Binding to the message fingerprint is the safety property: a **new** message for that order (including one from an untrusted sender) has a different fingerprint and therefore re-opens the action; an attacker cannot pre-resolve anything, and a resolution can never cause a download or load. This mirrors the existing `--accept-review ORDER:FP` identity (`run_baseline._accept_review`), which is the precedent to copy.
+
+Write path: new `resolve_order.py --order ID --message-fp FP --action A --reason R`, run by the operator as the loader role (`VICMAP_DB_PASSWORD`). It must take the evidence from a **fresh authenticated scan** (`run_baseline.scan_inventory`, as `ingest_zip.py` does, D-139) and refuse a pair that is not a currently reported operator action. This is the same "never trust a report file on disk" rule.
+
+Read path: `batch.production_runtime` already holds an audit policy; read resolutions once and hand them to `report._batch_operator_actions` (and the completion report's equivalent). Matching actions move from `operator_actions` to a new `resolved_actions` list carrying resolution, resolver and time, so nothing is hidden; `totals.operator_actions` counts open actions only and `totals.resolved_actions` is added. `run_baseline.py --inventory-only` stays unannotated (INV-06 forbids DB access there); document this.
+
+Why report-only: the exit code of `check_baseline` depends on in-scope (downloadable/expired) orders being published, not on operator actions. The examples in the backlog item (cancelled, phantom, held zips) are not blockers of that verdict. If the operator later wants a resolution to exclude an order from the completion verdict, that is a separate, riskier decision (it weakens RPT-04) and should be a new requirement, not a side effect.
+
+This is the lowest-value, most independent item in the milestone. It adds the only new DDL, so schedule it last and make it droppable.
+
+### 6. Retention vs the D-137 supersede logic (999.6)
+
+**Recommendation: `prune_artifacts.py --keep N [--yes]` (list by default, like `prune_staging.py`), holding the run file lock, deleting only whole `superseded-*` directories that fall outside "newest N per order".**
+
+Behaviour:
+- Take `runlock.acquire_run_lock(run_root)`. Held -> `batch_lock_held`, exit 1 (the existing code). The file lock alone is sufficient: retention touches only the filesystem, and every `artifacts/` mutator (batch, `ingest_zip.py`) takes this lock. No DB lock, no psycopg import (keeps the D-41 driver rule trivially true).
+- Enumerate `artifacts/` with `os.scandir`, `follow_symlinks=False`. Candidate = a real directory matching `^superseded-[0-9]{8}T[0-9]{12}Z$` (the exact shape `report_directory_name` produces). Inside, accept only the two exact names `Order_<ID>.zip` and `Order_<ID>.provenance.json` as regular files (`lstat`, never follow). Anything else in the directory makes that directory **skipped and reported**, not deleted.
+- Group by order ID from the file names (one order per directory by construction). Sort by directory name (fixed-width timestamp, so lexicographic = chronological). Keep the newest `N` per order, delete older ones: zip first, then sidecar, then `rmdir`, mirroring D-137's "zip first" ordering. A crash between steps leaves a sidecar-only or empty directory, which the next run completes (the same "and/or" tolerance `_archive_existing` already has).
+- Never touch top-level `Order_<ID>.zip`/sidecar, `runs/`, the drop folder or anything not matching the exact shape. Never use `shutil.rmtree` on a path derived from a listing; delete the two named files and `rmdir`.
+- Output: closed-vocabulary success lines (`artifact_pruned`, `artifact_prune_finished` with counts and byte totals, order ID, directory name only). Success events need new `SuccessEvent` constructors; that adds an event name (the pins are on Stage/ReasonCode counts, but there are event-vocabulary tests too, check in the phase).
+- Idempotent and safe to re-run; no audit row needed. `artifacts` rows in Postgres key on SHA-256 and byte count, not paths, so deleting an old file loses no ledger fact. Record that in the CLI docstring because D-137's "nothing is ever unlinked" is being deliberately narrowed.
+
+Race analysis: `_archive_existing` creates `superseded-<ts>` exclusively under the same lock; `_restore_archived` operates only on the directory it just created. Retention cannot interleave with either because all three hold the run lock. A pre-existing half-state (a crash that left an archived pair) is just another candidate.
+
+Default `keep`: 2 (rollback + one more). 28 orders at about 250 MB is the order of 14 GB at most. Operator decision; the backlog item's "keep the last N per order" leaves N open.
+
+Adjacent growth to flag, not necessarily build: `reports/<ts>/` accumulates two directories per scheduled run (small JSON, but unbounded); leftover `runs/<order>/<ts>/` from failed orders (the STATE.md follow-up cites 7 folders, about 5 GB) are intentionally kept as evidence. Recommend an optional `--reports-keep-days` in the same CLI and **report-only** treatment for leftover run folders (they are already listed in `batch.json` `leftovers`). Deleting failed-run evidence unattended is a separate decision.
+
+### 7. DB-disk check placement (999.5)
+
+**Recommendation: a new `db_space_ok` closure beside `extra_space_ok` in `batch.production_runtime`, called inside `ensure_unpack_space`, backed by two new optional `[batch]` keys.**
+
+- Keys (optional, together or not at all, same pattern as the WR-02 pair): `db_free_space_path` (absolute existing directory, validated at config load exactly like `_free_space_check_paths`) and `db_min_free_bytes`. Config-load validation matters: `is_dir()` needs search permission on the whole path.
+- Placement: `ensure_unpack_space` is the last order-specific gate before discovery and staging, i.e. immediately before any database work, and is where `batch_local.extra_space_ok` already sits. A download gate is the wrong place (the download never touches the database). Skip semantics are unchanged: `StepFailure(..., status=OrderRunStatus.SKIPPED_DISK_SPACE)`; zip and sidecar stay; exit 1; the order retries next run.
+- New reason `batch_insufficient_space_for_database` (+1 on the `ReasonCode` pin, update the three assertions and `_FAILURE_POLICY`). Reusing `..._FOR_UNPACK` would make the report lie about which disk is short.
+- Report: `database_free_space` changes from the constant `"not_checked"` to a closed set `{"not_checked", "checked"}` (`checked` when the keys are configured). Update `report.py` and its tests; `REPORT_SCHEMA_VERSION` stays 1 only if no consumer pins the field set, otherwise bump it. Check `test_batch_report.py`.
+- Peak DB usage during a swap is old table + new table + indexes (promotion drops the old one inside the same transaction), so the floor must be at least the largest layer set. A pure floor is what WR-02 chose and what proved enough for D-174; a per-order multiple would need the extracted size, which is only known after unpacking. Start with the floor.
+
+Two honest limits to put in the roadmap:
+1. **Remote database:** PostgreSQL has no non-superuser free-disk function, so a remote DB cannot be measured from the loader role (D-169 stands). The check is for a DB co-located with the service (the NixOS-server case). For a remote DB the report keeps `not_checked`. Confirm that the deployment target is DB-local.
+2. **Permissions pitfall:** `/var/lib/postgresql/<ver>` is typically `0700 postgres`, so `statvfs` from the scheduler user fails with EACCES, and `extra_space_ok` treats `OSError` as "fail", which would skip *every* order. Point the key at a directory the scheduler user can stat on the same filesystem (often `/var/lib/vicmap-database` itself, which makes the new check redundant with D-165 when everything shares one disk), or at the mount point of a separate data volume. Config-load validation turns this into an immediate `config_invalid` rather than a silent skip-all.
+
+### 8. DB bootstrap (999.2)
+
+**Recommendation: an optional, off-by-default `vicmap-database-bootstrap.service` that runs as `postgres` (peer auth), idempotently, ordered `Before=vicmap-database.service`. It is not part of the scheduled run.**
+
+Constraints discovered:
+- `CREATE DATABASE` cannot run in a transaction or against the target database, so it is a separate statement run against `postgres` (psql `SELECT 'CREATE DATABASE vicmap' WHERE NOT EXISTS (...) \gexec`).
+- `provision_vicmap_loader.sql` is not re-runnable (`CREATE ROLE`, placeholder passwords) and is text-pinned by `tests/test_staging.py`. Make it re-runnable with `DO` blocks guarded on `pg_roles`, take the passwords as psql variables read from credential files, and update the structural tests deliberately. Keep a `provision_vicmap_audit_v2.sql` pass last; it is already idempotent and has its own precondition guard.
+- Passwords must come from the same secret store as the runtime ones (`LoadCredential=`), never the repo.
+- Value beyond fresh installs: re-running the audit SQL on deploy is how a new audit table (999.3) reaches the server without a by-hand superuser step. That is why this ships before 999.3.
+
+Risk: this is the only component that runs with superuser authority. Keep it a separate unit, `Type=oneshot`, no network, `RemainAfterExit`, `NoNewPrivileges`, reading only its own credentials and the SQL files from the store. Default `enable = false`; the existing work server is already provisioned.
+
+## Patterns to Follow
+
+### Pattern 1: Thin CLI over an injected-seam library
+**What:** Root `verb_noun.py` parses args, builds a runtime from `config.load_*` and the environment, calls a library function, renders closed events, returns an int. Tests inject factories (`graph_factory`, `runtime_factory`, `batch_runtime_factory`, `clock`, `environ`).
+**When:** All new CLIs (`run_scheduled`, `prune_artifacts`, `notify_failure`, `resolve_order`).
+**Example:**
 ```python
-for order in inventory_result.orders:
-    if audit.already_published(order.order_id, order.artifact_sha256):
-        continue
+def main(argv=None, *, environ=None, runner=run_subprocess, clock=_utc_now) -> int:
+    args = _parse_args(argv)
     try:
-        artifact = acquire_for_order(order)          # download.download_artifact or operator_zip.ingest
-        manifest = discover_order.run_discovery(DiscoveryConfig(order_id=order.order_id, ...), event_sink=sink)
-        collision.claim_or_hard_stop(manifest.layers, order.order_id)   # NEW cross-order check
-        staging.run_staging(manifest, staging_policy, password=pw, run_timestamp=ts, ..., event_sink=sink)
-        publish.promote_or_resume(manifest, publish_policy, pw, ts, digest)
-        audit.record_outcome(order.order_id, "published")
-    except (DownloadFailure, ArchiveFailure, DiscoveryFailure, NamingFailure,
-            ManifestFailure, StagingFailure, PublishFailure) as error:
-        audit.record_outcome(order.order_id, "failed", reason=error.code)
-        continue   # per-order isolation — one order's failure never aborts the batch
+        outcome = scheduled.run(args.config, args.state_dir, environ or os.environ, runner=runner, clock=clock)
+    except AcquisitionFailure as error:
+        _render_failure_safely(error.failure)
+        return 1
+    return outcome.exit_code
 ```
 
-### Pattern 2: Order identity travels in data objects, never in shared policy
+### Pattern 2: Closed-vocabulary status artifacts
+**What:** Anything crossing a process or trust boundary (status file, email) is built from validated enums and bare scalars, never from raw text. Captured child output is parsed and re-validated against `Stage`/`ReasonCode`; non-conforming lines are journaled only.
+**When:** `last-run.json`, notification body.
 
-**What:** `DiscoveryConfig.order_id`, `ImportManifest.order_id`, and the manifest's own layers are the only places order identity lives once a run begins; `StagingPolicy`/`PublishPolicy` never carry it. The batch orchestrator must preserve this — do **not** add an `order_id` field to any shared, batch-lifetime policy object, and do not reuse one `DiscoveryConfig`/manifest instance across two orders.
+### Pattern 3: List by default, `--yes` to act, lock first
+**What:** The `prune_staging.py` shape: dry listing, explicit `--yes`, locks taken before any change, first failure stops with exit 1.
+**When:** `prune_artifacts.py`.
 
-**When to use:** Whenever constructing the per-order objects fed into the unchanged library functions.
+### Pattern 4: Append-only audit extension
+**What:** New table appended to `provision_vicmap_audit_v2.sql`, `GRANT SELECT, INSERT` only, status changes are new rows, readers take the latest.
+**When:** `order_resolutions`.
 
-**Trade-offs:** Keeps the existing functions untouched (zero regression risk to v0.1's proven behavior) at the cost of the orchestrator doing slightly more per-order object construction than a "just pass order_id everywhere" design would.
+### Pattern 5: Optional additive config
+**What:** New keys or sections are optional so an existing `vicmap.toml` keeps loading (precedent: `trusted_authserv_ids`, the WR-02 pair). Add to `_OPTIONAL_SECTIONS`, give each its own loader, call `load_config` first.
+**When:** `[notify]`, `[retention]`, DB-disk keys.
 
-### Pattern 3: Durable audit ledger as the idempotency source of truth, keyed on content not on message
+## Anti-Patterns to Avoid
 
-**What:** The completion key for "has this order already been fully processed" should be `(order_id, artifact_sha256)`, recorded in `vicmap_audit.artifacts`/`.outcomes` — not the Graph `message_id` and not the run timestamp. Vicmap resends the same ready link across multiple recurring notification emails before it expires; two different messages can point at byte-identical content. Keying on content means a redelivered notification for an already-published artifact is recognized as already-done without needing to compare message IDs.
+### Anti-Pattern 1: A shell wrapper owning the exit-code and failure semantics
+**What:** `run_baseline && check_baseline; prune` in bash, with `set -e` or `|| true`.
+**Why bad:** `set -e` skips the completion check and staging prune after a batch failure; `|| true` swallows failures. Neither is testable in the existing harness.
+**Instead:** The Python orchestrator, all steps run, aggregate exit.
 
-**When to use:** The batch orchestrator's pre-flight check per order, before acquiring anything.
+### Anti-Pattern 2: Mail.Send on the existing read credential
+**What:** Adding `Mail.Send` to the current app registration and sending from the batch process.
+**Why bad:** Widens a tenant-wide credential that already sits in a process handling downloaded archives.
+**Instead:** Second app registration, Exchange RBAC scoped to one sender mailbox, secret present only in the notify unit.
 
-**Trade-offs:** Requires computing/knowing the artifact's SHA-256 *before* deciding whether to skip the download — for the email path this means a HEAD-less check isn't enough; the cheapest option is to key the skip check on `(order_id, message_fingerprint)` from `vicmap_audit.messages` as a fast pre-download skip (identical message already fully processed), and *additionally* verify by `(order_id, sha256)` after download completes, before staging, in case two different messages under the same order happened to carry the same content. This two-stage check is worth the small extra complexity: it avoids redundant downloads for the common case (identical redelivered message) while still catching the rarer case (same content, different message) before doing any DDL.
+### Anti-Pattern 3: Pointing `--config` at the store TOML
+**What:** `ExecStart=... --config /nix/store/...-vicmap.toml`.
+**Why bad:** `config_root` becomes the store directory; artifacts, runs and reports would resolve under it (read-only) and the containment check is satisfied trivially, so it fails late and confusingly.
+**Instead:** Symlink into the StateDirectory and pass that path.
 
-### Pattern 4: Cross-order target-table collision as a durable claim registry, not a batch-local check alone
+### Anti-Pattern 4: Raw child output in email or status file
+**What:** Forwarding stderr/journal text to the mail body.
+**Why bad:** Breaks the redaction contract if any child ever emits unvalidated text (a traceback, a library warning).
+**Instead:** Only re-validated `failure` fields.
 
-**What:** A new `vicmap_audit.order_layers` table with `UNIQUE(target_table)`, written once per order the first time that order successfully reaches discovery (i.e., once its manifest's target tables are known), independent of whether staging/publish for that order has completed. Before staging an order, look up each of its manifest's `target_table` values; if any is already claimed by a *different* `order_id`, hard-stop with a typed failure naming both order IDs (order_id is already an evidence-safe field per `evidence.py:_require_order_id` — this failure needs no new redaction work).
+### Anti-Pattern 5: Suppressing operator actions by editing evidence
+**What:** Deleting or rewriting inventory rows to "resolve" an order.
+**Why bad:** Violates 999.3's own constraint and D-115 append-only.
+**Instead:** Annotate with a fingerprint-bound resolution row; show it under `resolved_actions`.
 
-**When to use:** Immediately after `run_discovery` returns a manifest and before `staging.run_staging` is called for that order.
+### Anti-Pattern 6: `statvfs` on a path the service user cannot traverse
+**What:** `db_free_space_path = services.postgresql.dataDir`.
+**Why bad:** EACCES makes the gate skip every order.
+**Instead:** A traversable directory on the same filesystem or the mount point; validate at config load.
 
-**Trade-offs:** A durable table (rather than only an in-memory dict scoped to one batch run) is required because the batch is meant to be resumable and because a future manual `stage_order.py`/`publish_order.py` run against a single order must also be protected — an in-memory-only check would miss a collision between today's batch and a manual operator run next week. `naming.py` itself correctly stays out of this: its collision scope is deliberately "one delivery," and widening it to open a database connection would break its proven leaf-module, no-I/O contract (naming.py:1-8).
+## Module Surface (what `services.vicmap-database` should expose)
 
-### Pattern 5: Single-run lock via Postgres advisory lock, not a filesystem lock file
+| Option | Notes |
+|--------|-------|
+| `enable`, `package` | `package` defaults to `self.packages.${system}.default` |
+| `settings` | Typed submodule or freeform attrs with defaults for all required sections; rendered with `pkgs.formats.toml`; invalid keys surface via the preflight and the `checks` derivation |
+| `scheduler.onCalendar` | Raw string, required (no default guess); `Persistent = true`; optional `randomizedDelaySec` |
+| `scheduler.user` / `group` | Static user; module creates it if it does not exist and option says so |
+| `scheduler.timeout` | `TimeoutStartSec`, default about 12h; oneshot otherwise has no start timeout, so a hung download would block forever |
+| `environmentFile` | Path (KEY=VALUE) |
+| `dropFolder` | Nullable absolute path, default `<state>/drop` |
+| `retention.supersededKeep`, `retention.stagingOlderThan`, `retention.reportsKeepDays` | Feed the orchestrator and `[retention]` |
+| `notify.enable`, `notify.sender`, `notify.recipients`, `notify.environmentFile` | Renders `[notify]`; wires `OnFailure=` |
+| `database.bootstrap.enable` | Default false |
+| `database.freeSpacePath`, `database.minFreeBytes` | Render the optional `[batch]` keys; leave unset for a remote DB |
 
-**What:** `pg_try_advisory_lock` taken by the loader connection at orchestrator startup, released automatically on connection close (including a crash) — no stale lock file to detect and clean up manually.
+Hardening for the main unit (a starting set; GDAL/numpy behaviour under filters must be proven on the real server, not assumed): `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict` with `ReadWritePaths` for the drop folder, `ProtectHome`, `PrivateDevices`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, `CapabilityBoundingSet=`, `LockPersonality`, `RestrictNamespaces`, `SystemCallArchitectures=native`. Defer `MemoryDenyWriteExecute` and `SystemCallFilter` until verified against pyogrio/ogr2ogr. Network must stay open (Graph, S3, Postgres, `ProtectKernel*` fine).
 
-**When to use:** Orchestrator startup, before inventory begins.
+`packages.default`: `stdenv.mkDerivation` that installs `*.py` and `vicmap_acquire/` under `$out/lib/vicmap-database`, and `makeWrapper`s `bin/vicmap-{run-scheduled,run-baseline,check-baseline,prune-staging,prune-artifacts,ingest-zip,notify-failure,show-audit,resolve-order}` around `python3.withPackages [python-o365 html5lib pyogrio pyproj psycopg]` with `PATH` prefixed by `gdal` and `PROJ_DATA=${projDataDir}`. This needs the existing `python-o365` and `projDataDir` hoisted out of the devShell `let` so both outputs share them (modification of `flake.nix` only). Exclude `tests/` and the planning tree from the install. Systems list includes darwin; `nixosModules` should only claim linux.
 
-**Trade-offs:** Ties the lock's lifetime to a live DB connection the orchestrator already needs to hold anyway (for audit writes) rather than adding a second failure mode (stale/orphaned lock file after a hard crash) that the project's existing fail-closed, no-manual-cleanup discipline (proven in the Phase 05.1 resumable-publish work) would otherwise have to re-solve from scratch.
+## Scalability Considerations
 
-## Data Flow
+| Concern | Today (28 orders, ~28 GB) | Next | Note |
+|---------|---------------------------|------|------|
+| Disk under `artifacts/` | Live zips + superseded dirs | Superseded bounded by `keep` per order | Retention before the batch |
+| Disk under `reports/` | 2 small dirs per run | Unbounded but tiny | Optional keep-days |
+| Leftover `runs/` | Evidence from failed orders | Grows on repeated failures | Report-only, operator decision |
+| Run duration | Hours on a first load, short on no-op runs | Fixed fortnight cadence | `TimeoutStartSec` is a hang guard, not a target |
+| Mail volume | Failure-only | An outstanding expired order mails every run | Accepted; 999.3 improves legibility, not frequency |
 
-### Inventory Flow (once per batch run)
+## Suggested Build Order
 
-```
-graph.iter_message_metadata(cutoff)   [UNCHANGED — already inbox-wide]
-        ↓ every message from the trusted sender, no order filter
-candidates.recognize_candidate()      [MODIFIED — subject → order_id extraction,
-                                        both ready-subject formats, confirmation,
-                                        and order-issue variants]
-        ↓ Candidate | classification marker, per message
-inventory.py: group by order_id
-        ↓
-inventory.py: per-order latest-by-selection_key (NOT select_candidate's global max)
-        ↓
-one InventoryResult: {order_id: {status, candidate?, evidence}}
-```
+Dependencies drive the order: the package must exist before a module can reference it; the orchestrator and its status file must exist before the notifier can consume it; the DB bootstrap must exist before a new audit table can be deployed unattended; the DB-disk gate and retention are independent but both must exist before the unit can be trusted to run unattended.
 
-### Per-Order Batch Flow
+| Order | Phase theme | Delivers | Depends on | Risk / research |
+|-------|-------------|----------|------------|-----------------|
+| 1 | **Package + orchestrator core** | `flake.nix` hoists shared `pythonEnv`, `packages.default` with wrappers and `PROJ_DATA`; `run_scheduled.py` + `scheduled.py` (preflight, config symlink, subprocess steps, failure-line capture, `last-run.json`, aggregate exit) running the existing three steps. Offline tests with a fake runner. | none | MEDIUM. Packaging copy-and-wrap is standard; prove on the real server that GDAL, PROJ grid and psycopg resolve from the wrapper. |
+| 2 | **NixOS module (timer + service + secrets)** | `nixosModules.default`, `services.vicmap-database.*`, TOML rendering, StateDirectory, hardening, `environmentFile`, `scheduler.*`, `checks` that validate the rendered TOML with the five loaders. | 1 | HIGH research flag for the hardening set under GDAL and for opnix `LoadCredential` wiring. |
+| 3 | **Retention + DB-disk gate** (999.6, 999.5) | `prune_artifacts.py`; orchestrator step 1; `[retention]` and DB-disk config keys; `db_space_ok`, new reason, report field; module options. | 1, 2 (step wiring and options) | Standard patterns; test-pin edits for the new reason; confirm DB is local. |
+| 4 | **Failure email** (OPS-05) | `notify.py` `GraphMailer`, `notify_failure.py`, `[notify]` section, notify unit with separate credential, `OnFailure=` wiring, status-file consumer. | 1 (status file), 2 (units) | **Operator sign-off on Mail.Send scoping first.** Confirm Exchange RBAC for Applications behaviour in the tenant. Real send test against a sandbox recipient. |
+| 5 | **DB bootstrap** (999.2) | Idempotent provisioning SQL, bootstrap unit, text-test updates. | 2 | Touches text-pinned SQL; superuser-run unit, review its hardening. |
+| 6 | **Resolved orders** (999.3) | `order_resolutions` DDL (append to v2 file), `audit` read/record, `resolve_order.py`, report annotation, completion report parity. | 5 (so the new table deploys without a by-hand step); otherwise independent | Lowest value, only new DDL; droppable. |
 
-```
-InventoryResult entry (downloadable | expired_link)
-        ↓
- downloadable ──→ download.download_artifact()         [UNCHANGED]
- expired_link ──→ operator_zip.ingest() if a zip was      [NEW]
-                  supplied for this order_id, else
-                  recorded as an outstanding operator
-                  action and skipped this run
-        ↓ artifact + provenance sidecar (same path/shape either way)
-discover_order.run_discovery(DiscoveryConfig(order_id=...))   [UNCHANGED]
-        ↓ ImportManifest
-NEW: cross-order collision claim/check against vicmap_audit.order_layers
-        ↓ (hard-stop here if collision; both order IDs named)
-staging.run_staging(manifest, StagingPolicy, ...)              [UNCHANGED]
-        ↓ LayerValidation rows + durable staging_validation rows [UNCHANGED table]
-publish.promote_or_resume(manifest, PublishPolicy, ...)        [UNCHANGED]
-        ↓ PromotionResult + durable publication marker rows      [UNCHANGED table]
-audit.record_outcome(order_id, run_ts, "published", ...)       [NEW table]
-```
+Why email is 4 and not 3: the retention and DB-disk gates reduce the failure modes that would otherwise generate email on day one, and the sign-off for Mail.Send can be obtained in parallel while 1-3 are built. Why bootstrap is after the email: it is only needed for fresh servers and for deploying new tables, neither blocks the first unattended run on the already-provisioned work server. If a fresh server is the real first target, swap 5 earlier.
 
-### Report Flow (end of batch, or on demand)
+The first end-to-end unattended run is possible after phase 3 (timer + retention + gates, failures visible in the journal). Phase 4 turns that into the milestone goal.
 
-```
-report.py reads: vicmap_audit.orders, .artifacts, .outcomes, .order_layers
-        (NOT the runs/ filesystem tree — Postgres audit is authoritative)
-        ↓
-one redacted baseline report: every order × its layers × status ×
-outstanding operator actions (expired links needing a zip, collisions
-needing resolution, order-issue emails needing manual follow-up)
-```
+## Open Questions For The Operator (decisions, not research gaps)
 
-### Idempotency Key — where it lives
-
-There is no single idempotency key today; v0.1 has two narrow, already-correct ones that must stay exactly as they are, plus one new, broader key this milestone must add:
-
-| Scope | Key | Table | Status |
-|-------|-----|-------|--------|
-| One layer's staging validation | `(run_ts, manifest_digest, target_table)` | `vicmap_audit.staging_validation` | Existing — unchanged |
-| One layer's publication marker | `(run_ts, manifest_digest, target_table)` | `vicmap_audit.publication` | Existing — unchanged |
-| **One order's completion, across the whole batch** | **`(order_id, artifact_sha256)`** | **`vicmap_audit.artifacts` + `.outcomes` (NEW)** | **New — this is OPS-02's key** |
-| Fast pre-download skip | `(order_id, message_fingerprint)` | `vicmap_audit.messages` (NEW) | New — optimization layered on top of the sha256 key, not a replacement for it |
-| Target-table ownership | `target_table` (UNIQUE) → owning `order_id` | `vicmap_audit.order_layers` (NEW) | New — this is the cross-order collision registry, a different concern from re-run idempotency |
-
-The new `(order_id, artifact_sha256)` key is deliberately **not** `(order_id, run_ts)` — a run timestamp changes every invocation and would make every re-run look like new work. It is also deliberately not `graph_message_id` alone — a redelivered identical notification, or an operator zip supplied after an email expired, must resolve to the *same* completion record as the original email-driven attempt would have, and only the artifact's own hash is invariant across all three provenance paths (email download, CLI-arg zip, drop-folder zip).
-
-## Anti-Patterns
-
-### Anti-Pattern 1: Reusing `select_candidate` for inventory
-
-**What people would do:** Call the existing `candidates.select_candidate(all_candidates)` once over every message found across the whole inbox scan, assuming "select the best one" generalizes.
-
-**Why it's wrong:** It returns exactly one `Candidate` — the single most-recently-received message across *all* orders — silently discarding every other order's candidates with no error. This would make the inbox-wide inventory look like it worked (no exception raised) while actually processing only one order per run.
-
-**Do this instead:** Group candidates by `order_id` first (a plain dict), then apply `Candidate.selection_key`'s existing tie-break logic *within* each group. `select_candidate` stays as-is for the single-order CLI (`read_mailbox.py`), where "one order per config" makes the global max correct.
-
-### Anti-Pattern 2: Driving the batch through subprocess calls to the four CLIs
-
-**What people would do:** Shell out to `python read_mailbox.py --config vicmap.toml`, `discover_order.py`, `stage_order.py`, `publish_order.py` in a loop, rewriting `vicmap.toml` (or passing `--config` per order) between iterations.
-
-**Why it's wrong:** All four CLIs' `main()` functions hard-require `len(allowed_order_ids) == 1`, so this would need 34 on-disk config variants or repeated config mutation — fragile and racy. It also pays full process/Graph-auth/psycopg-connect startup cost 4× per order and makes a single Postgres advisory lock (needed for the single-run guarantee) impossible to hold across the whole batch from one connection.
-
-**Do this instead:** Import and call `discover_order.run_discovery`, `staging.run_staging`, `publish.promote_or_resume` directly (Pattern 1) — they already accept explicit config/manifest arguments built per order, exactly for this purpose even though nothing has exercised it yet.
-
-### Anti-Pattern 3: Letting naming.py grow a cross-order concern
-
-**What people would do:** Add a database connection or a module-level "seen tables" registry to `vicmap_acquire/naming.py` so it can detect collisions across orders too.
-
-**Why it's wrong:** `naming.py` is a proven leaf module — no I/O, no imports, ast-verified as import-free (naming.py:1-8) — and every other module in this codebase depends on that guarantee staying true. Breaking it would ripple into every test that currently treats `naming.py` as a pure function library.
-
-**Do this instead:** Keep the cross-order check as a new, separate concern (Pattern 4) that runs *after* `naming.py`'s own single-delivery collision check has already passed, using the manifest's already-computed `target_table` values as its input.
-
-### Anti-Pattern 4: A filesystem lock file for the single-run guarantee
-
-**What people would do:** `Path("run.lock").touch()` at startup, check-and-delete around the batch.
-
-**Why it's wrong:** A hard crash (OOM-killed process, systemd unit killed mid-run) leaves the lock file behind, requiring manual operator cleanup before the next scheduled run — exactly the kind of unattended-operation failure mode this milestone and the daily-systemd goal are trying to eliminate.
-
-**Do this instead:** `pg_try_advisory_lock` on the same connection the orchestrator already holds for audit writes (Pattern 5) — released automatically the moment the process exits or crashes, no cleanup step, no new failure mode.
-
-## Integration Points
-
-### Existing Modules That Change
-
-| Module | Change | Why |
-|--------|--------|-----|
-| `vicmap_acquire/candidates.py` | `_subject_order_id` becomes a regex-based extractor supporting both ready-subject formats plus confirmation/order-issue subject recognition; `CandidatePolicy.allowed_order_ids` becomes an optional filter instead of a mandatory allowlist | Inbox-wide discovery cannot pre-enumerate order IDs the way a single-order config could |
-| `vicmap_acquire/evidence.py` | Additive only — new `ReasonCode`/`Stage` entries for cross-order collision, operator-zip rejection, and any new closed failures the audit/inventory modules raise | Every existing pattern in this codebase routes failures through this closed vocabulary; new failure kinds need new closed entries, never raw text |
-| `vicmap.toml` | `[mailbox] allowed_order_ids` semantics change from "the one order this config is for" to "optional include-filter, empty = all trusted-sender orders"; likely a new `[batch]` or `[operator_zip]` section for drop-folder path and lock/report settings | The single shared config file now serves both the single-order manual CLIs and the batch orchestrator — this is a config-shape decision that should be made explicit in planning, not left implicit |
-
-### New Components
-
-| Component | Integration point |
-|-----------|--------------------|
-| `vicmap_acquire/inventory.py` | Sits directly on `graph.py` + modified `candidates.py`; produces the input the orchestrator's per-order loop consumes |
-| `vicmap_acquire/audit.py` | New psycopg connection boundary, parallel to (not layered on top of) `staging.py`/`publish.py`; read from by `report.py` |
-| `vicmap_acquire/operator_zip.py` | Reads `vicmap_audit.orders`/`.messages` (via `audit.py`) to enforce the trust-binding rule; writes to the same `artifacts/` path `download.py` uses, so `discover_order.run_discovery` needs no awareness of it |
-| `run_baseline.py` | Composes `inventory.py`, `operator_zip.py`, `audit.py`, and the three unchanged library functions; the only new caller of `discover_order.run_discovery`/`staging.run_staging`/`publish.promote_or_resume` outside their own CLIs |
-| `vicmap_acquire/report.py` | Reads only from `audit.py`'s tables — has no dependency on `runs/` or `artifacts/` filesystem state, so it can be re-run independently of any batch |
-
-### Internal Boundaries
-
-| Boundary | Communication | Notes |
-|----------|----------------|-------|
-| orchestrator ↔ inventory | direct function call, one scan per batch | Not per-order — the whole point is to avoid 34 mailbox scans |
-| orchestrator ↔ discover/stage/publish | direct function call, per order, in-process | Not subprocess (Anti-Pattern 2); not via the four CLIs' `main()` |
-| orchestrator ↔ audit | direct function call, same DB, likely same connection reused across the batch for the advisory lock's lifetime | Audit writes should happen synchronously per stage transition, not batched at the end, so a mid-batch crash leaves an accurate partial record |
-| discover/stage/publish ↔ order identity | via `DiscoveryConfig.order_id` / `ImportManifest.order_id` / manifest layers only | Never via a shared policy object (Pattern 2) |
-| operator_zip ↔ audit | read-only lookup (does this order have trusted-email evidence?) before accepting a file | The one place external, non-email-sourced input is bound to the mailbox trust boundary |
-
-## Open Question to Resolve Before Implementation
-
-The exact subject text for the **confirmation-only** email and the **"issue with your order"** email is not present anywhere in the currently-read code or config (only the two *ready*-subject formats are known: `"Your DataShare Order {id} is ready to download"` and `"Your order #{id} is ready to download"`, per PROJECT.md's inbox snapshot). `candidates.py`'s subject classifier cannot be implemented correctly without the verbatim strings (or a verified regex) for these two additional message kinds — this should be confirmed against real inbox metadata (read-only, subject-line only, no content/links needed) during phase planning rather than guessed here.
-
-## Dependency-Ordered Build Order
-
-1. **Postgres audit schema extension** (`db/provision_vicmap_audit_v2.sql`): `vicmap_audit.messages`, `.orders`, `.artifacts`, `.order_layers`, `.outcomes`, append-only grants to `vicmap_loader`, matching the existing `staging_validation`/`publication` provisioning discipline. Include the one-time `db/adopt_promarker_publication.sql` backfill for `vicmap.vmadd_address` here too, since it writes into the same `vicmap_audit.publication` table/marker mechanism and should be reviewed alongside the schema that depends on it existing correctly. **Nothing else can be built or tested against real state before this exists.**
-2. **`vicmap_acquire/audit.py`**: typed CRUD boundary over the new tables (its own connection, its own `AuditStoreFailure` hierarchy, mirroring `staging.py`'s `_connect`/preflight pattern). Needed before anything can durably record state.
-3. **`candidates.py` subject-classifier rework** (resolving the Open Question above first): regex-based order_id + message-kind extraction, `allowed_order_ids` loosened to an optional filter. This blocks inventory.
-4. **`vicmap_acquire/inventory.py`**: one-scan, per-order-grouped classification, built on (3). Independently testable against fixture mailbox metadata without touching the database.
-5. **Cross-order collision check** (a small new module or a function added to `audit.py`, wrapping `order_layers`): depends on (1)/(2); independently testable against a manifest fixture plus a fake audit store.
-6. **`vicmap_acquire/operator_zip.py`**: depends on (1)/(2) for the trust-binding lookup and on (4) for knowing which orders are legitimately expired/no-link. Can be built and tested in parallel with (5).
-7. **`run_baseline.py`** (the batch orchestrator): composes (4), (5), (6), the single-run advisory lock, and the three unchanged library functions (`run_discovery`/`run_staging`/`promote_or_resume`) called directly. This is the integration point — it depends on everything above being in place.
-8. **`vicmap_acquire/report.py`**: depends on (1)/(2) and benefits from (7) having produced real audit rows to validate against, but its query logic can be developed and unit-tested against synthetic audit fixtures independently of a real batch run.
-9. **Idempotent re-run verification pass**: not new code so much as a dedicated test/verification slice confirming (7)'s pre-flight `(order_id, artifact_sha256)` check actually skips already-published orders and that a crash mid-batch (simulated) leaves state the next run can resume from cleanly — this is OPS-02's explicit acceptance criterion and deserves its own verification step at the end of the build, after (7) exists to exercise.
+1. Mail.Send: a second app registration scoped by Exchange RBAC to one sender mailbox, and the recipient list (sign-off, as already planned).
+2. Automating `prune_staging.py --yes` (reverses D-168's "never automatic"): default `7d`? 
+3. Zip retention default `keep` (proposed 2) and whether to also prune `reports/`.
+4. Is the target database co-located with the service on the NixOS server? If not, 999.5 stays `not_checked`.
+5. Should a resolved order ever exclude an order from the completion verdict? Recommended no (report-only).
+6. Step order: retention before the batch (recommended) or after (literal milestone text).
 
 ## Sources
 
-- Direct reading of this repository at commit `ec62ae4` (2026-09-30): `vicmap_acquire/candidates.py`, `graph.py`, `naming.py`, `staging.py`, `publish.py` (defs enumerated), `evidence.py` (Stage/ReasonCode enums), `download.py` (failure classes); `read_mailbox.py`, `discover_order.py`, `stage_order.py`, `publish_order.py`; `vicmap.toml`; `db/provision_vicmap_loader.sql`.
-- `.planning/PROJECT.md` (v0.2 milestone target features, inbox snapshot, key decisions/context notes on the pre-marker `vicmap.vmadd_address` table and OPS-01/OPS-02 scope).
-- `.planning/codebase/ARCHITECTURE.md` and `STRUCTURE.md` (2026-09-22 baseline) — used as a starting map and explicitly corrected above where stale (the stated "only staging.py imports psycopg" constraint; publish.py already has its own connections).
-
----
-*Architecture research for: Vicmap → PostGIS batch ETL pipeline, v0.2 Load All Layers milestone*
-*Researched: 2026-09-30*
+- Repository code at HEAD: `run_baseline.py`, `check_baseline.py`, `prune_staging.py`, `flake.nix`, `vicmap.toml`, `vicmap_acquire/{config,graph,batch,batch_local,batch_plan,completion,completion_runtime,operator_zip,runlock,audit,report,evidence}.py`, `db/provision_vicmap_loader.sql`, `db/provision_vicmap_audit_v2.sql`, `tests/test_audit_provision.py`, `tests/test_evidence.py` pins. HIGH.
+- Installed O365 2.1 `O365/message.py` `Message.send` (`/sendMail`, `saveToSentItems`, returns `False` on HTTP error). HIGH (read from the Nix store).
+- opnix README (github.com/brizzbuzz/opnix): `services.onepassword-secrets` `secrets.<name>.{reference, owner, services}`; no documented env-file output for systemd units. MEDIUM (README only; full option reference not read).
+- Microsoft Learn, "Role Based Access Control for Applications in Exchange Online" (learn.microsoft.com/Exchange/permissions-exo/application-rbac) and related community write-ups: RBAC for Applications replaces Application Access Policies and can scope application `Mail.Send` to specific mailboxes; Entra-level consent can supersede the scope. MEDIUM (secondary summaries; verify in the tenant).
+- systemd behaviour (`Type=oneshot` has no default start timeout, `OnFailure=`, `StateDirectory=`, `LoadCredential=`): standard systemd documentation knowledge, not re-fetched this session. MEDIUM.

@@ -1,313 +1,323 @@
-# Pitfalls Research
+# Domain Pitfalls
 
-**Domain:** Inbox-wide multi-order batch loading, extending a proven single-order email-to-PostGIS pipeline
-**Researched:** 2026-09-30
-**Confidence:** HIGH for findings grounded directly in this codebase (candidates.py, naming.py, publish.py, vicmap.toml, WINDOWS.md); MEDIUM for general batch/idempotency/lock patterns cross-checked against multiple external sources; LOW for anything about the real content of the 34 live orders (not inspected — per task boundary, mailbox/DB/download links were not accessed for this research)
+**Domain:** Adding unattended scheduling (NixOS module, systemd timer, secrets, failure email, retention, DB-disk check, resolved orders, DB bootstrap) to an existing Python/Nix Vicmap to PostGIS pipeline
+**Milestone:** v0.3 Scheduling (supersedes the v0.1 pitfalls file; v0.1/v0.2 pitfalls are closed and archived under `.planning/milestones/`)
+**Researched:** 2026-11-30
+**Overall confidence:** HIGH for repo-derived and official-doc claims, MEDIUM where marked
+
+Confidence tags: **[HIGH]** read in this repo's code or in official docs fetched this session (Microsoft Learn, PostgreSQL docs, systemd man pages, the opnix module source); **[MED]** established systemd/NixOS behaviour from experience that was not re-verified this session; **[LOW]** inference, verify empirically before relying on it. Items tagged "verify" should become a live check or a Nix `checks` derivation, not an assumption (this project's rule: measure, do not assert).
+
+Phase labels below are suggestions. v0.3 numbering continues from 11, so "Packaging" means whichever phase builds `packages.default` plus the module skeleton.
+
+---
 
 ## Critical Pitfalls
 
-### Pitfall 1: Treating the single-order design as "just wrap it in a loop"
+Mistakes that cause a rewrite, a credential exposure, or silent data loss.
 
+### Pitfall 1: A secret reaches `/nix/store` (or argv) through a path nobody thought of
+**What goes wrong:** The store is world-readable and permanent. The obvious leaks (a password in `settings`) are the least likely. The realistic ones:
+- `environmentFile` typed as `lib.types.path`. In a flake, a path literal such as `./vicmap.env` is copied into the store at eval time. Use `types.str` (or `pathWith { inStore = false; absolute = true; }`) and add an assertion that the value does not start with `/nix/store`.
+- `serviceConfig.Environment = [ "VICMAP_DB_PASSWORD=..." ]` or `environment.X = ...`. The values land in the unit file in the store and in `systemctl show`, which any local user can run.
+- Reading a secret at eval time (`builtins.readFile`, `builtins.getEnv`). This bakes it into a derivation. From opnix, take only the *path string* (`config.services.onepassword-secrets.secretPaths.<name>`), never its contents.
+- Provisioning SQL (999.2) rendered with `pkgs.writeText` and a substituted `PASSWORD '...'`. The current `db/provision_vicmap_loader.sql` literally carries `REPLACE_WITH_1PASSWORD_VALUE`, so automating it invites exactly this substitution.
+- A new notify step that calls `curl -H "Authorization: Bearer $TOKEN"` or passes a client secret as an argument. argv is visible in `/proc/<pid>/cmdline`, `ps` and `systemctl status`.
+- Adding a `settings.notify.client_secret` key "just for convenience".
+
+**Why it happens:** `settings` is a free-form attrset that renders to TOML, so anything typed there is public. The repo's rule (D-58) is that no credential key exists in `vicmap.toml`, but a Nix module is a new place to break it.
+**Consequences:** Tenant-wide `Mail.Read` secret, loader and reader DB passwords, or the send credential become readable by every local user and every cache that substitutes the closure. Rotation is the only fix.
+**Prevention:**
+- The module exposes secrets only as paths (`environmentFile`, or opnix `templates`/`secretPaths`). Give `settings` a submodule type that rejects keys matching `secret|password|token|key` rather than using an open freeform type.
+- For opnix, render one KEY=VALUE env file with `services.onepassword-secrets.templates` and `placeholder`. The store only ever holds the `op://` reference and a hash placeholder. [HIGH, from the opnix module source]
+- Bootstrap SQL reads the password at run time (`\getenv` in psql 15+, then `:'var'`), never `-c "...PASSWORD '...'"` and never `--set` with the value in argv. Also note PostgreSQL writes `CREATE/ALTER ROLE ... PASSWORD` statements into the server log under `log_statement = ddl/all`; prefer `\password` or a pre-hashed SCRAM verifier. [MED]
+- Add a flake `checks` derivation that builds the example host config, greps the resulting unit files and rendered TOML for the high-entropy test values, and fails the build on a hit. Pair it with an assertion that no `op://` value resolved to plaintext.
+**Detection:** `nix path-info -r` on the system closure, then `grep -rE 'O365_AUTH_SECRET|VICMAP_.*PASSWORD|Bearer' /nix/store/*vicmap*`; `systemctl show vicmap-database.service -p Environment` must show no secret.
+**Phase:** Packaging/module (first phase). Block merge on the grep check.
+
+### Pitfall 2: The rendered TOML lives in the store, and the app's own invariants reject it
+**What goes wrong:** `vicmap_acquire/config.py` resolves `output_dir`, `run_dir` and `report_dir` against `path.parent.resolve()` and requires the result to stay **under the config file's directory** (`config_root not in output_dir.parents` raises `config_invalid`). Render the TOML with `pkgs.formats.toml` or `environment.etc."vicmap.toml"` and the config root is `/nix/store/...` (or, for an `/etc` symlink, `.resolve()` follows the symlink into the store). Every run then fails `config_invalid`, or tries to create `artifacts/` in a read-only store.
+**Related traps in the same code:**
+- `run_baseline.py` and `check_baseline.py` default `--config` to `Path("vicmap.toml")`, which is relative to the **cwd**. Under systemd the cwd is `/`.
+- Key sets are strict (`set(inventory) != _INVENTORY_KEYS` gives `config_invalid`). A module that emits an extra default key, or omits a required one, breaks the load. `free_space_check_paths` and `min_free_bytes` must be set together or not at all. Nix drops `null`, so `null`-to-omit is fine, but a default for only one of the pair is not.
+- `free_space_check_paths` and `operator_zips.drop_dir` must be absolute and existing at load time. A mount that is not ready makes the whole unit fail at config load.
+**Prevention:**
+- Render to the store, then have `ExecStartPre=` `install -m 0640 -o <user> <store toml> $STATE_DIRECTORY/vicmap.toml` (always overwrite, atomic via `install`), and pass an absolute `--config $STATE_DIRECTORY/vicmap.toml`. A symlink does **not** work because of `.resolve()`. Set `WorkingDirectory=` to the state directory as a second guard.
+- Alternatively change the app: add one explicit absolute `state_dir` and keep the "outputs under root" check against that. This is a code change with test-vocabulary implications (Pitfall 15), so prefer the `install` approach unless it proves awkward.
+- Build the module's defaults from the repo's tracked `vicmap.toml` (`builtins.fromTOML` plus `recursiveUpdate`), and add a `checks` derivation that runs the real `load_config` on the rendered TOML. This is the same "oracle independent of the code under test" rule as elsewhere in the project.
+- Add `RequiresMountsFor=` for the state dir, drop folder and any `free_space_check_paths`.
+**Detection:** First run exits with `config_invalid` immediately; a `find /nix/store -name 'artifacts*'` attempt; `EROFS` in the journal.
+**Phase:** Packaging/module.
+
+### Pitfall 3: `Mail.Send` as an application permission is "send as anyone in the tenant"
+**What goes wrong:** Microsoft's own description of the permission is "send mail as any user without a signed-in user." The existing credential is already tenant-wide `Mail.Read` (known, accepted, recorded in the project). Granting `Mail.Send` in Entra to the same app makes that one secret able to read **and** impersonate-send from every mailbox, including the MFA inbox and the receipt-tracking inbox. A leak of the single secret then becomes a phishing and exfiltration tool.
+**What is verified** (Microsoft Learn, "Role Based Access Control for Applications in Exchange Online", page updated 2026-10-27) [HIGH]:
+- RBAC for Applications **replaces** Application Access Policies. App Access Policies constrain *only* permissions consented in Entra; RBAC assignments are an independent grant, and the two are **additive (a union)**. So if `Mail.Send` stays consented tenant-wide in Entra, adding a scoped RBAC `Application Mail.Send` assignment gives no scoping at all. Remove the Entra consent.
+- Changes are subject to a permission cache of **30 minutes to 2 hours**, "depending on the app's recent usage"; an active app keeps its cache alive up to 2 hours. `Test-ServicePrincipalAuthorization` bypasses the cache and excludes Entra grants, so it says what Exchange will do eventually, not what the app can do now.
+- "Exclusive management scopes don't restrict app access."
+- Scoping is on the **mailbox the app acts as** (the sender), not on recipients. It does not stop the app mailing arbitrary external addresses. (A Microsoft Q&A answer suggests a mail-flow rule for recipient limits; that source is not official, so treat it as [MED] and test it.)
+**Why it happens:** The "easy" path (add `Mail.Send` to the existing app registration in the Entra portal, grant admin consent) works instantly and is what most tutorials show. The scoped path has a multi-step Exchange PowerShell workflow and a propagation delay that makes a first test look broken.
+**Prevention (recommend this to the operator for sign-off):**
+1. Register a **separate app** for sending, with its own secret, so the batch process (which parses untrusted archives through GDAL) never holds a send-capable credential, and the read secret cannot send.
+2. Send from a **dedicated shared mailbox** (for example an alerts mailbox), not from `automations@`. The management scope is then exactly that one mailbox, and the monitored inbox is never the sender (see Pitfall 5).
+3. Grant it only via Exchange RBAC: `New-ServicePrincipal`, `New-ManagementScope` on that one mailbox, `New-ManagementRoleAssignment -Role "Application Mail.Send"`. Do **not** consent `Mail.Send` in Entra. Use the ObjectId from *Enterprise applications*, not from *App registrations* (the docs warn they differ).
+4. Add an Exchange transport rule limiting that mailbox's outbound recipients to the operator's domain (verify it works; MED).
+5. Do not "fix" the Mail.Read tenant-wide gap in this milestone, but note that the same RBAC mechanism could scope it later (migration steps are in the same doc). The verification record must keep saying "read-only but tenant-wide" for Mail.Read. Never write that the credential is scoped to one mailbox (standing project rule).
+**Verification record, honestly:**
+- Run `Test-ServicePrincipalAuthorization -Resource <other mailbox>` and expect `InScope = False`.
+- After waiting out the cache, do a live negative probe: attempt a send *as* a harmless other mailbox to the operator's own address, and expect 403. A success would be a real (harmless) email and a failed gate.
+- Record the Entra "API permissions" screen showing no `Mail.Send`.
+- Do not mark verified on the first successful send. Success right after assignment may be Entra consent, and a 403 right after assignment may just be the cache.
+**Detection:** 403 `ErrorAccessDenied` for up to 2 hours after a correct assignment (cache); a send as a *wrong* mailbox that succeeds (Entra consent still present).
+**Phase:** Notification. **Needs operator sign-off and Exchange admin action; schedule it first, because of the 30 min to 2 h cache, and do not let it block packaging.**
+
+### Pitfall 4: The failure path shares fate with the failure, and a hung run never notifies at all
 **What goes wrong:**
-The batch orchestrator is built as a `for order_id in discovered_orders: run_the_v0.1_pipeline(order_id)` loop, but the v0.1 pipeline was never a per-order *function* — it is single-order by hard assertion. `discover_order.py` and `publish_order.py` both contain `if len(run_config.allowed_order_ids) != 1: raise ...`, and `vicmap_acquire/candidates.py`'s `_subject_order_id()` only recognizes an exact-string match of `"Your DataShare Order {order_id} is ready to download"` for order IDs already present in `vicmap.toml`'s `allowed_order_ids` list. The whole recognition path assumes the order ID is supplied by the operator up front, not discovered from the inbox. `vicmap.toml`'s `lookback_days = 15` also only reaches back 15 days from run time — with today 2026-09-30 and orders since 2026-08-19 (42 days), the current config would silently miss most of the inbox on its own.
+- `Type=oneshot` has no start timeout by default. A hung download, a hung `ogr2ogr`, or a PostgreSQL lock wait leaves the unit "activating" forever. The timer then never starts another run (the start job merges with the running one), and `OnFailure=` never fires because the unit never *fails*. The pipeline silently stops, with no email. The app has per-request and per-statement timeouts (60 s reads, 3600 s statements) but no whole-run bound.
+- The common failure causes (Graph outage, expired app secret, DNS or Tailscale down) are also what stops the notifier from sending. The system is quietest exactly when it is most broken.
+- Email sent from inside the main process (a wrapper that catches the exception) cannot report an OOM-kill, `SIGKILL`, or a timeout. Only systemd can.
+**Prevention:**
+- Set `TimeoutStartSec` (generous: the first baseline is about 28 GB and takes hours; measure it, do not guess) and keep the app's lock semantics so a SIGTERM kill is clean. The `flock` is released on process death, so no stale-lock cleanup is needed.
+- Use `OnFailure=vicmap-database-notify.service` as a separate unit so systemd-level failures (timeout, oom-kill, signal) are covered. systemd passes `MONITOR_SERVICE_RESULT`, `MONITOR_EXIT_CODE`, `MONITOR_EXIT_STATUS` and `MONITOR_UNIT` to the `OnFailure` unit (systemd 249+; verify on the pinned nixpkgs). Use these closed values, not journal text, as the email's cause line.
+- The notify unit must **not** itself have `OnFailure=` (no loop). A failed notifier must be loud: non-zero exit, a closed-vocabulary event (`notify_failed` with a reason such as forbidden, throttled, unavailable, auth), and a visible `failed` unit state.
+- Accept and document the residual risk: with failure-only email and no success email (out of scope by decision), a dead notifier plus a failing batch is silent. Cheap mitigation that does not violate "no success emails": write a `last_success` timestamp into the state directory and log it in the journal, so any monitoring the operator already has can alarm on staleness.
+**Detection:** `systemctl list-timers` shows the service "activating" for many hours; `last_success` older than the schedule interval.
+**Phase:** Scheduled-run unit (timeout, exit contract) and Notification (OnFailure unit).
 
-**Why it happens:**
-v0.1 proved the pipeline for exactly one known order (`OK0VUZ`), so "single order, pre-configured" was baked into config shape and into two CLIs' entry assertions, not left as an incidental default. Naively looping the existing CLIs subprocess-style reproduces every one of those assumptions per order and additionally requires either 34 separate `vicmap.toml` files or a wrapper that mutates config per iteration — a race-prone and easy-to-get-wrong pattern.
+### Pitfall 5: The failure email leaks data the redaction design exists to prevent, or feeds back into the inbox scan
+**What goes wrong:**
+- Building the body from `journalctl -u ... -n 50` or `systemctl status`. The journal carries ogr2ogr stderr, Python tracebacks (paths, DB host, SQL fragments), systemd lines, and argv. It is the unredacted side of the system. The evidence module (`evidence.py`, 24 stages and 93 reasons, regex-bounded safe scalars) exists precisely so *only* its events cross the boundary.
+- Even the closed events render `database_identity.host` in clear. A tailnet hostname in an email that lands on phones, in Exchange retention and legal hold, and possibly gets forwarded, is a disclosure the journal does not have.
+- Putting raw Graph error JSON into the email or the log. A Graph 403 body can contain tenant and app identifiers and request IDs.
+- HTML bodies (injection of any untrusted text, such as an email subject, into markup).
+- **Self-feeding:** the monitored inbox is `automations@`. If the failure email is sent *from* or *to* that mailbox, the inventory scan reads it back. A subject or body containing order IDs or "Order ... ready" text can create phantom order references (the project already met this class: SFVT7C was a phantom ID belonging to another order). It would be untrusted-sender, informational only, but it pollutes the report and the operator-actions list.
+**Prevention:**
+- Build the body from an **allow-list**: parse the invocation's JSONL events (`_SYSTEMD_INVOCATION_ID=` filter), re-validate each line with the existing `evidence.py` validators, drop anything that does not parse, and render only {run id, stage, reason code, order id, counts}. Omit host, paths and DB identity entirely. Plain text, constant subject prefix plus reason class, no order IDs in the subject.
+- Graph error handling maps to closed reason codes; never log or mail the response body.
+- `saveToSentItems = false`; send from the dedicated alerts mailbox to a recipient that is not the monitored mailbox, and give the sender a subject that cannot match the ready-subject parsers.
+- The notifier needs journal read access (`SupplementaryGroups=systemd-journal`) if it reads the journal at all. Prefer having the main unit write its run's event lines to a state-dir file (mode 0640) that the notifier reads, which avoids the journal-group grant entirely.
+- Test it like the rest of the project: a differential or fuzz test that injects secrets, paths, hostnames and tracebacks into the event stream and asserts none appear in the rendered body.
+**Detection:** A planted marker string in a deliberately failing test run showing up in the mail; phantom order IDs or "untrusted reference" rows appearing in the next inventory report.
+**Phase:** Notification.
 
-**How to avoid:**
-Treat "discover order IDs from the inbox" and "recognize a ready email whose format wasn't known in advance" as new, separate capabilities from "process one known order," not a config change. Extend `_subject_order_id()` (or add a sibling recognizer) to extract the order ID *from* the subject for both known ready-subject formats (`Your DataShare Order <ID> is ready to download` and `Your order #<ID> is ready to download`) and to classify `confirmation-only` and `issue with your order` subjects separately, rather than only matching a pre-known allowlist. Keep the sender/DKIM/DMARC trust check as the actual boundary (it is orthogonal to the subject format). Refactor `discover_order.py`/`publish_order.py`'s single-order assertions into a per-order call the batch driver invokes in-process, not via CLI subprocess-per-order with mutated config files.
+### Pitfall 6: Email storms and permanent nagging from standing conditions
+**What goes wrong:** A daily timer plus a persistent failure equals a daily email forever. Worse, many "failures" here are not failures but standing conditions:
+- An expired order awaiting an operator zip, or a cancelled order, keeps `run_baseline.py`/`check_baseline.py` non-zero (verify the exact exit contract: they return 1 for failed or skipped orders, and likely for outstanding operator actions). That is exactly why 999.3 exists, and it means resolution and email policy are coupled.
+- A manual operator run, or a stuck prior run, makes the timer's run exit with `batch_lock_held`. That is benign and must not look like a failure.
+- `Persistent=true` plus a reboot at 2 am fires a catch-up run at boot, before Tailscale or opnix is ready (Pitfall 9). Every reboot then mails a bogus failure.
+- The first-ever run on a fresh server downloads everything and can legitimately skip orders for disk space.
+**Prevention:**
+- Define an exit contract before wiring email: success; hard failure (mail); standing operator action (journal only, a once-per-N-days digest at most); lock held (distinct code such as 75/`EX_TEMPFAIL`, listed in `SuccessExitStatus=` or handled as skip, escalating only if it persists across several runs).
+- Dedupe on a **fingerprint** of the failure class (stage, reason, order id set) in a state-dir file: send on first sight, on change, and again after a cool-off (for example 7 days), never every run. The dedupe state must **fail open**: unreadable or corrupt state means send.
+- Rate limit sends in the notifier itself so a restart loop cannot generate a storm (Exchange Online caps messages per minute and per day per mailbox; a runaway loop hits it and blocks legitimate alerts).
+- Do not run the first baseline from the timer. Do it by hand, watching it, then enable the timer. A `Persistent=true` timer that starts with no stamp file may trigger immediately on activation; verify, and gate `scheduler.enable` behind a deliberate operator step.
+**Detection:** More than one email per day with the same fingerprint; an email within minutes of boot.
+**Phase:** Scheduled-run unit (exit contract) before Notification; resolved-order phase (standing conditions).
 
-**Warning signs:**
-A design that generates or copies `vicmap.toml` per order; a batch script that shells out to `discover_order.py`/`publish_order.py` as black boxes; `allowed_order_ids` still driving *what to search for* rather than being replaced by inbox-wide discovery; `lookback_days` left at 15 with no explicit widening or removal decision recorded.
+### Pitfall 7: Retention deletes the only copy, or a zip that is being ingested
+**What goes wrong:** 999.6 prunes `artifacts/superseded-<ts>/`. Failure modes specific to this system:
+- **Only copy.** DataShare links live about 15 days (D-109). For an order whose link has expired, the zip in `artifacts/` (or in a superseded dir) may be the only surviving copy; re-download is impossible and an operator must re-supply it. "Keep the last N per order" counted wrongly, or counted by mtime, can delete the newest.
+- **mtime is not identity.** Rsync, restore from backup, or a copy resets mtimes. The superseded directory name is `superseded-<supplied_at, microsecond UTC>`; order by the parsed timestamp and the order ID in the sidecar, never by file mtime.
+- **Pairs.** A zip and its provenance sidecar are one unit (SHA-256, source). Deleting one half leaves a sidecar with no zip (misclassified later) or a zip with no provenance (refused by the "trusted inbox evidence plus provenance" rule).
+- **Race with ingest.** `ingest_zip.py` creates the superseded directory exclusively and removes it again if empty (WR-02 rollback). A retention pass during that window deletes a directory ingest still expects or is writing into.
+- **Active zip.** The current `artifacts/Order_X.zip` is what a re-run's SHA comparison and the audit rely on. It must never be a candidate, however many superseded copies exist.
+**Prevention:**
+- Candidates are **only** entries inside `superseded-*` directories. Never touch top-level `Order_*.zip`.
+- Keep at least N per order *and* never delete the latest superseded generation of an order whose link is expired or that has no published marker.
+- Take the same `.batch.lock` (`runlock.acquire_run_lock`) for the whole pass, and treat `batch_lock_held` as "skip this time", not as a failure.
+- List-only by default in a new CLI (the repo's convention, see `prune_staging.py`); the scheduled unit passes the explicit flag. Delete pair-wise, sidecar last, and emit one closed-vocabulary event per deletion.
+- Run only **after** a batch that exited cleanly. Never prune after a failed run, because the failed order may still need its zip.
+- Verify with a fixture of real-shaped directories plus an independent oracle that recomputes the keep set, in the project's differential-testing style.
+**Detection:** A report line "expired, needs operator zip" for an order that was previously loaded; sidecar-without-zip pairs.
+**Phase:** Retention/pruning.
 
-**Phase to address:**
-Inbox discovery & classification phase (first phase of v0.2) — must land before any batch orchestration phase, since orchestration has nothing to iterate over without it.
+### Pitfall 8: Automating `prune_staging.py` destroys diagnostic evidence and its guarantees
+**What goes wrong:** `prune_staging.py` is documented as *"It is never run automatically"* (D-168). The schedule now runs it. Each failed or interrupted run leaves `<target>_<run_ts>` staging tables on the **database server's** disk (a full copy of a layer plus indexes) — the very thing D-174 run 1 filled the drive with. But those tables are also the only evidence for why a load failed, and a table staged by hand may still be waiting for `publish_order.py`.
+**Prevention:**
+- Run it strictly after the batch in the same unit, as its own step. It takes the file lock, then the DB lock, and a running batch makes it refuse, so ordering within the unit matters and a concurrent manual run turns into a skip.
+- Use an `--older-than` large enough (for example 7d, bounded by its existing 1h minimum) that the operator can read the failure email and inspect the table first. Never 1h.
+- Emit one event per drop into the journal so "what got pruned" is auditable; keep its existing refusals (`kept_published`, `kept_not_generated`, `kept_too_recent`).
+- Do not make prune a precondition of the next run's success; a prune failure should be a separate, lower-severity condition from a load failure.
+**Detection:** A failure email whose referenced staging table is already gone; a prune step failing with `batch_lock_held` on every run.
+**Phase:** Retention/pruning (same phase as Pitfall 7).
+
+### Pitfall 9: Boot ordering. Secrets, network and Tailscale are not ready when the timer fires
+**What goes wrong (each verified or standard):**
+- **opnix does not fail when the token is missing.** In the opnix module's `opnix-secrets.service` script, a missing token file prints a warning and `exit 0` ("Using existing secrets, skipping updates"), so the unit is "active" with no secrets written. A dependent unit ordered `After=opnix-secrets.service` starts happily with no env file. [HIGH, module source on main; the locked rev may differ slightly, so verify against the locked version]
+- It is `Type=oneshot`, `RemainAfterExit`, `After=network-online.target nss-lookup.target`, and on failure retries every 15 minutes with `StartLimitBurst=2` per hour; after two failures it stays failed until someone intervenes. [HIGH]
+- `After=network-online.target` without `Wants=network-online.target` does nothing. You need both.
+- `network-online.target` only means something if a wait-online service is enabled (systemd-networkd-wait-online or NetworkManager-wait-online). It does **not** wait for the tailnet. A MagicDNS name or a tailnet route to the DB may not exist for several seconds after `tailscaled.service` has started. The app's `connect_timeout_seconds = 10` fails fast with no retry.
+- A NixOS timer needs `wantedBy = [ "timers.target" ]`; defining `systemd.timers.X` alone does not enable it across reboots. [MED]
+- `Persistent=true` fires a missed run right after boot (see Pitfall 6). With an impermanent or tmpfs root, the stamp file in `/var/lib/systemd/timers/` is lost every boot, so every boot looks "missed".
+**Prevention:**
+- Main unit: `After=` **and** `Wants=` for `network-online.target`, `opnix-secrets.service` (when the opnix integration is on) and `tailscaled.service` (when the DB host is on the tailnet), plus `RequiresMountsFor=`.
+- Use `EnvironmentFile=/path` **without** the `-` prefix, so a missing or unreadable file fails the unit loudly ("If the file does not exist, cannot be read, or contains invalid content, the service will fail to start", systemd.exec). Never `-`.
+- Add a bounded `ExecStartPre=` readiness wait (poll DB reachability for up to a few minutes, then fail with a clear closed reason) instead of `Restart=on-failure`, which would re-run an hours-long batch.
+- Check env file *content* too (the required variable names are present, non-empty) before the batch starts, since a present-but-empty file passes the systemd check.
+- Add `RandomizedDelaySec` modestly; do not stack timers at the same minute as the opnix polling interval if polling is enabled.
+**Detection:** A failure email at boot minutes; `O365_AUTH_SECRET` unset errors; journal "Token file ... does not exist" from opnix.
+**Phase:** Module + scheduled-run unit.
+
+### Pitfall 10: The DB-disk check (999.5) cannot be built the way the backlog item imagines
+**What goes wrong:** The backlog suggests a `pg_ls_dir`/`pg_stat_file` helper granted by the operator. Verified against the PostgreSQL docs [HIGH]:
+- **No SQL function reports filesystem free space.** `pg_ls_*` return names, sizes and mtimes; the size functions report space *used*. So `pg_ls_dir`/`pg_stat_file` cannot answer "will this order fit".
+- `pg_ls_dir`, `pg_stat_file`, `pg_read_file` are superuser-only by default and need an explicit `GRANT EXECUTE`. The docs warn such grants let the grantee read what the server process can read, bypassing database checks. Granting them to `vicmap_loader` would undermine the least-privilege design the privilege preflight proves (it rejects a superuser loader).
+- `pg_monitor` (= `pg_read_all_settings` + `pg_read_all_stats` + `pg_stat_scan_tables`) does **not** include `pg_ls_dir`. It does grant `pg_ls_waldir`, `pg_ls_tmpdir` and `pg_ls_logdir` by default, which is useful for measuring WAL growth, not free space. `pg_database_size()` needs only `CONNECT`.
+- **A local `statvfs` of a configured path on a remote server measures the wrong disk**, a false assurance (the same trap as the WSL virtual-disk finding in review WR-02). `host = "127.0.0.1"` is not proof of locality: it can be an SSH or Tailscale forward, a WSL port-forward, or a container.
+- WAL and tablespaces may live on a different filesystem from the data directory. A 28 GB COPY also writes WAL.
+**Prevention (choose by measurement, not assertion):**
+1. **Local server:** an explicit operator opt-in (`database_local = true` plus the data-directory and `pg_wal` mount paths), never inferred from the host string, using the existing `free_space_check_paths` machinery. `SHOW data_directory` is readable with `pg_read_all_settings`.
+2. **Remote server:** pick one deliberately and document the trade-off: a budget model (`max_database_bytes` vs `pg_database_size()` plus a growth estimate; needs no new privilege but is not free space), or a tiny server-side agent/function installed by the operator (a SECURITY DEFINER function backed by an extension such as `system_stats`, or an SSH forced command running `df`). Each adds an operator step; none is free. Measure the real order sizes first: the swap holds old and new tables at once, so peak is roughly the existing published size plus the staging copy.
+3. **Fail closed, but distinguish causes.** "Check enabled but unprovable" (permission denied, function missing) skips the order with its own closed reason, separate from "insufficient space", so a broken check does not email as a disk emergency every day (Pitfall 6). Keep the existing `database_free_space: "not_checked"` as the explicit disabled state.
+**Detection:** Check passes while the DB server's disk is full (client-side measurement); `permission denied for function pg_ls_dir`.
+**Phase:** DB-disk check. **Likely needs its own research or a spike**: the design choice is operator-visible.
+
+### Pitfall 11: Operator-resolved annotations (999.3) hide evidence or change decisions
+**What goes wrong:**
+- **Keyed by order ID alone.** An order number stays stable across updates (project context). A "cancelled" order that later receives a genuine ready email would stay hidden forever. Likewise the phantom `SFVT7C` to `93UG5K` case is about *a specific message*, not an order.
+- **Resolution influences behaviour.** If resolution suppresses processing, an untrusted-sender message could drive it (D-95), or a resolved order silently drops out of the denominator of `check_baseline`'s 28/28 verdict and the verdict stops proving completeness.
+- **Free-text reasons.** A free-form note breaks the closed-vocabulary, redacted event design and could carry secrets or paths into reports and email.
+- **Unaudited.** No who, when or why; edits live in the Nix store (needs a rebuild, no timestamp) or in a file nobody versions.
+- **Hidden rather than annotated.** The backlog constraint is explicit: it "annotates rows and never hides or rewrites the evidence."
+**Prevention:**
+- Bind each resolution to the **evidence it resolves** (order ID plus the specific message identity or the latest-ready-notification fingerprint and received time), so newer evidence re-surfaces the order automatically. Store it in the `vicmap_audit` schema (append-only like the other audit tables) with an operator-only write path, not in the loader's batch flow.
+- Closed reason vocabulary (cancelled, other-order-mail, zip-already-held, superseded, ...), plus who and when.
+- Resolution is **report-only**: the batch's decide logic must never read it. The completion verdict lists resolved orders separately ("resolved: N, reasons") and is not allowed to quietly shrink its denominator. Cover it with a mutant test (the Phase 10 12-mutant style): flipping any resolution must not change any load decision.
+- Failure-email gating may consult resolutions only to *quiet standing operator-action noise*, never to suppress a hard failure.
+**Detection:** A resolved order that later shows a fresh ready message and stays hidden; the 28/28 count changing with no corresponding publish.
+**Phase:** Resolved-orders phase; coordinate with the exit contract from Pitfall 6.
 
 ---
 
-### Pitfall 2: Picking "latest delivery" per order without first grouping by order
+## Moderate Pitfalls
 
+### Pitfall 12: `DynamicUser` vs `StateDirectory`: ownership, `/tmp` and manual runs
 **What goes wrong:**
-`vicmap_acquire/candidates.py`'s `select_candidate()` already implements the right idea — `max()` by `(received_datetime_utc, graph_message_id)` — and it is oracle-tested for a single order's candidate set. Applied naively across the whole inbox (231 messages, 34 orders), a single `select_candidate()` call over *all* candidates returns only the single globally-latest message, discarding 33 other orders. The reverse mistake — selecting per message rather than per order — processes every duplicate/out-of-order ready email as if it were a new order, re-running the whole pipeline 19+ times for orders with recurring ready notifications.
+- With `DynamicUser=` the state directory is created under `/var/lib/private` with a symlink at `/var/lib/<name>`; the UID is not stable or declared, so a drop folder, an operator group, or hand-run CLIs cannot be granted access by user name. [HIGH]
+- `DynamicUser` implies `ProtectSystem=strict`, `ProtectHome=read-only`, and (current systemd) **`PrivateTmp=disconnected`**, which is a fresh **tmpfs**, RAM-backed and size-limited. Large temp files then consume memory or hit `ENOSPC` while disk is free. [HIGH, systemd.exec]
+- If an existing `StateDirectory` has the wrong owner, systemd changes ownership **recursively**. With `scheduler.user` pointing at an existing user, a 28 GB tree can be re-chowned on the first start. [HIGH]
+- Ownership is only fixed at the top level. If an operator runs `ingest_zip.py` or `show_audit.py` as **root** or as themselves, root-owned files appear inside `artifacts/` or `runs/`. The next scheduled run then fails with `EACCES`; and the run lock (mode `0600`, `O_NOFOLLOW`) becomes `batch_lock_unavailable` (distinct from "held").
+**Prevention:**
+- Use a **static system user and group** created by the module (`isSystemUser`), `StateDirectory=vicmap-database`, `StateDirectoryMode=0750`, `UMask=0027`, not `DynamicUser`. Expose `scheduler.user` as that user by default and document that pointing it at a login user chowns the tree.
+- Ship a wrapper for hand-run CLIs that runs as the service user with the same environment (for example through `systemd-run --pipe --wait -p User=... -p EnvironmentFile=... -p StateDirectory=...`), and document "never run these as root".
+- Drop folder: make it group-writable with setgid for a `vicmap-drop` group (or an ACL) so operators can drop and the service user can read and delete (D-136 removes ingested files). Have operators write to a `.part` name and `mv` into place; a half-copied `Order_<ID>.zip` would otherwise be picked up mid-copy.
+- Set `TMPDIR=$STATE_DIRECTORY/tmp` explicitly. This repo's own `tempfile` uses appear to use same-directory temp files (verify), so the larger risk is GDAL and Python defaults.
+**Detection:** `EACCES` in the journal after any manual run; `df /tmp` inside the unit; `batch_lock_unavailable`.
+**Phase:** Module + scheduled-run unit.
 
-**Why it happens:**
-The existing selection primitive is correct but was proven at a scope (one order) that hides the need for a prior grouping step. It is easy to reuse the function as-is and assume "latest" implicitly means "latest overall."
+### Pitfall 13: Sandboxing breaks GDAL, PROJ or the drop folder
+**What goes wrong:**
+- `ProtectSystem=strict` makes everything read-only except `ReadWritePaths=` and the state dir. A drop folder, a `free_space_check_paths` mount or a report directory outside the state dir is then unwritable. [HIGH]
+- `ProtectHome=true` hides `/home`; a drop folder there looks "not configured" or missing.
+- A `ReadWritePaths=` entry for a path that does not exist yet fails the namespace set-up (exit 226/NAMESPACE); use the `-` prefix only for genuinely optional paths, and prefer `RequiresMountsFor=`.
+- `MemoryDenyWriteExecute=true` is a common hardening default that can break Python extension and BLAS/JIT paths. Do not enable it without a full live run of the 28-order baseline. [MED]
+- `RestrictAddressFamilies` must include `AF_UNIX` (a local PostgreSQL over a socket), `AF_INET`, `AF_INET6`, and, as cheap insurance for name resolution, `AF_NETLINK`. [MED]
+- A too-low `MemoryMax` surfaces as an `oom-kill` of `ogr2ogr` on large layers. The loader already handles the failure path but the cause is a unit setting.
+**Prevention:** Start from a modest baseline (`NoNewPrivileges`, `PrivateTmp=true`, `ProtectSystem=strict`, `ProtectHome=true`, `ProtectKernel*`, `RestrictSUIDSGID`, `LockPersonality`) and ratchet up, running the **live 28-order tier** after each tightening (not just unit tests). Check with `systemd-analyze security` for a score, but treat the score as a hint. Run one real load in the final sandbox, as the project's own live-verification rule requires.
+**Detection:** `Read-only file system`, `Permission denied` on the drop folder; exit status 226.
+**Phase:** Scheduled-run unit.
 
-**How to avoid:**
-Group recognized candidates by `order_id` first, then call the existing `select_candidate()` (or its selection key) independently within each group. Keep the existing stable tie-break (`received_datetime_utc`, then `graph_message_id`) — it already resolves same-timestamp duplicate ready emails deterministically. Confirmation-only and issue-with-your-order messages must be excluded from the "latest ready delivery" candidate pool but still recorded (per order) so the baseline report can state "no ready notification" or "order issue" instead of silently omitting the order.
+### Pitfall 14: GDAL, PROJ and importability only work inside the devShell
+**What goes wrong:**
+- `PROJ_DATA` is exported only in the devShell `shellHook` (the merged directory with `proj.db` plus the vendored ICSM grid). A systemd service has no such variable. Without it the transform may fall back to PROJ's own data (no grid) or fail, and with `OGR_CT_ONLY_BEST=YES` / `ALLOW_BALLPARK=NO` (D-51) the first mixed-CRS load hard-stops. The earlier finding stands: a colon-joined `PROJ_DATA` list does **not** work; it must be the single merged directory.
+- `ogr2ogr` and `ogrinfo` are called **by name** (`staging.py`, `discovery.py`), so they must be on the unit's `PATH`. Units get a minimal `PATH`; use `systemd.services.<n>.path = [ gdal ]` or a wrapper that sets `PATH`.
+- Entry points are top-level scripts that import a sibling top-level module (`prune_staging.py` does `import read_mailbox`). Tests run from the repo root, so the cwd on `sys.path` masks a packaging gap that only appears once installed.
+- `GDAL_DATA` is a separate variable. Whether the nixpkgs build wraps it is unverified here; check by measurement.
+**Prevention:**
+- Bake the environment into `packages.default` (wrapper or `makeWrapper --set PROJ_DATA ... --prefix PATH`), so the module does not have to remember it. Expose the same merged-dir derivation to both the devShell and the package (one definition).
+- Add a flake `checks` smoke test: `env -i` with a clean cwd (not the repo root), run each packaged entry point with `--help`, then run one real transform of a known GDA94 point and assert grid selection behaves as in the dev environment (this also settles the open 999.1 question once). Do this *in the sandbox* the unit will use.
+**Detection:** `ModuleNotFoundError` only in the packaged build; `ogr2ogr: command not found`; transform errors naming a missing grid.
+**Phase:** Packaging.
 
-**Warning signs:**
-One `select_candidate()` call across the whole inbox scan result; an order with 19 ready notifications processed 19 times; an order with only a confirmation email missing entirely from the final report instead of being classified as such.
+### Pitfall 15: New events, stages and reasons silently collide with the pinned vocabulary
+**What goes wrong:** Evidence is a closed vocabulary pinned by tests (24 stages, 93 reasons). Notification, retention, disk-check, resolution and bootstrap all need new stages and reasons. Adding them ad hoc (free-text, or a reused wrong code) either fails the pinned tests or, worse, tempts someone to loosen the validators (the WR-06 class of bug: an under-bounded regex let unsanitized input into the event stream).
+**Prevention:** Decide the new vocabulary up front per phase and update the pinned test deliberately. Every new field gets an explicit bound with a cited source (CONCERNS.md recommendation). Do not let a new notifier emit anything that bypasses `render_failure`/`render_success`.
+**Phase:** every phase that adds events; call it out in each plan.
 
-**Phase to address:**
-Inbox discovery & classification phase.
+### Pitfall 16: Overlap and mid-run kills
+**What goes wrong:**
+- systemd will not start a `oneshot` that is already activating, so timer-vs-timer overlap is prevented; the `flock` plus the PostgreSQL advisory lock back that up. But a manual `systemctl start`, an operator CLI, or the prune step can still collide, and the loser exits non-zero (`batch_lock_held`) and looks like a failure (Pitfall 6).
+- `nixos-rebuild switch` restarts a changed **running** service. For a multi-hour batch that kills it mid-load, leaves staging tables, and starts a fresh run immediately. With opnix, `services.<secret>.restart = true` (or `restartOnChange`) restarts the dependent service when a secret changes, the same hazard.
+- Two hosts (dev copy and server) hitting the same DB would be covered only by the PostgreSQL advisory lock, not the file lock; keep the advisory lock mandatory.
+**Prevention:** Set `restartIfChanged = false` (and `stopIfChanged = false`) on the batch service; do not list the batch unit in opnix `services` with restart on; map `batch_lock_held` to a distinct exit status; keep the unit single-instance by design; and give the operator the wrapper in Pitfall 12.
+**Phase:** Scheduled-run unit.
+
+### Pitfall 17: `CREATE DATABASE` bootstrap (999.2) specifics
+**What goes wrong:**
+- `CREATE DATABASE` cannot run inside a transaction block (SQLSTATE 25001), so not inside `psql --single-transaction`, not inside a `DO` block or a function, and not on a default psycopg connection (non-autocommit). It must run on a connection to `postgres` (the target does not exist yet), as a superuser or a `CREATEDB` role.
+- It is not idempotent: a second run gets 42P04 (database exists). Guard it with psql's `\gexec`: `SELECT 'CREATE DATABASE vicmap OWNER ...' WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'vicmap') \gexec`.
+- Copying from `template1` fails if another session is connected to it.
+- `CREATE EXTENSION postgis` needs superuser (or a trusted-extension setup), and `CREATE ROLE vicmap_loader` fails on re-run; the script must be idempotent without silently re-setting passwords.
+- **The timer must never do this.** A bootstrap that needs a superuser credential in the unit environment widens the trust boundary of an unattended job. On a **remote** (Tailscale) DB the NixOS module on the app host cannot create the database at all.
+**Prevention:** Make bootstrap an explicit, separate, operator-invoked command/unit, default off (`database.bootstrap.enable = false`). It prompts for or reads the superuser credential from a path it is given and never persists it. It is not part of `ExecStart` of the timer. Provide a precondition check (`vicmap` exists and the loader preflight passes) that fails with a clear message instead of `FATAL: database "vicmap" does not exist`. On a local NixOS PostgreSQL, `services.postgresql.ensureDatabases` is an option, but `ensureUsers` cannot set passwords, so keep password setting outside the store.
+**Phase:** DB bootstrap.
+
+### Pitfall 18: Secrets inherited by children; one env file for everything
+**What goes wrong:** `staging.py` builds the `ogr2ogr` environment as `{**os.environ, "PGPASSWORD": password}`, so every secret in the process (Graph read secret, reader password) is inherited by `ogr2ogr` and `ogrinfo`, which parse untrusted archives. Adding the send credential to the same env file would put it in the same blast radius.
+**Prevention:** Two env files: the batch unit gets read and DB secrets; the notify unit gets only the send credential. Optionally scrub the child environment to an allow-list in `build_ogr2ogr` (small code change). Keep `ProtectProc=invisible` and `ProcSubset=pid` so other users cannot read `/proc/<pid>/environ`. Do not add the service user to `services.onepassword-secrets.users`: that group can read the 1Password service-account token, which sees every vault item that account can (the `nixos-services` vault holds other services' secrets). [HIGH on the group behaviour; opnix module source]
+**Phase:** Module/secrets and Notification.
+
+### Pitfall 19: `EnvironmentFile` format mismatch
+**What goes wrong:** systemd's `EnvironmentFile=` takes `KEY=VALUE` lines, with POSIX-like quoting; lines without `=` or starting with `#` or `;` are ignored, and the docs do not mention an `export` prefix. The devShell's `opnix env --format shell` output is `export NAME='value'`, a shell format. Reusing that file shape as a systemd env file may silently produce nothing or wrong names. (Behaviour for `export` is unverified; **verify empirically**.) The `-` prefix silently ignores *all* file errors, so a typo'd path means the unit runs without credentials (Pitfall 9). Passwords containing `$`, `\`, `#` or quotes need the right quoting.
+**Prevention:** Generate the env file in `KEY=VALUE` form (opnix template), test it through a real unit that prints only variable *names and lengths*, and include a password with `$`, `#` and `\` in the test fixture.
+**Phase:** Module/secrets.
+
+### Pitfall 20: journald drops or delays the evidence
+**What goes wrong:** journald rate-limits per service (default 10000 messages per 30 s). A burst of JSONL events during a big batch can be dropped with a single "Suppressed N messages" line, losing exactly the evidence the failure email is built from. Python block-buffers stdout when it is not a TTY, so a `SIGKILL` or OOM-kill loses the last events, and timestamps reflect flush time, not event time.
+**Prevention:** `LogRateLimitIntervalSec=0` on the unit; `PYTHONUNBUFFERED=1` (or `flush=True` in the sink); add a `SyslogIdentifier` so the allow-list filter in Pitfall 5 is trivial; set `SystemMaxUse` for the journal if disk is a concern. Also write a per-run event file in the state dir.
+**Phase:** Scheduled-run unit.
+
+### Pitfall 21: Calendar semantics and "fortnightly"
+**What goes wrong:** `scheduler.onCalendar` is a raw OnCalendar string with no skip guard. Fortnightly is not expressible directly; `*-*-01,15` is not fortnightly; time zones default to the host's, and DST shifts happen at the hour the run would be scheduled. An invalid string only fails at timer start (after deploy), not at eval.
+**Prevention:** Prefer a **daily** schedule. The pipeline is idempotent (the project's stated constraint: daily retries must not duplicate completed work), so an empty run is cheap. Validate at build time (a `checks` derivation running `systemd-analyze calendar`), allow an explicit timezone suffix (for example `Australia/Melbourne`), and do not reintroduce a skip guard.
+**Phase:** Module.
 
 ---
 
-### Pitfall 3: Guessing at S3 presigned-link expiry by attempting the download
+## Minor Pitfalls
 
-**What goes wrong:**
-The classification step ("downloadable" vs "expired link — flag for operator zip") is implemented by just trying the existing bounded-hop downloader against every recurring order's latest link and catching a failure, conflating a genuinely expired link with a transient network error, a redirect-hop trust-boundary rejection (`allowed_hosts`/`allowed_url_prefixes` mismatch), or a `max_bytes` overrun. All of these currently raise similar-looking download failures in v0.1's single-order code path.
+### Pitfall 22: Local clutter that becomes an operational problem
+**What goes wrong:** `reports/` gains a timestamped directory per run, `runs/` retains failed unpacks, `artifacts/superseded-*` grows (20 folders and about 4.9 GB after a few local days). **Prevention:** Include `reports/` in retention with a bounded age; keep failed `runs/` for diagnosis but bound them; document the expected disk budget in module docs. Note `reports/` can hold per-order data, so state-dir mode `0750` matters.
 
-**Why it happens:**
-There is no existing "is this link still valid" check in the codebase — v0.1 only ever downloaded one link that was known-good at build time. Reusing the download path itself as the probe is the path of least resistance, but S3 presigned URLs carry `X-Amz-Date` and `X-Amz-Expires` query parameters that let expiry be computed *before* attempting any network call, and an actually-expired link produces a specific, distinguishable 403 (`AccessDenied` / "Request has expired") rather than a generic failure.
+### Pitfall 23: Python bytecode, caches and `HOME`
+**What goes wrong:** With no `HOME` and a read-only store, anything that tries to write a cache (`__pycache__`, PROJ user-writable directory, matplotlib-style caches) fails or warns. **Prevention:** `PYTHONDONTWRITEBYTECODE=1`; set `HOME=$STATE_DIRECTORY`; do not enable `PROJ_NETWORK` (the project vendors its grid specifically to avoid runtime outbound hosts, T-03-04).
 
-**How to avoid:**
-Compute expiry locally from the presigned URL's own query parameters first, and classify a link as expired without making a request when the computed expiry has passed. For links that appear unexpired but still fail, distinguish the specific expired-link error body/status from other download failures (timeout, host-not-allowed, byte-limit) and only fall into "flag for operator zip" on a confirmed expiry signal — anything else should hard-stop and report the real cause, not silently reclassify as "expired."
+### Pitfall 24: Graph client library vs app-only send
+**What goes wrong:** Reusing `python-o365` (vendored v2.1) for sending needs the right `main_resource` for app-only auth and may carry client-side scope checks that do not match an RBAC-only grant (no Entra `Mail.Send` role in the token). **Prevention:** [LOW, verify] prefer a small direct `POST /users/{sender}/sendMail` with `requests` and an MSAL client-credential token (`.default`), which keeps the notifier tiny, independent of the read path, and easy to bound and test. Keep tokens in memory only, as the project already does for read.
 
-**Warning signs:**
-Every download failure of any kind gets reported to the operator as "link expired, please supply a zip"; the classifier follows or partially fetches a link purely to test whether it is alive, outside the existing bounded/authorized download machinery.
-
-**Phase to address:**
-Inbox discovery & classification phase (classification logic), verified against real expired links from the 13 single-2026-08-19-notification orders once available.
+### Pitfall 25: Timestamps and "first run" assumptions
+**What goes wrong:** The first scheduled run after install may be the full baseline. `TimeoutStartSec` sized for a daily no-op will kill it. **Prevention:** Do the first run by hand; measure; set the timeout from a measured baseline plus margin.
 
 ---
 
-### Pitfall 4: Operator-supplied zips quietly becoming a second, weaker trust path
-
-**What goes wrong:**
-The existing provenance sidecar (`artifacts/Order_OK0VUZ.provenance.json`) has fields — `byte_count`, `message_fingerprint`, `order_id`, `sha256` — that are only meaningful because they were all populated from a single, DKIM/DMARC-verified email's trusted download. If an operator-supplied zip reuses the *same* provenance schema and the same downstream consumers (audit records, the baseline report) can't tell the difference, a zip an operator drops in without an accompanying ready email (or with a filename that merely looks right) gets treated as equivalently trustworthy as an email-verified artifact — silently erasing the DKIM/DMARC/sender trust boundary the milestone explicitly wants preserved.
-
-**Why it happens:**
-Reusing an existing, working data shape is the natural move, and "it has a checksum, so it's provenanced" feels sufficient. But a checksum only proves the file's bytes are self-consistent; it says nothing about who the bytes actually came from unless it's checked *against* something (an order ID and expected filename from a trusted-email record already on file for that order).
-
-**How to avoid:**
-Require that an operator-supplied zip is only accepted for an order that already has a trusted, DKIM/DMARC-verified email on record classified as "expired link" or "order issue" — never for an order with no trusted email at all. Bind the accepted zip's filename/order-ID to that trusted email record before extraction runs, compute and store its SHA-256, and record a `provenance_source` field (`email_download` vs `operator_supplied`) that is distinct at both the schema and the reporting level, never inferred from field presence. Reject a supplied zip whose contents (layer names, extents, row-count order of magnitude if a prior version exists) are wildly inconsistent with the order's known declared content, treating a content mismatch as fail-closed rather than a warning.
-
-**Warning signs:**
-`provenance.json` for an operator-supplied order looks structurally identical to an email-downloaded one with no distinguishing field; the baseline report cannot tell a reader which orders were operator-supplied; a zip is accepted for an order the mailbox has no trusted record of at all; extraction/staging code paths do not care which provenance source produced the archive.
-
-**Phase to address:**
-Operator zip ingestion phase — should follow (not precede) inbox discovery, since it depends on already having a trusted-email record to bind the zip against.
-
----
-
-### Pitfall 5: A single "the batch failed" outcome instead of per-order isolation
-
-**What goes wrong:**
-34 orders, each independently downloadable/extractable/loadable, get wrapped in a batch script with one big try/except (or none), so a single order's failure — a staging validation failure, a disk-full extraction, a collision — aborts every order that would have succeeded after it, or worse, leaves some orders half-published with no record of which ones. The "baseline" the milestone wants (every order, every layer, status, outstanding actions) can't be produced from a batch that stops on first failure.
-
-**Why it happens:**
-v0.1's four CLIs were each designed to hard-stop the *one* order they were given — that is the correct behavior at that scope. Composing 34 of those calls without an explicit per-order transaction/failure boundary just inherits "hard-stop the run" at the wrong scope.
-
-**How to avoid:**
-Give the batch driver an explicit per-order outcome record (success / classified-non-downloadable / failed-with-reason) collected independently for every order, continuing to the next order after a failure, and never letting one order's exception unwind the whole batch. Each order's acquire→discover→stage→publish sequence should remain its own all-or-nothing unit exactly as v0.1 proved (staging validation gate, single-transaction promotion) — the new requirement is that failure of that unit must not affect sibling units. Persist the per-order outcome durably (Postgres, not just in-memory/log) as it happens, so a batch that is itself interrupted mid-run (killed, host restarted) can be resumed from durable per-order state rather than restarted from scratch.
-
-**Warning signs:**
-No per-order try/except boundary in the batch driver; the baseline report generator has to reconstruct "what happened" from journald logs after the fact instead of from durable rows; one order's `LoadFailed` exception propagates past the order loop.
-
-**Phase to address:**
-Batch orchestration phase — this is the core new capability the milestone adds; treat it as its own phase rather than a detail of inbox discovery or reporting.
-
----
-
-### Pitfall 6: A batch-wide lock that is either too coarse or leaks on crash
-
-**What goes wrong:**
-v0.1 deliberately deferred concurrent-run locking to OPS-05 (WINDOWS #16's resolution notes "concurrent-run locking deferred to OPS-05") — no locking mechanism exists in this codebase today. Building it for the first time at batch scope risks two opposite failures: a lock held for the *entire* multi-hour batch (so a crash mid-run leaves a stale lock that blocks every subsequent daily run until manually cleared), or a lock scoped so narrowly (per-order) that two overlapping batch invocations can still race on the same order's staging schema.
-
-**Why it happens:**
-"Single-run lock" sounds like a small addition on top of an already-safe pipeline, but the pipeline's existing safety (per-order transactions, durable publication markers) was proven at single-order scope where a second concurrent run was out of scope by construction (`allowed_order_ids` had exactly one entry). Batch mode is the first time two runs could plausibly overlap (a slow prior day's run still executing when today's systemd timer fires).
-
-**How to avoid:**
-Use a Postgres session-level advisory lock held for the duration of the whole batch run, released explicitly in a `finally` block, so a crashed process automatically drops the lock when its connection closes (no manual stale-lock cleanup script needed) rather than a lock row in a table that can be orphaned. Keep the lock scope at "one batch run at a time," not per-order — per-order isolation is already handled by Pitfall 5's outcome boundary and the existing per-order transaction/marker design, so the lock only needs to prevent two whole batches overlapping. Do not hold the advisory lock across a pooled/reused connection that might be handed to unrelated work.
-
-**Warning signs:**
-Lock implemented as a row in a table with a manually-cleared "in progress" flag; no test exercises "process killed mid－run, does the next run's lock acquisition succeed"; lock acquired and released around each order individually rather than around the whole run.
-
-**Phase to address:**
-Batch orchestration phase, alongside the per-order failure isolation work.
-
----
-
-### Pitfall 7: Cross-order collision detection scoped like the existing per-manifest check
-
-**What goes wrong:**
-`vicmap_acquire/naming.py`'s collision detection is explicitly scoped to "exactly the profiles passed to it" in one call — its own comment states "D-23 never opens a database connection," i.e. it never checks live Postgres state, only the layers within one order's single manifest. If the batch driver runs `naming.py`'s collision check independently per order (reusing it exactly as v0.1 built it), two *different* orders whose geodatabases both contain, say, an `ADDRESS` layer will each pass their own per-order check cleanly and only collide when order B's `publish_order.py` tries to promote into a target table order A already published into — discovered late, mid-transaction, instead of before either order's staging work begins.
-
-**Why it happens:**
-The existing collision check is correct and well-tested for its proven scope (one manifest); reusing it unchanged silently narrows "collision detection" back down to that scope even though the requirement is now cross-order.
-
-**How to avoid:**
-Before running any order's staging/publish, resolve the target table name for every discovered layer across *all* orders being batched (using the existing per-order normalization logic first), and run a collision check across that combined set — hard-stopping and naming both colliding orders, per the requirement — before any order in the batch begins staging. Separately, also check the aggregate target-name set against tables already published from a *previous day's* batch run (live catalog or `vicmap_audit` state), since a same-day collision check alone won't catch a new order colliding with an old order's already-published table.
-
-**Warning signs:**
-Collision detection still invoked once per order with no shared cross-order accumulator; a same-named layer from two different orders both succeed independently and the second `publish_order.py` promotion fails with a raw Postgres "relation already exists" instead of the closed-vocabulary collision error naming both orders.
-
-**Phase to address:**
-Batch orchestration phase (or a preceding "batch planning" step within it) — must run before any order's staging work starts, not interleaved with per-order execution.
-
----
-
-### Pitfall 8: Building a new idempotency key that ignores the durable markers already proven in v0.1
-
-**What goes wrong:**
-v0.1 already solved order-scoped idempotency once, painfully — `vicmap_audit.publication` (per-layer durable marker plus a live `pg_class` OID check) and `vicmap_audit.staging_validation` (PASS row per `(run_ts, manifest_digest)`) exist and are proven live (WINDOWS #16's fix). A batch-scoped idempotency design that invents a *new* dedup key — e.g. Graph message ID alone — without reconciling it against the existing order/manifest-scoped markers can produce two different notions of "already done" that disagree: the message-level key says "new," the manifest/publication markers say "already published," and the batch either re-runs a real no-op (wasting hours re-downloading/re-validating a multi-GB archive) or, worse, skips a genuinely new delivery because a duplicate ready email for the same order shares an order ID with an already-processed one.
-
-**Why it happens:**
-"Message ID" is the most visible, readily available identifier when scanning the inbox, so it's tempting to key everything off it. But a message ID only proves a specific email was seen once — it does not prove the *content it points to* changed, and it is not what the existing publish/staging markers were built around.
-
-**How to avoid:**
-Layer idempotency keys to match what each layer of the system actually needs to answer: message ID (or its fingerprint) for "have I already processed this specific email" at the discovery/candidate-selection layer; order ID + manifest digest for "does this order's content already match what's published" at the staging/publish layer (reusing the existing `vicmap_audit.staging_validation`/`publication` tables rather than parallel new ones); and artifact SHA-256 for "is this the exact same bytes I already downloaded," which is the right check for detecting a duplicate ready email that re-delivers identical content (skip re-download/re-stage entirely, not just re-mark-as-done). Keep the duplicate-detection state (has this been processed) in the same transaction as the state it protects, per existing `vicmap_audit` pattern, not in a separate in-memory or file-based set.
-
-**Warning signs:**
-A new "processed messages" table or file introduced that duplicates what `vicmap_audit.publication`/`staging_validation` already track; a re-run re-downloads and re-validates an order whose manifest digest and publication marker already match; "idempotent re-run" tested only at the whole-batch level, never at the single-duplicate-ready-email level.
-
-**Phase to address:**
-Batch orchestration phase (OPS-01/OPS-02 requirements) — should be designed explicitly as an extension of the existing `vicmap_audit` schema, not a parallel system.
-
----
-
-### Pitfall 9: Adopting `vicmap.vmadd_address` by loosening the fail-closed promotion check, not by proving it
-
-**What goes wrong:**
-`vicmap.vmadd_address` (the real `OK0VUZ` table from v0.1, 4,222,035 rows) predates `vicmap_audit.publication`'s marker — it was published before that marker mechanism existed, so it has no marker row. `publish_order.py`'s promotion logic (the WINDOWS #16 fix) classifies every layer against durable markers plus a live `pg_class` OID *before any DDL runs*, and fails closed on unprovable state by design. The tempting "fix" for this specific order is to special-case it — skip the marker check for this one table, or backfill a marker row without actually re-verifying the live table matches what the marker would claim — which reintroduces exactly the unprovable-state risk WINDOWS #16 was fixed to prevent, just for one table instead of all of them.
-
-**Why it happens:**
-It's a legitimate one-time situation (a real table that genuinely predates the marker mechanism), and the immediate goal — "let `OK0VUZ`'s recurring updates publish" — is easy to satisfy by weakening the check rather than by building an explicit, narrow, one-time adoption path that still proves what it claims.
-
-**How to avoid:**
-Build an explicit "adopt legacy table" action that independently verifies the live table's actual state (schema, `pg_class` OID, row count, reader grants) matches what a marker *would* assert, writes a real marker row backed by that verification (not a synthetic/backfilled one), and only then allows the normal promote-or-resume path to treat it identically to any other marked table. This adoption path should be a distinct, auditable, one-time operation — not a permanent branch in the general publish logic that treats "no marker" as "trust it anyway" for any future table. Never let "the table already exists and looks fine" alone stand in for the marker.
-
-**Warning signs:**
-A conditional in `publish_order.py`'s classification logic that treats missing-marker as OK for tables matching a hardcoded name; a marker row inserted without independently re-querying the live table's actual state; the adoption path reused later for a different, non-legacy table "because it was convenient."
-
-**Phase to address:**
-Legacy table adoption phase (or a task within batch orchestration) — should land early enough that `OK0VUZ`'s recurring updates can flow through the same batch path as every other order once adopted, but must not be allowed to generalize into a weaker default for orders with no legacy history.
-
----
-
-### Pitfall 10: One `statement_timeout`/`lock_timeout` budget sized for one order, applied to a 34-order run
-
-**What goes wrong:**
-`vicmap.toml` sets `statement_timeout_seconds = 3600` and `lock_timeout_seconds = 30` — these were sized (and are enforced per-session, confirmed by `read_mailbox.py`'s `1..86400`/`1..3600` bounds and cross-check that `lock_timeout_seconds` must not exceed `statement_timeout_seconds`) for a single order's staging/publish session. Run sequentially across 30+ orders with multi-GB archives, the *total* batch runtime could span many hours even though each order's own statement budget is respected — creating a batch that runs into the next scheduled daily invocation, or holding the new batch-wide advisory lock (Pitfall 6) far longer than intended, or making a disk-space exhaustion partway through order 20 much more expensive to diagnose than a single-order failure would be.
-
-**Why it happens:**
-Per-statement and per-lock timeouts are the right control for "don't let one query run forever," but they say nothing about the aggregate wall-clock budget of a batch, and nothing in the existing config expresses a batch-level ceiling.
-
-**How to avoid:**
-Add an explicit batch-level wall-clock budget (or at least a loud, monitored duration) independent of the per-statement timeouts, and size `artifacts/`/`runs/` retention and cleanup around actually running 30+ multi-GB archives concurrently on disk (current `max_bytes` allows up to 10 GiB *per order*; even at realistic sizes this is worth an explicit disk-budget check before the batch starts, not discovered via a failed write mid-run). Keep `statement_timeout`/`lock_timeout` as the correct per-operation control, and treat "the whole batch is taking too long" as a separate, order-scoped-with-a-batch-ceiling concern reported distinctly from a single order's timeout failure.
-
-**Warning signs:**
-No check of available disk space before starting a batch of 30+ orders; `statement_timeout` treated as if it also bounds total run duration; a batch that silently runs for 10+ hours with no operator-visible progress signal until it finishes or a systemd timer kills it mid-transaction.
-
-**Phase to address:**
-Batch orchestration phase.
-
----
-
-### Pitfall 11: The new cross-order baseline report becomes the thing that leaks what per-event redaction was built to prevent
-
-**What goes wrong:**
-v0.1's evidence model redacts every individual event to a closed vocabulary (`vicmap_acquire/evidence.py`'s `_require_*` validators, fingerprints instead of raw values) — that discipline was proven and audited per-event. A *new* cross-order baseline report, aggregating "every order, its layers, status, and outstanding operator actions" across 34 orders, is a new artifact type built on top of that event stream (or, worse, built by reading provenance/raw fields directly rather than through the existing evidence validators) and could easily include a still-live presigned S3 URL (copied from a `download_target` field for a still-downloadable order), a full order archive filename, or other operator-only context that was safe inside a single redacted event but was never vetted for inclusion in a human-facing summary document.
-
-**Why it happens:**
-The report is a new consumer of existing data, assembled late, often by whoever is writing the reporting phase reusing whatever fields are conveniently available (provenance JSON, raw candidate metadata) rather than re-deriving the report strictly through the same closed-vocabulary evidence path already proven safe.
-
-**How to avoid:**
-Build the baseline report as a consumer of the same closed-vocabulary evidence events (or an equivalently validated new event type with its own explicit `_require_*` bound), never by reading provenance sidecars or raw candidate/download fields directly. Explicitly decide, and record, why each field included in the report is safe to show an operator (order ID: safe; presigned URL: never; SHA-256: safe; filename: safe once bounded; raw email subject/body: never) — the same discipline CONCERNS.md already calls for on every new evidence field, extended to this new report format.
-
-**Warning signs:**
-The report generator imports and reads `artifacts/*.provenance.json` or raw Graph message fields directly instead of going through `evidence.py`'s validated event stream; a manual "redact before showing anyone" step exists as a human process rather than being enforced in code; the report includes a still-valid S3 URL for an order that hasn't been downloaded yet.
-
-**Phase to address:**
-Baseline reporting phase (last phase of v0.2) — should be planned to consume already-redacted, already-durable audit/event data, not raw pipeline internals.
-
----
-
-## Technical Debt Patterns
-
-| Shortcut | Immediate Benefit | Long-term Cost | When Acceptable |
-|----------|--------------------|-----------------|------------------|
-| Batch driver shells out to `discover_order.py`/`publish_order.py` per order via subprocess, mutating `vicmap.toml` per iteration | Reuses existing, proven CLIs unchanged | Config-mutation races, no in-process per-order failure isolation, 34x process-startup overhead, hard to add a batch-wide lock or cross-order collision check cleanly | Never for the shipped batch path; acceptable only as a disposable spike to sanity-check discovery output before real orchestration is built |
-| Treat "download failed" as "link expired" without checking presigned-URL expiry parameters first | Simpler classifier, one code path | Operators asked to hunt for and upload a zip for an order whose real problem was a transient network error or a trust-boundary rejection | Never — the distinction is cheap to compute locally and the operator cost of a wrong classification is high (manual zip sourcing) |
-| Reuse the email-download provenance schema unchanged for operator-supplied zips | No new schema/migration work | Silently erases the email-verified vs operator-supplied trust distinction the milestone explicitly requires | Never |
-| Backfill a `vicmap_audit.publication` marker row for `vmadd_address` without independently re-verifying live state | Fast, unblocks the recurring-order publish path immediately | Reopens exactly the unprovable-state risk WINDOWS #16 was fixed to close, for a real production table with 4.2M rows | Never — always re-verify before writing the marker |
-| Run the whole 34-order batch inside one giant transaction "for simplicity" | Fewer moving parts to reason about | One order's failure rolls back every other order's successful work; directly contradicts the per-order isolation requirement | Never |
-
-## Integration Gotchas
-
-| Integration | Common Mistake | Correct Approach |
-|-------------|-----------------|-------------------|
-| Microsoft Graph mailbox paging | Assuming the same "bounded metadata paging" tuned for a single-order lookback also comfortably covers inbox-wide scanning of ~231 messages since 2026-08-19 without re-checking page-size/throttling behavior | Re-verify Graph paging behavior and throttling (429 backoff) at the larger inbox-wide message volume before relying on it in production; don't assume v0.1's single-order paging test coverage generalizes |
-| S3 presigned URLs | Probing link validity by attempting a real download | Parse `X-Amz-Date`/`X-Amz-Expires` from the URL to compute expiry locally first; only fall back to a bounded, authorized request to disambiguate a borderline case |
-| Postgres advisory locks | Using a row-in-a-table lock scheme for the new single-run lock, requiring manual stale-lock cleanup after a crash | Use a session-level `pg_advisory_lock`, held for the batch's connection lifetime, released in a `finally`; Postgres frees it automatically if the connection drops |
-| `vicmap_audit` schema | Adding a second, parallel idempotency/audit table for batch-level tracking instead of extending the existing `publication`/`staging_validation` tables | Extend the existing `vicmap_audit` schema with order/message-level tables that reference the same manifest-digest/marker concepts already proven, so there is one source of truth for "is this done" |
-
-## Performance Traps
-
-| Trap | Symptoms | Prevention | When It Breaks |
-|------|----------|------------|-----------------|
-| Sequential order processing on top of already-sequential per-layer loading (`run_staging()` loads layers one `ogr2ogr` invocation at a time by explicit v0.1 design) | A batch of 30+ multi-GB-archive orders takes many hours wall-clock, compounding an already-documented single-order bottleneck | Accept sequential-per-order for v0.2 (matches existing safety model) but make total duration visible (progress logging per order) and size the batch-wide lock/timeout budget (Pitfall 10) around the realistic total, not the single-order figure | Breaks operator patience/monitoring expectations well before it breaks correctness — a silent multi-hour batch with no progress signal looks the same as a hang |
-| Keeping every order's downloaded zip and extracted directory in `artifacts/`/`runs/` indefinitely across 30+ orders | Disk fills silently over repeated daily runs long before any single-order test would have surfaced it (current dev host: 812G free, but multi-GB archives x 34 orders x repeated runs adds up fast) | Decide and implement retention/cleanup for `artifacts/`/`runs/` explicitly as part of batch orchestration, and check available disk space before starting a run, not after a write fails mid-extraction | Breaks once cumulative retained archives across repeated daily runs exceed available disk, likely well before the current 812G headroom is real risk in early operation, but silently invisible until then |
-| Cross-order collision check performed per-order (naming.py's proven, but narrowly-scoped, single-manifest check) reused unchanged | Two orders sharing a layer name (e.g. both containing `ADDRESS`) each look clean individually and only collide mid-publish | Aggregate target-table resolution across all orders in the batch (and against already-published tables) before any order's staging begins | Breaks the moment two orders in the same batch (or a new order vs. a previously published one) declare the same normalized target table name |
-
-## Security Mistakes
-
-| Mistake | Risk | Prevention |
-|---------|------|------------|
-| Accepting an operator-supplied zip for an order with no prior trusted email on record | Reintroduces "receipt alone is authorization," the exact anti-pattern the mailbox trust boundary was built to prevent, just moved to the filesystem | Require a trusted DKIM/DMARC-verified email on record for the order before any operator zip can be accepted for it, and bind filename/order ID to that record |
-| Letting the new baseline report read raw provenance/candidate fields instead of the validated evidence event stream | A presigned URL, full filename, or other operator-only value leaks into a human-facing report | Route the report through the same closed-vocabulary evidence validators already proven for per-event output; explicitly justify every field shown |
-| Weakening `publish_order.py`'s fail-closed marker check to accommodate the pre-marker `vmadd_address` table | Reopens the unprovable-live-state risk WINDOWS #16 fixed, for a real 4.2M-row production table, and sets a precedent other future tables could exploit | Build a narrow, independently-verifying one-time adoption action instead of a permanent "missing marker is OK" branch |
-| Holding a batch-wide Postgres advisory lock across a pooled/reused connection | A lock intended to scope one connection's lifetime could outlive it or be silently released by unrelated pooled work, defeating the single-run guarantee | Use a dedicated, non-pooled connection for the batch-wide lock, held for the run and released explicitly |
-
-## UX Pitfalls
-
-| Pitfall | User Impact | Better Approach |
-|---------|--------------|-------------------|
-| Reporting every non-downloadable order identically as "failed" | Operator can't tell "needs a zip" from "genuine order issue" from "no ready notification yet" and has to dig through logs for each of 34 orders | Preserve the four-way classification (downloadable / expired-link-needs-zip / no-ready-notification / order-issue) all the way into the report, per order |
-| Silent multi-hour batch run with no progress indication | Operator can't tell a slow-but-healthy run from a hang, especially with the new batch-wide lock held throughout | Emit a per-order-completed progress signal (journal log line) as each order finishes, not only a final summary |
-| Baseline report that omits orders with only a confirmation email | Operator believes the inbox has fewer orders than it does, or assumes "not mentioned" means "already handled" | Every order discovered in the inbox appears in the report exactly once, including the two confirmation-only orders, with an explicit status |
-
-## "Looks Done But Isn't" Checklist
-
-- [ ] **Inbox-wide discovery:** Often "done" means it handles the recurring-ready-notification format only — verify both ready-subject formats are recognized, plus confirmation-only and issue-with-your-order classification, against real inbox data (not just the one known `OK0VUZ` shape).
-- [ ] **Latest-delivery selection:** Often "done" means `select_candidate()` is called once — verify it is called per order-ID group, and that duplicate/out-of-order ready emails for the same order resolve deterministically.
-- [ ] **Expired-link detection:** Often "done" means any download failure is treated as expired — verify expiry is computed from the presigned URL's own parameters and other failure types are reported distinctly.
-- [ ] **Operator zip acceptance:** Often "done" means "it validates a checksum" — verify it also requires and binds to a pre-existing trusted email record for that order, and tags provenance source distinctly from email-downloaded orders.
-- [ ] **Per-order failure isolation:** Often "done" means one try/except around the loop body — verify one order's failure does not prevent durable recording of, or block progress on, every other order, and that a killed batch can resume from durable per-order state.
-- [ ] **Single-run lock:** Often "done" means a lock exists — verify it is released automatically on crash (session-level advisory lock, not a manually-cleared row) and scoped to the whole batch, not per-order.
-- [ ] **Cross-order collision detection:** Often "done" means the existing per-manifest check runs once per order — verify it runs across the combined target-table set of every order in the batch, and against already-published tables from prior runs.
-- [ ] **Legacy table adoption:** Often "done" means a marker row is inserted for `vmadd_address` — verify the marker was written only after independently re-verifying live table state matches what it asserts.
-- [ ] **Idempotent re-runs:** Often "done" means re-running the whole batch is safe — verify a duplicate ready email for an already-published order is detected at the artifact-checksum level and skips re-download/re-stage, not just re-marks as done.
-- [ ] **Baseline report:** Often "done" means every order appears — verify no field in the report bypasses the closed-vocabulary evidence validators (no raw presigned URLs, no unbounded filenames/paths).
-
-## Recovery Strategies
-
-| Pitfall | Recovery Cost | Recovery Steps |
-|---------|-----------------|------------------|
-| Single-order design reused as a naive per-order loop | MEDIUM | Refactor the two hard `len(allowed_order_ids) != 1` assertions and `_subject_order_id`'s exact-match recognizer into a per-order function the batch driver calls in-process; no data migration needed, this is a code-shape fix |
-| Cross-order table collision discovered mid-publish | MEDIUM | The failing order's transaction rolls back cleanly (existing staging/publish transactional design already guarantees this); add the missing pre-batch aggregate collision check before re-running; no data repair needed beyond re-running the corrected batch |
-| Marker row backfilled for `vmadd_address` without independent verification | HIGH | Independently re-verify the live table's actual state against what the marker claims before trusting any subsequent promote-or-resume decision for it; if verification fails, treat the table as unproven and fail closed exactly as WINDOWS #16's fix intended, pending a proper adoption pass |
-| Batch-wide advisory lock left held by a killed process (if implemented as a table row instead of a true session-level lock) | LOW–MEDIUM | If a true Postgres session-level advisory lock was used, no action needed — it releases automatically on connection close; if a row-based lock was used instead (the anti-pattern), a manual clear is required, which is itself the argument for using the session-level lock from the start |
-| Operator-supplied zip accepted for an order with no prior trusted email record | HIGH | Treat any table loaded from such a zip as unproven provenance; do not include it in the "verified baseline" claim of the milestone's final report until a trusted email record for that order is confirmed to exist, retroactively |
-
-## Pitfall-to-Phase Mapping
-
-| Pitfall | Prevention Phase | Verification |
-|---------|--------------------|----------------|
-| Single-order design reused as a loop (#1) | Inbox discovery & classification | Live scan of the real inbox recognizes both ready-subject formats and all four classification outcomes without relying on a pre-populated `allowed_order_ids` list |
-| Latest-delivery selection scoped wrong (#2) | Inbox discovery & classification | An order with multiple/duplicate ready emails resolves to exactly one selected candidate, oracle-verified against the real message set |
-| Expired-link misclassification (#3) | Inbox discovery & classification | At least one real expired link (from the 13 single-notification orders) is classified as expired via local expiry computation, not via a generic download failure |
-| Operator-zip trust weakening (#4) | Operator zip ingestion | A zip supplied for an order with no trusted email record is rejected; a correctly-bound zip's provenance is recorded as distinctly `operator_supplied` and shows as such in the report |
-| Batch-wide failure instead of per-order isolation (#5) | Batch orchestration | Inducing a failure in one order (mid-batch) leaves every other order's durable outcome intact and recorded, live |
-| Lock too coarse or leaks on crash (#6) | Batch orchestration | A killed batch process's advisory lock is provably released (next run acquires it without manual intervention) |
-| Cross-order collision scoped too narrowly (#7) | Batch orchestration | Two orders in the same batch declaring the same normalized target table name hard-stop before either begins staging, naming both orders |
-| Idempotency key ignoring existing markers (#8) | Batch orchestration (OPS-01/OPS-02) | A duplicate ready email for an already-published order's exact content is detected via artifact checksum and skips re-download/re-stage; re-running the whole batch twice produces no duplicate work |
-| Legacy adoption weakening fail-closed check (#9) | Legacy table adoption | `vmadd_address`'s marker row is written only after an independent live-state re-verification step that is itself durably recorded |
-| Batch-scale timeout/disk blind spot (#10) | Batch orchestration | A pre-batch disk-space check exists and is exercised; total batch duration is visible via per-order progress signals, distinct from any single order's `statement_timeout` |
-| Report leaking secrets (#11) | Baseline reporting | The report generator's inputs are traced and shown to route only through validated evidence events; no presigned URL, raw filename, or email body appears in the redacted report |
+## Phase-Specific Warnings
+
+| Phase topic | Likely pitfall | Mitigation |
+|-------------|---------------|------------|
+| Packaging (`packages.default`) | `PROJ_DATA` or `PATH` missing; sibling-module import gap hidden by repo-root cwd (14) | Wrapper bakes env; `env -i` smoke test from a non-repo cwd; one transform of a known point |
+| NixOS module options and settings | Secrets typed as path or put in `Environment=` (1); TOML in store vs "outputs under config root" and strict keys (2); `EnvironmentFile` shape (19) | `types.str`, assertions, install-to-state-dir, `checks` that run the real `load_config` and grep the closure |
+| Secrets and opnix | Missing token exits 0 (9); service user added to opnix group (18); restart on secret change (16) | `EnvironmentFile` without `-`, content check in `ExecStartPre`, no group, no restart for the batch unit |
+| Scheduled-run unit | Hung oneshot never fails (4); boot catch-up (6, 9); sandbox breakage (13); journald loss (20); mid-run restart (16); DynamicUser tmpfs (12) | `TimeoutStartSec`, `Wants`+`After`, readiness wait, `restartIfChanged=false`, `LogRateLimitIntervalSec=0`, static user, live 28-order tier in the final sandbox |
+| Exit contract and standing conditions | Operator-action and lock-held look like failures (6) | Distinct exit codes, `SuccessExitStatus`, fingerprint dedupe that fails open |
+| Notification (OPS-05) | Over-privileged `Mail.Send` (3); email leaks or loops into the inbox (5); notifier shares fate (4) | Separate app, dedicated shared mailbox, RBAC only with Entra consent removed, allow-list body, `OnFailure` unit, `Test-ServicePrincipalAuthorization` plus a live negative probe after the 30 min to 2 h cache |
+| Retention (999.6) and staging prune | Deleting the only or active zip (7); prune erasing evidence and racing (8) | Candidates only inside `superseded-*`, pair-wise, parsed-timestamp ordering, hold the lock, run after a clean batch, 7d staging threshold |
+| DB-disk check (999.5) | No SQL free-space function; grants escalate; remote statvfs lies (10) | Explicit local-or-remote mode, budget or agent for remote, fail closed with distinct reason; **spike first** |
+| Resolved orders (999.3) | Hides evidence, keyed by order ID, changes verdict (11) | Evidence-bound, append-only, closed reasons, report-only, mutant test on decisions and verdict |
+| DB bootstrap (999.2) | Transaction-block error, non-idempotent, superuser in timer, password in store/logs (1, 17) | Separate operator command, `\gexec` guard, `\getenv`, default off |
+| Every phase adding events | Closed vocabulary pinned by tests (15) | Decide vocabulary per plan, bound every new field with a cited source |
+
+**Research flags for the roadmap:**
+- **Notification**: needs deeper research and operator action. Exchange RBAC assignment, the 30 min to 2 h cache, the transport-rule recipient limit, and the live negative probe cannot be settled from the repo.
+- **DB-disk check**: needs a spike (measure what the remote and local servers can actually expose) before a plan is written.
+- **Packaging and module**: standard Nix patterns, but verify empirically (`env -i` smoke test, closure grep). Little new research needed beyond the checks above.
+- **Retention, resolved orders, bootstrap**: design-heavy but standard; the cautions above are the research.
 
 ## Sources
 
-- This codebase: `/home/brendon/Development/vicmap-database/vicmap_acquire/candidates.py`, `naming.py`, `publish.py`, `evidence.py`, `discover_order.py`, `publish_order.py`, `read_mailbox.py`, `vicmap.toml`, `artifacts/Order_OK0VUZ.provenance.json` — inspected directly for this research (HIGH confidence; primary source)
-- `.planning/PROJECT.md`, `.planning/codebase/CONCERNS.md`, `.planning/RETROSPECTIVE.md`, `.planning/WINDOWS.md` — v0.1 lessons, known issues, and the WINDOWS #16 publish-resume precedent (HIGH confidence; primary source)
-- Web search (general engineering patterns, not Vicmap/Graph-specific, cross-checked across multiple independent results — MEDIUM confidence):
-  - Idempotency key design (business identity + operation intent, vs. transport-level message ID alone): https://algomaster.io/learn/system-design/idempotency , https://dev.to/aws-builders/idempotency-architecture-for-lambda-driven-systems-on-aws-3hp4 , https://docs.aws.amazon.com/powertools/python/latest/utilities/idempotency/
-  - S3 presigned URL expiry via `X-Amz-Date`/`X-Amz-Expires` query parameters, and the "Request has expired" 403 signal: https://docs.aws.amazon.com/AmazonS3/latest/userguide/using-presigned-url.html , https://repost.aws/knowledge-center/presigned-url-s3-bucket-expiration , https://fourtheorem.com/the-illustrated-guide-to-s3-pre-signed-urls/
-  - Postgres session-level advisory locks releasing automatically on connection close (no stale-lock cleanup needed) vs. transaction-level locks: https://leapcell.io/blog/orchestrating-distributed-tasks-with-postgresql-advisory-locks , https://dev.to/software_mvp-factory/postgresql-advisory-locks-for-distributed-job-scheduling-oih
-  - `statement_timeout`/`lock_timeout` set per-session not globally, and their interaction: https://www.crunchydata.com/blog/control-runaway-postgres-queries-with-statement-timeout , https://www.bytebase.com/blog/postgres-timeout/
-
----
-*Pitfalls research for: Inbox-wide multi-order baseline loading (v0.2 Load All Layers)*
-*Researched: 2026-09-30*
+- Microsoft Learn, [Role Based Access Control for Applications in Exchange Online](https://learn.microsoft.com/en-us/exchange/permissions-exo/application-rbac) (page dated 2026-10-27): RBAC replaces Application Access Policies, additive with Entra consent, 30 min to 2 h cache, `Test-ServicePrincipalAuthorization`, exclusive scopes caveat, migration steps. HIGH.
+- PostgreSQL docs, [Generic file access functions and database size functions](https://www.postgresql.org/docs/current/functions-admin.html): `pg_ls_dir`/`pg_stat_file` superuser-only, `pg_ls_waldir`/`pg_ls_tmpdir` to `pg_monitor`, no free-space function. HIGH.
+- PostgreSQL docs, [Predefined roles](https://www.postgresql.org/docs/current/predefined-roles.html): `pg_monitor` membership, `pg_read_server_files` and `pg_execute_server_program` warnings. HIGH.
+- systemd, [systemd.exec(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html): `EnvironmentFile` semantics, `StateDirectory` with `DynamicUser` (`/var/lib/private`, recursive chown), `DynamicUser` implications including `PrivateTmp=disconnected`, `ProtectSystem=strict` and `ReadWritePaths`. HIGH.
+- opnix NixOS module (`nix/module.nix` on the `brizzbuzz/opnix` main branch, fetched with `gh`): `opnix-secrets.service` ordering, missing-token `exit 0`, retry policy, `chmod 751` output dir, token group `640 root:opnix`, `services`/`restart` options. HIGH for main; MEDIUM for the locked rev `0ea3a9e`.
+- Repo: `vicmap_acquire/config.py` (config-root resolution, strict key sets), `vicmap_acquire/runlock.py`, `prune_staging.py`, `vicmap_acquire/staging_prune.py`, `vicmap_acquire/staging.py` (`PGPASSWORD`, `os.environ` inheritance), `flake.nix` (`PROJ_DATA` only in `shellHook`), `vicmap.toml`, `db/provision_vicmap_loader.sql`, `.planning/ROADMAP.md` (backlog 999.2, 999.3, 999.5, 999.6), `.planning/codebase/CONCERNS.md`, `.planning/PROJECT.md`. HIGH.
+- Memory notes (`o365-credential-scope`, `measure-before-framing-options`, `differential-oracle-testing`): Mail.Read is tenant-wide and must never be described as scoped; measure before asserting; use independent oracles. HIGH (project history).
+- Timer, `Persistent=`, NixOS `wantedBy = [ "timers.target" ]`, `restartIfChanged`, `OnFailure` `MONITOR_*` variables, `oneshot` timeout default, `network-online.target` semantics: established systemd/NixOS behaviour, not re-fetched this session. MEDIUM; items marked "verify" should be confirmed against the pinned nixpkgs systemd. The `gsd_run research-plan` cache seam was not used for this pass; findings came from direct doc fetches and repo reads.
