@@ -1,173 +1,201 @@
 # Project Research Summary
 
 **Project:** Vicmap Database
-**Domain:** Batch-orchestrated, fail-closed geospatial ETL pipeline (inbox-driven Vicmap to PostGIS baseline)
-**Researched:** 2026-09-30
-**Confidence:** HIGH
+**Milestone:** v0.3 Scheduling
+**Domain:** Unattended systemd scheduling of an existing fail-closed Python/GDAL/PostGIS batch pipeline, packaged as a Nix flake and NixOS module
+**Researched:** 2026-11-30
+**Confidence:** MEDIUM-HIGH (HIGH for Nix/systemd integration with existing code; MEDIUM for Exchange RBAC `Mail.Send` scoping and opnix, which need live checks)
 
 ## Executive Summary
 
-v0.2 "Load All Layers" turns v0.1's proven single-order pipeline (four sequential CLIs: acquire, discover, stage, publish, hard-asserted to exactly one allowed_order_ids entry) into an inbox-wide batch baseline covering all 34 real orders currently in automations@vegetationlink.com.au. The correct approach, confirmed by direct code reading, is additive, not a rewrite: run_discovery, run_staging, and promote_or_resume are already order-parametric functions with no order-count assumption baked into their bodies; only each CLI's main() hard-stops at one order. A new fifth entry point (run_baseline.py) calls these three functions directly, in-process, per order, fed by a new one-scan inbox inventory step (inventory.py) and guarded by a new Postgres audit ledger (audit.py) extending the existing vicmap_audit schema. No new runtime dependencies are needed anywhere in this milestone - stdlib (urllib.parse, datetime, hashlib, pathlib) plus the already-pinned psycopg 3.3.4 and python-o365 2.1 cover every new capability.
+v0.3 adds no new pipeline logic. It wraps the shipped v0.2 tools (`run_baseline.py`, `check_baseline.py`, `prune_staging.py`) in a hardened NixOS service and timer, and adds the supporting pieces for unattended use. Those pieces are a flake package, a NixOS module, one orchestrating entrypoint, failure-only email, artifact retention, a DB-disk gate, operator-resolved orders and a DB bootstrap. The best-fitting pattern is copy-and-wrap packaging (`stdenvNoCC.mkDerivation` + `makeWrapper` + `python3.withPackages`, flat layout kept), a `Type=oneshot` unit under a static system user with `StateDirectory`, and failure notification through a separate `OnFailure=` unit. No new Python dependencies or flake inputs are needed. Everything is pinned to the flake's own nixpkgs (`0ae2bc1`).
 
-The measured full-inbox scan (2026-09-30, read-only metadata only) resolves what was previously an open research question: exact subject text for all message kinds now exists (confirmation, ready x2 formats, order-issue, one untrusted-sender "cancelled" email to report-only, one irrelevant verification-code email), and the real order mix is known - 19 recurring/downloadable, 13 likely-expired-single-notification, 2 confirmation-only, 34 total. Combined with the orchestrator's captured user decisions (operator zips via CLI arg AND drop folder; per-order publish transactions with failure isolation; cross-order collisions hard-stop naming both orders; confirmation-only/issue orders reported, not processed; all current orders already EPSG:7899; OPS-04/OPS-05/download-resume/ICSM-grid/DB-bootstrap explicitly deferred), scope is now unusually well-bounded for a v0.2 kickoff.
+The riskiest points are trust and integration, not code volume. First, `Mail.Send` as an Entra application permission means "send as anyone in the tenant". The recommended mitigation is Exchange RBAC for Applications scoped to one sender mailbox, with no Entra `Mail.Send` consent. This is MEDIUM-HIGH confidence until a live 202/403 test passes, and it needs operator sign-off and Exchange admin action with a 30 min to 2 h propagation delay. Second, the app resolves `artifacts/`, `runs/` and `reports/` against the config file's directory, so the Nix-rendered TOML must be installed into the state dir as a real file. Third, the email and status paths must stay closed-vocabulary, because email is a new off-host egress for data that was designed to stay local and redacted. Fourth, the scheduled unit must be unable to hang silently (`TimeoutStartSec`) or nag forever on standing conditions such as an expired order awaiting a zip, which is why 999.3 matters for email usefulness.
 
-The dominant risk, surfaced consistently across all four research files, is scope-collapse from reusing single-order primitives unchanged: candidates.select_candidate() returns one global max across the whole inbox if not first grouped by order_id (would silently process only 1 of 34 orders); naming.py's collision check is correctly scoped to one manifest and must not be stretched to cover cross-order collisions itself (a new durable order_layers registry is needed instead); and the presigned-S3-URL expiry check must be computed offline from X-Amz-Date/X-Amz-Expires query parameters, never inferred from a generic download failure. A second, structurally important risk is trust-boundary erosion: operator-supplied zips must never be accepted for an order without a pre-existing trusted, DKIM/DMARC-verified email on record. Mitigation for both risk classes is already designed at the pattern level in ARCHITECTURE.md and PITFALLS.md; the roadmap's job is to sequence phases so these patterns are built before they're needed.
+Recommended approach: build in dependency order. Package and orchestrator first, then the module, then retention and the DB-disk gate. Failure email follows, with the Exchange admin work started on day one in parallel because of the propagation delay. DB bootstrap and resolved orders come last, with resolved orders droppable. Several decisions are explicitly operator calls, listed under Gaps and Open Operator Decisions: Mail.Send topology, DB co-location, step order, and automating `prune_staging` (which reverses D-168).
 
 ## Key Findings
 
 ### Recommended Stack
 
-Zero new dependencies - no flake.nix changes. Every v0.2 capability reuses stdlib plus the two libraries this project already pins.
+Full detail in `.planning/research/STACK.md`. All changes are Nix and systemd-side plus one new Python module (`vicmap_acquire/notify.py`). The Python runtime is unchanged.
 
-Core technologies:
-- urllib.parse + datetime (stdlib) - offline SigV4 presigned-URL expiry classification (X-Amz-Date/X-Amz-Expires parsed without any network round trip); avoids the false-403 trap of HEAD-probing a GET-signed URL
-- psycopg 3.3.4 (pinned, existing) - pg_try_advisory_lock/pg_advisory_unlock session-level single-run lock (releases automatically on crash/connection-close, no stale-lock cleanup) plus plain parameterized SQL for the new OPS-01 audit tables
-- Idempotent hand-written SQL files run once via psql - same convention as db/provision_vicmap_loader.sql; no migration framework, no ORM
-- python-o365 2.1 (pinned, existing) Query/get_messages(limit=None, batch=999) - already follows Graph's @odata.nextLink pagination and self-throttles; proven sufficient for the ~233-message full-inbox scan the orchestrator already measured successfully
-- hashlib/pathlib (stdlib) - SHA-256 provenance and drop-folder enumeration for operator-supplied zips, reusing download.py/evidence.py's existing provenance sidecar shape
+**Core technologies:**
+- `stdenvNoCC.mkDerivation` + `makeWrapper` + `python3.withPackages` (`packages.default`): keeps the flat top-level-module layout (scripts import each other), bakes `PROJ_DATA` and `PATH` (gdal) into per-CLI wrappers, shares one `pythonEnv` with the devShell. Rejected: `buildPythonApplication` (needs a restructure), `-I` isolated mode (breaks sibling imports). Add `ps.requests` explicitly.
+- `nixosModules.default` in flake-parts' top-level `flake = {}`: `pkgs.formats.toml` for `settings`, leaf-level `lib.mapAttrsRecursive (_: lib.mkDefault)` so a partial user override does not drop all defaults, an explicit `systemd.timers` (not `startAt`) with `Persistent=true`, build-time `systemd-analyze calendar` validation.
+- Fixed static system user + `StateDirectory=vicmap-database` (0750, `UMask=0027`), not `DynamicUser`: the drop folder is operator-written and state is long-lived.
+- Secrets: `environmentFile` (default, `types.str`, never a store path) and optional opnix via `LoadCredential=` plus an allow-listed wrapper exporting the five existing env var names. Do not put the unit in opnix's `services` list (change-restart would launch a batch). Do not import opnix's module from ours.
+- Failure email: python-o365 2.1 `Message.send()` from a new `vicmap_acquire/notify.py` (sibling of `GraphMailbox`, which stays read-only), triggered by systemd `OnFailure=` on a separate notify unit. `Message.send()` returns `False` on 4xx/5xx instead of raising, so check the return value.
+- Hardening block starting set (`ProtectSystem=strict`, `NoNewPrivileges`, empty `CapabilityBoundingSet`, `RestrictAddressFamilies` incl. `AF_UNIX`, `Nice`/`IOSchedulingClass=idle`). `MemoryDenyWriteExecute` stays OFF until a VM test proves GDAL/PROJ/pyogrio/psycopg run under it.
+- DB free space: PostgreSQL has no free-space SQL function and `pg_ls_dir`/`pg_stat_file` cannot yield one. Ladder: local `statvfs` via existing `[batch] free_space_check_paths`, then the `system_stats` extension (`pg_sys_disk_info()`, `monitor_system_stats` grant) for a remote DB, then a configured size budget (`database_max_bytes` vs `pg_database_size()`) labelled `budget`, never `free`. Never `COPY FROM PROGRAM` or untrusted-language helpers.
+- DB bootstrap: `ensureDatabases`/`extensions` for local NixOS PG, plus a `postgres`-user oneshot running idempotent provisioning SQL; `CREATE DATABASE` guarded with psql `\gexec`; passwords via psql variables or `\getenv`, never the store or argv.
 
-What NOT to use: boto3, APScheduler/Celery (single-process daily batch, not distributed workers, and explicitly deferred), Alembic/any ORM, watchdog/inotify (drop-folder checked once per run), requests.head() against a GET-presigned URL (returns a false 403).
+**Version baseline** (locked nixpkgs): Python 3.14.7, GDAL 3.13.2, PROJ 9.8.1, pyproj 3.7.2, pyogrio 0.13.0, psycopg 3.3.4, PostgreSQL 18.6, systemd 261.1, python-o365 2.1, opnix locked at `0ea3a9e` (v0.12.0 available, optional).
 
 ### Expected Features
 
-Must have (table stakes, all P1, all directly named in PROJECT.md):
-- Inbox-wide order inventory, no lookback window, no allowlist - both ready-subject formats recognised
-- Latest-ready-notification selection per order (not globally)
-- Per-order classification: downloadable / expired-link / no-ready-notification / order-issue
-- Legacy-table adoption for vicmap.vmadd_address (blocking prerequisite - OK0VUZ fails closed as UNPROVEN otherwise)
-- Batch run (acquire to discover to stage to publish) with per-order failure isolation
-- Cross-order target-table collision hard-stop naming both orders
-- Durable Postgres audit records (OPS-01) plus idempotent re-runs (OPS-02) keyed on (order_id, artifact_sha256), plus single-run lock
-- Operator-supplied zip ingestion (CLI arg + drop folder per user decision), hard-gated on pre-existing trusted-email evidence, tagged provenance=operator_supplied with SHA-256
-- One redacted baseline report covering every order, layers, status, outstanding operator actions
+Full detail in `.planning/research/FEATURES.md`.
 
-Should have (P2, cheap once P1 exists): actionable per-order report wording ("drop a zip for order X"); drop-folder convenience alongside CLI arg (already a settled user decision).
+**Must have (table stakes):**
+- `packages.default`, `nixosModules.default`, `enable`/`package`, `scheduler.{onCalendar,user,persistent}`, `settings` to TOML (no secrets in settings, enforced by assertion), StateDirectory, drop folder via tmpfiles, `environmentFile`, hardened unit, `Type=oneshot` with explicit `TimeoutStartSec`.
+- One orchestrating entrypoint that runs batch, check and prune, always runs all steps after preflight, aggregates exit codes and fails the unit if any step failed.
+- Failure-only email via `OnFailure=` (also catches timeout/OOM/SIGKILL), fixed-shape redacted plain-text body, `saveToSentItems=false`, send failure never masks the job failure.
+- 999.6 keep-last-N superseded-zip retention (locked, strict-name matching, symlink-proof, dry-run, minimum-age floor).
+- 999.5 DB-disk gate wired for the co-located case; replace the hard-coded `database_free_space: "not_checked"`.
+- 999.2 DB bootstrap, two-tier: `createLocally` for a local DB plus a `--check` precondition mode for a remote or manual DB.
+- 999.3 operator-resolved orders: append-only, bound to the evidence fingerprint (copy the `--accept-review ORDER:FP` precedent), closed reasons, report-only.
 
-Defer (explicitly out of v0.2, confirmed by user decisions): drift detection (OPS-04), systemd scheduling + failure email (OPS-05), download resume, ICSM grid (999.1), DB bootstrap (999.2), incremental upserts (EXT-02), multi-vendor framework (EXT-01), any UI/dashboard.
+**Should have (differentiators):**
+- Bounded in-unit retry (`Restart=on-failure`), only after a VM test proves `OnFailure=` still fires after the start limit.
+- Alert de-duplication by failure fingerprint with re-notify interval (fail open), `extraNotifyUnits` passthrough, `randomizedDelaySec`, operator wrapper command (runs as the service user, shares the run lock), NixOS eval and VM `checks`, a single `run_finished` journal event.
+
+**Defer / anti-features:**
+- Success or recovery emails (out of scope by project decision), a dashboard or UI, remote-DB `plpython3u` helper, fortnightly skip guard, `DynamicUser`, secrets in `settings` or the store, emailing journal text, unattended deletion of failed-run evidence.
 
 ### Architecture Approach
 
-Additive, not a rewrite: a fifth CLI (run_baseline.py) composes new modules (inventory.py, audit.py, operator_zip.py, report.py) around the three existing order-parametric library functions, calling them directly in-process (never via subprocess/CLI, never by mutating vicmap.toml per order). The four existing single-order CLIs remain unchanged for manual/ad-hoc use.
+Full detail in `.planning/research/ARCHITECTURE.md`. Timer starts `vicmap-database.service` (oneshot) which runs one Python orchestrator; on failure systemd starts a separate `vicmap-database-notify.service` that reads a status file and sends one email. Each existing CLI runs as a subprocess so its exit-code contract, lazy-import discipline (INV-06) and SIGTERM handling are preserved. The orchestrator forwards output to the journal and keeps only `failure` JSON lines that re-validate against the closed `Stage`/`ReasonCode` enums, which is the only content that can reach the status file or email.
 
-Major components:
-1. inventory.py (NEW) - one mailbox scan via unchanged graph.iter_message_metadata, groups recognized candidates by order_id (never reuses select_candidate()'s global-max directly), classifies each order into one of the four states
-2. candidates.py (MODIFIED) - subject recognition becomes a regex-based classifier for both ready formats plus confirmation/order-issue, extracting order_id from the subject rather than matching a pre-known allowlist; allowed_order_ids becomes an optional narrowing filter
-3. audit.py (NEW) - psycopg-isolated boundary over new vicmap_audit.messages/orders/artifacts/order_layers/outcomes tables, mirroring staging.py/publish.py's own-connection, own-exception-hierarchy discipline; sole idempotency/collision source of truth
-4. operator_zip.py (NEW) - CLI-arg plus drop-folder intake, reads audit.py to enforce the trust-binding rule before accepting a file, lands artifacts at the same path download_artifact would use so discover_order.run_discovery needs no provenance awareness
-5. run_baseline.py (NEW) - the orchestrator: single-run advisory lock, inventory, per-order loop (idempotency check, acquire, cross-order collision claim, stage, publish, record outcome, isolated try/except), report
-6. report.py (NEW) - reads only from audit.py's durable tables (never runs/ or provenance files directly) to assemble the one redacted baseline report
+**Major components:**
+1. `flake.nix` (modified): shared `pythonEnv`, `packages.default`, `flake.nixosModules.default`, `checks`.
+2. `nix/module.nix` (new): options, TOML rendering, timer, service, notify unit, optional bootstrap unit, hardening.
+3. `run_scheduled.py` + `vicmap_acquire/scheduled.py` (new, Python orchestrator): preflight (load all configs), steps as subprocesses with injected `runner`/`clock`, `last-run.json`, aggregate exit. Testable offline, which a shell wrapper is not. Alternative (STACK): a `writeShellApplication` ~20-line script. It gives shellcheck but is untested glue for exit-code aggregation, failure-line capture and SIGTERM handling, so Python is preferred.
+4. `prune_artifacts.py` + `artifact_prune.py` (new): 999.6 retention, list by default, `--yes` to act, holds the run file lock, no DB driver.
+5. `notify.py` (`GraphMailer`) + `notify_failure.py` (new): closed-vocabulary email from `last-run.json`; separate credential env names.
+6. `config.py`, `batch.py`, `batch_local.py`, `report.py`, `evidence.py`, `audit.py` (small additive changes): optional `[notify]`/`[retention]` sections and DB-disk keys, `db_space_ok` closure beside `extra_space_ok`, new reasons (budget them: 1-3), `order_resolutions` read/record.
+7. `db/` SQL (append-only to audit v2; bootstrap script plus idempotent loader provisioning; text-pinned tests updated deliberately).
+
+**Config path resolution (settled):** `config.py:442/513` uses `path.parent.resolve()`. Install the rendered TOML into the state dir as a real 0640 file at `ExecStartPre` and pass an absolute `--config`. A symlink would in fact resolve to the state dir at that line, so ARCHITECTURE's symlink and PITFALLS' "symlink fails" claims are both discounted. The real-file approach is robust regardless of which is right. Also `WorkingDirectory=<state>` as a guard, never `--config` into `/nix/store`.
 
 ### Critical Pitfalls
 
-1. Treating the single-order design as "just wrap it in a loop" - select_candidate(), discover_order.py/publish_order.py's len(allowed_order_ids)!=1 asserts, and _subject_order_id's exact-match recognizer all assume one pre-known order. Fix: group-by-order-id before selection; call run_discovery/run_staging/promote_or_resume directly with per-order objects, never via CLI subprocess with mutated config.
-2. Guessing link expiry by attempting the download - conflates a genuinely expired presigned URL with a transient network error or trust-boundary rejection. Fix: parse X-Amz-Date/X-Amz-Expires offline first; only a confirmed expiry signal (or the specific AccessDenied/"Request has expired" 403 body) triggers the operator-zip path.
-3. Cross-order collision detection scoped like the existing per-manifest check - naming.py is correctly scoped to one delivery and must stay a pure, no-I/O leaf module; a separate durable order_layers registry (unique on target_table) must run before any order's staging begins, checked against the whole batch's combined target-table set plus prior published tables.
-4. A single "the batch failed" outcome instead of per-order isolation - one order's staging/publish failure must not abort the other 33; outcomes must be recorded durably (Postgres, not just logs) as each order completes, so a killed batch is resumable.
-5. Operator-supplied zips quietly becoming a second, weaker trust path - must be hard-gated on a pre-existing trusted DKIM/DMARC-verified email record for that order, with provenance_source distinct at both schema and report level; never accepted for an order with no trusted mailbox history at all.
-6. Adopting vicmap.vmadd_address by loosening the fail-closed check rather than proving it - the marker row must be backed by independent re-verification of live table state (OID, schema, row count), not a synthetic backfill that reopens the WINDOWS #16 unprovable-state risk for a real 4.2M-row production table.
+Full detail in `.planning/research/PITFALLS.md` (25 items). Top five for roadmap planning:
+
+1. **`Mail.Send` is "send as anyone in the tenant".** Use Exchange RBAC for Applications scoped to the one sender mailbox, remove any Entra `Mail.Send` consent (Entra and RBAC grants are a union, so an Entra grant nullifies the scope), wait 30 min to 2 h for propagation, and require a live acceptance test (202 as the scoped mailbox, 403 as another). Never describe the existing Mail.Read credential as scoped (standing project rule: read-only but tenant-wide).
+2. **Secrets reaching `/nix/store` or argv.** `environmentFile` typed `str` with a not-in-store assertion, no secrets in `settings` (reject key names matching secret/password/token), no `Environment=` values, no `builtins.readFile`, psql password via variable not argv. Add a flake `checks` that greps the closure and rendered TOML for planted secret values.
+3. **Failure path shares fate with the failure, and a hung run never notifies.** Explicit `TimeoutStartSec` (size from a measured baseline; the first full run is ~28 GB and takes hours, so do it by hand first), email from a separate `OnFailure=` unit with its own credential and no `OnFailure=` of its own (no loop), and a `last_success` timestamp for external staleness monitoring. Failure-only email cannot detect a timer that never fired; record this as an accepted gap.
+4. **Email leaks data or feeds back into the inbox scan.** Body from re-validated closed-vocabulary fields only, plain text, no host, paths, URLs, senders, subjects or message IDs, no journal text; test with an independent differential/fuzz oracle. Do not send from or to `automations@`, which the inventory scans: self-sent mail would be re-read and could create phantom order references (the SFVT7C class).
+5. **Standing conditions cause permanent nagging.** An expired order with no zip makes `check_baseline` exit 1 every run. Define the exit contract before wiring email (hard failure mails; standing operator action and `batch_lock_held` do not), dedupe by fingerprint failing open, set `restartIfChanged = false` so a rebuild does not kill a multi-hour batch, order `After=` plus `Wants=` network-online, secrets and tailscale, use `EnvironmentFile` without the `-` prefix and check env content before the batch. opnix exits 0 on a missing token, so a dependent unit can start with no secrets.
+
+Other pitfalls worth carrying into plans: retention must only touch `superseded-*`, order by parsed timestamp not mtime, delete zip+sidecar pairs under the run lock, never touch live `Order_*.zip`; every new `ReasonCode` is a deliberate three-place pin edit in `tests/test_evidence.py` plus a `_FAILURE_POLICY` row (budget 1-3); `--inventory-only` must stay DB-free (INV-06), so 999.3 annotations apply only to batch and completion reports; GDAL/PROJ only work with baked `PROJ_DATA`/`PATH`, so smoke-test with `env -i` from a non-repo cwd; journald rate limiting can drop evidence, so set `LogRateLimitIntervalSec=0` and `PYTHONUNBUFFERED=1`.
 
 ## Implications for Roadmap
 
-Based on research (architecture's dependency-ordered build order, pitfalls' phase mapping, and features' dependency graph all converge on the same sequence), suggested phase structure:
+Phase numbering continues from 11. The suggested structure has six phases. It follows ARCHITECTURE's build order with FEATURES' dependency notes folded in, and adds one cross-cutting instruction: start the operator-side Exchange work immediately.
 
-### Phase 1: Audit Schema and Legacy Adoption
-Rationale: Nothing else can be built or tested against real durable state before this exists; legacy-table adoption is a blocking dependency - if the batch touches OK0VUZ before this lands, v0.1's one proven-live order becomes the first casualty of v0.2.
-Delivers: db/provision_vicmap_audit_v2.sql (messages/orders/artifacts/order_layers/outcomes, append-only-plus-status-update grants matching staging_validation/publication discipline) and db/adopt_promarker_publication.sql (one-time, independently-verified marker backfill for vicmap.vmadd_address).
-Addresses: OPS-01 (durable audit), legacy-table adoption feature.
-Avoids: Pitfall 9 (adoption weakening the fail-closed check) and Pitfall 8 (a new idempotency key that ignores existing markers) by designing the schema as an extension of, not a parallel to, existing vicmap_audit tables.
+### Phase 11: Package and Orchestrator Core
+**Rationale:** Everything else references the package and the orchestrator's status file. Settles the biggest hidden coupling (config path) early, and proves GDAL/PROJ/psycopg resolve from a wrapper.
+**Delivers:** `packages.default` with wrappers (`PROJ_DATA`, gdal on PATH), shared `pythonEnv`; `run_scheduled.py` + `scheduled.py` (preflight loading all config sections, config install, subprocess steps, validated failure-line capture, `last-run.json`, aggregate exit, `run_finished` event); offline tests with a fake runner.
+**Addresses:** Orchestrating entrypoint, non-zero fails the unit, journal logging.
+**Avoids:** Pitfalls 2 (store TOML), 14 (devShell-only env), 15 (vocabulary pins).
 
-### Phase 2: Audit Boundary Module
-Rationale: Needed before anything can durably record state; keeps the "each boundary module isolates its own driver import" convention (staging.py, publish.py) intact.
-Delivers: vicmap_acquire/audit.py - typed CRUD boundary, own connection, own AuditStoreFailure hierarchy.
-Uses: psycopg 3.3.4 advisory-lock functions, parameterized SQL.
-Implements: Architecture Pattern 3 (content-keyed idempotency source of truth) and Pattern 5 (session-level advisory lock).
+### Phase 12: NixOS Module (Timer, Service, Secrets, Hardening)
+**Rationale:** Turns the package into the stated milestone goal. Delivers the unit that can run unattended with failures visible in the journal.
+**Delivers:** `nixosModules.default`, `services.vicmap-database.*`, TOML rendering with `mkDefault` leaf merge, static user, StateDirectory, drop dir, `environmentFile` (and optional opnix via `LoadCredential`), explicit timer with `Persistent=true`, `TimeoutStartSec`, `restartIfChanged=false`, ordering, hardening baseline, `checks` (module eval, TOML validated by the real loaders, closure secret grep, `systemd-analyze calendar`), NixOS VM test.
+**Avoids:** Pitfalls 1, 2, 9, 12, 13, 16, 19, 20, 21.
 
-### Phase 3: Inbox Discovery and Classification
-Rationale: Orchestration has nothing to iterate over without it; the measured full-inbox scan already validates that graph.iter_message_metadata handles ~233 messages without paging problems, de-risking this phase significantly.
-Delivers: Modified candidates.py (regex subject classifier, both ready formats plus confirmation plus order-issue plus the one-off "Your order #<ID>" variant plus untrusted-sender report-only case), new inventory.py (group-by-order-id, four-way classification, offline S3 expiry parsing).
-Addresses: Inbox-wide order inventory, latest-ready selection, per-order classification (all P1 features).
-Avoids: Pitfalls 1, 2, 3 (single-order reuse, wrong-scope selection, download-based expiry guessing).
+### Phase 13: Retention and DB-Disk Gate (999.6, 999.5)
+**Rationale:** Reduces the failure modes that would otherwise email on day one. Independent of each other but both must exist before the unit can be trusted unattended. Share the same orchestrator step wiring and module options.
+**Delivers:** `prune_artifacts.py` + orchestrator step; `[retention]` and DB-disk config keys; `db_space_ok` beside `extra_space_ok`, new reason, report `database_free_space` value; scheduled `prune_staging` step (subject to D-168 sign-off); module options.
+**Avoids:** Pitfalls 7, 8, 10; ARCHITECTURE anti-pattern 6 (`statvfs` on an untraversable path).
 
-### Phase 4: Operator-Supplied Zip Ingestion
-Rationale: Depends on Phase 3 existing (needs to know which orders are legitimately expired/no-link) and Phase 2 (trust-binding lookup); can proceed in parallel with Phase 5's collision work once its own dependencies are met.
-Delivers: operator_zip.py - CLI-arg AND drop-folder intake (per user decision), hard-gated on trusted-email evidence in audit.py, SHA-256 plus provenance=operator_supplied recording.
-Addresses: The only path for the 13 expired-link orders (measured fact) to reach baseline.
-Avoids: Pitfall 4 (operator zips becoming a weaker trust path).
+### Phase 14: Failure Email (OPS-05)
+**Rationale:** Depends on the status file (Phase 11) and units (Phase 12). Gated by operator sign-off on `Mail.Send` scoping, which should be obtained and executed in parallel from the start of the milestone because of propagation delay. Notification is also most useful after Phase 13 reduces noise sources.
+**Delivers:** `notify.py` `GraphMailer`, `notify_failure.py`, `[notify]` section, notify unit with its own credential and `OnFailure=` wiring, closed-vocabulary body with differential/fuzz leak test, live 202/403 acceptance record.
+**Avoids:** Pitfalls 3, 4, 5, 6, 18, 24.
 
-### Phase 5: Cross-Order Collision Registry
-Rationale: Must exist before any order's staging work starts in the batch orchestrator; independently testable against a manifest fixture plus a fake audit store, so it can be built alongside Phase 4.
-Delivers: order_layers claim/check logic (function or small module wrapping audit.py), hard-stop naming both colliding order IDs.
-Addresses: Cross-order target-table collision hard-stop (P1 feature, explicit PROJECT.md requirement).
-Avoids: Pitfall 7 (collision check scoped like the single-manifest naming.py check).
+### Phase 15: DB Bootstrap (999.2)
+**Rationale:** Not needed for the already-provisioned work server, so it can follow the email. Needed for fresh servers and so a new audit table (999.3) deploys without a by-hand superuser step. If a fresh server is the real first target, move it ahead of Phase 13.
+**Delivers:** Idempotent provisioning SQL (guarded role creation, `\gexec` for `CREATE DATABASE`, password via psql variable), optional default-off `vicmap-database-provision.service` for local PG, `--check` precondition for remote PG, updated structural SQL tests.
+**Avoids:** Pitfalls 1, 17.
 
-### Phase 6: Batch Orchestrator
-Rationale: The integration point - depends on Phases 1 through 5 all being in place; this is where the milestone's actual new capability (running 34 orders safely, once) is proven.
-Delivers: run_baseline.py - single-run advisory lock, one inventory scan, per-order loop with try/except isolation calling run_discovery/run_staging/promote_or_resume directly, per-order durable outcome recording, per-order publish transactions per user decision.
-Addresses: Batch run with failure isolation, OPS-02 idempotent re-runs, single-run lock (all P1).
-Avoids: Pitfalls 5, 6, 8, 10 (batch-wide failure instead of isolation; lock too coarse/leaky; idempotency key ignoring existing markers; timeout/disk budget sized for one order applied to 34).
-
-### Phase 7: Baseline Report
-Rationale: Depends on everything else being real - the report's entire value is that it can never drift from the state that governs re-run behavior, so it must be last and must read only from durable audit tables.
-Delivers: report.py - one redacted baseline report, every order times layers times status times outstanding operator action, decoupled from any single run (regenerable from durable state alone).
-Addresses: The milestone's explicit final deliverable.
-Avoids: Pitfall 11 (report leaking unredacted fields like live presigned URLs by bypassing the closed-vocabulary evidence path) and Pitfall 5's UX corollary (report must show all four classification states distinctly, including the 2 confirmation-only orders, never a blanket "failed").
+### Phase 16: Operator-Resolved Orders (999.3)
+**Rationale:** Lowest-value, only new DDL, most independent, so schedule last and keep it droppable. It is also the release valve against permanent check failures, so if the first unattended runs show standing-condition noise, promote it ahead of Phase 14 or 15 (FEATURES argues it should land before or with email; ARCHITECTURE places it last).
+**Delivers:** Append-only `vicmap_audit.order_resolutions` (appended to audit v2, `SELECT, INSERT` grants), `resolve_order.py` using a fresh authenticated scan, fingerprint-bound closed-reason resolutions, `resolved_actions` in batch and completion reports, mutant/differential tests proving no load decision or verdict denominator changes.
+**Avoids:** Pitfall 11.
 
 ### Phase Ordering Rationale
 
-- Audit schema/adoption must land first because it's a hard blocking dependency for the one order (OK0VUZ) already proven live in v0.1 - every other phase either writes to or reads from this schema.
-- Discovery/classification comes before operator-zip and collision work because both of those need to know which orders exist and in what state; this also matches the measured facts already resolving the "what are the real subject formats" unknown, removing what would otherwise be this phase's biggest research risk.
-- Operator-zip ingestion and the collision registry are independently testable and roughly parallel-buildable once their shared dependencies (audit boundary, inventory) exist.
-- The orchestrator is deliberately last among the "building" phases because it is purely an integration/composition layer over everything else.
-- The report is last because its own correctness depends on the audit tables actually being populated by a real orchestrator run.
+- Package then orchestrator then module is forced by dependency (module references the package; notifier reads the orchestrator's status file).
+- Retention and the DB-disk gate precede email so the first unattended runs do not self-inflict avoidable failures.
+- Bootstrap precedes 999.3 so a new audit table can be deployed unattended.
+- Exchange RBAC is an operator task with a 30 min to 2 h cache delay; start it at milestone kickoff, do not let it block Phases 11-13.
+- Roadmapper decision point: Phase 16 versus 14 ordering. Recommended: keep as above, but treat the first unattended run's noise as the trigger to promote Phase 16.
 
 ### Research Flags
 
-Phases likely needing deeper research during planning:
-- Phase 3 (Inbox Discovery and Classification): Confirm the additional real subject templates just measured (confirmation, order-issue, the one-off "Your order #<ID>" variant, and the untrusted-sender "cancelled" email) map cleanly onto regex patterns without further edge cases once actual message bodies (not just subjects) are considered during planning.
-- Phase 6 (Batch Orchestrator): The two-stage idempotency check design (fast message-fingerprint pre-download skip, then artifact-sha256 confirmation before staging) has a real subtlety - verify during planning that it doesn't introduce a window where a redelivered-but-different-content order is incorrectly skipped.
+Phases likely needing deeper research or a spike during planning (`/gsd-plan-phase --research-phase <N>`):
+- **Phase 12:** hardening against real GDAL/pyogrio/psycopg (`MemoryDenyWriteExecute`, `SystemCallFilter`, `ProtectSystem=strict` write paths), opnix `LoadCredential` wiring against the locked rev, `Restart=on-failure` with `OnFailure=` and `MONITOR_*` on systemd 261.1 (VM test).
+- **Phase 13:** DB-disk gate needs a spike: measure real order sizes and swap peak, confirm whether the DB is co-located, and the real server's Postgres filesystem layout (and `system_stats` if remote). Plan the new `ReasonCode` pin edits.
+- **Phase 14:** operator action plus live verification (RBAC propagation, 202/403 acceptance test, `Message.send()` behaviour with app-only auth), and the redaction fuzz oracle.
+- **Phase 16:** verdict-adjacent changes need a differential oracle with mutants, as in Phases 6 to 10.
 
 Phases with standard patterns (skip research-phase):
-- Phase 1 (Audit Schema): Directly extends an already-proven, already-reviewed pattern (db/provision_vicmap_loader.sql); no new mechanism.
-- Phase 2 (Audit Boundary Module): Mirrors staging.py/publish.py's already-established isolation discipline exactly.
-- Phase 4 (Operator Zip) and Phase 5 (Collision Registry): Both have fully-specified designs in ARCHITECTURE.md/PITFALLS.md with no open questions; measured facts already confirm the operator's chosen intake mechanism (CLI arg AND drop folder).
-- Phase 7 (Baseline Report): Reuses the existing EVID-01 redacted-JSON pattern; no new format decisions needed.
+- **Phase 11:** copy-and-wrap packaging and an injected-seam Python CLI are established; verify with the `env -i` smoke test rather than research.
+- **Phase 15:** well-understood psql idioms; the work is deliberate edits to text-pinned SQL tests.
 
 ## Confidence Assessment
 
 | Area | Confidence | Notes |
 |------|------------|-------|
-| Stack | HIGH | Grounded in official AWS/PostgreSQL/Microsoft Graph/python-o365 docs, cross-checked against this repo's pinned versions and existing code; no speculative library choices |
-| Features | MEDIUM-HIGH | PROJECT.md/v0.1-REQUIREMENTS.md (primary sources) are HIGH confidence; general batch/idempotency pattern citations are LOW-confidence generic web results used only to corroborate uncontroversial convention. Measured facts (order counts, subject templates) upgrade this milestone's biggest prior unknown to HIGH |
-| Architecture | HIGH | Every architectural claim is grounded in direct reading of this repository's current code with line-number citations; the one open question flagged (exact subject text) has since been resolved by the orchestrator's measured scan |
-| Pitfalls | HIGH (codebase-grounded) / MEDIUM (general batch-pattern) | Codebase-specific pitfalls are HIGH confidence, directly inspected; general distributed-systems/idempotency pitfalls are MEDIUM, cross-checked across multiple independent sources but not project-specific |
+| Stack | HIGH | Versions verified by offline `nix eval` against the pinned nixpkgs; module idioms read from nixpkgs source; opnix read at locked rev and `main`. RBAC `Mail.Send` scoping is MEDIUM-HIGH (official docs, one contradicting community answer, live negative test required); `system_stats` MEDIUM-HIGH. |
+| Features | MEDIUM-HIGH | Repo facts first-hand; systemd/NixOS/Exchange idioms well documented; `Restart=` on oneshot and `MONITOR_*` variables flagged for VM verification. opnix integration was LOW in FEATURES but upgraded to HIGH in STACK after reading module source. |
+| Architecture | HIGH for integration with existing code, MEDIUM for external systems | Code read at HEAD with file and line citations; opnix env-file format and Exchange scoping to verify in-phase. |
+| Pitfalls | HIGH | Official docs fetched and repo code read; items tagged MED/LOW are marked "verify" and should become live checks or Nix `checks`. |
 
-Overall confidence: HIGH
+**Overall confidence:** MEDIUM-HIGH.
 
-### Gaps to Address
+### Gaps to Address and Open Operator Decisions
 
-- Body/link-shape variance within the "likely expired" 13 orders: subject templates are now confirmed, but individual message bodies/download-link shapes for these orders were not opened (read-only metadata scan only) - expect during Phase 3 planning/implementation to confirm the offline SigV4 expiry parse handles all 13 uniformly, and to handle the one already-observed off-template subject ("Your order #<ID> is ready to download", first seen 2026-09-23) without a special case leaking into the main classifier.
-- vicmap.toml config-shape decision: allowed_order_ids semantics must change (mandatory allowlist to optional filter) and a new [batch]/[operator_zip] section is likely needed (drop-folder path, lock/report settings) - this should be made an explicit early decision in Phase 1 or 3 planning, not left implicit.
-- Untrusted-sender "cancelled" email: measured facts flag one message from gis.helpdesk@deeca.vic.gov.au as untrusted-sender, report-only - confirm during Phase 3 planning exactly how "report only" surfaces in the final baseline report without it being mistaken for a trusted classification outcome.
-- Disk-budget/wall-clock ceiling for a 30+ order batch: statement_timeout/lock_timeout are per-operation, not per-batch; should be an explicit, small design decision within Phase 6 rather than discovered mid-run.
+Source-conflict resolutions already applied above: config path (install real 0640 file, pass absolute `--config`); orchestrator language (Python preferred, shell is the noted alternative).
+
+**Operator decisions required (surface before or during the phase named):**
+
+1. **Mail.Send topology (Phase 14; blocking sign-off).** Options:
+   - Same app registration with RBAC-scoped `Mail.Send` (STACK's recommendation; documented model is org-wide Mail.Read in Entra plus scoped Mail.Send in RBAC; no new secret), or a separate send-only app with its own credential (ARCHITECTURE, FEATURES and PITFALLS prefer; keeps the send secret out of the batch process, which parses untrusted archives; costs one more secret and credential pair).
+   - Sender: `automations@` (STACK) or a dedicated alerts or shared mailbox (PITFALLS, FEATURES). Do not send from or to the scanned inbox (self-sent mail is re-read by the inventory and can create phantom order references).
+   - Do not consent `Mail.Send` in Entra under either option.
+   - Acceptance: live test, 202 for the scoped mailbox and 403 for another; allow 30 min to 2 h propagation. If scoping fails, fallback is an Application Access Policy. Optionally verify a transport-rule recipient limit (MED).
+   - Recommendation: separate send-only app plus dedicated alerts mailbox, as the structurally safer choice; same-app is acceptable if the operator accepts one secret for read and send.
+2. **DB-disk check mechanism (Phase 13, 999.5).** Local `statvfs` on `/var/lib/postgresql` (works for the co-located case; do not stat the versioned subdirectory and do not add the service user to group `postgres`), versus remote `system_stats` extension, versus a budget ladder (`database_max_bytes`, labelled `budget`). Whether the database is co-located with the service is an open operator question; if not co-located, the local `statvfs` measures the wrong disk (PITFALLS 10). Calibrate the threshold from measured sizes (28 GB / 78 tables), not guessed.
+3. **Step order (Phase 11/13).** ARCHITECTURE proposes retention first, then batch, check, staging prune (self-healing from disk-full skips). The milestone text is literally batch, check, then prune. PITFALLS argues prune only after a clean batch. Open operator question; the step list is data, so the change is one line. Note FEATURES also requires the check to run after a failed batch.
+4. **Automating `prune_staging.py` (Phase 13) reverses D-168** ("never run automatically") and needs sign-off. Recommended default `--older-than 7d`, not 24h, so failure evidence survives long enough to read the email and inspect.
+5. **Retention defaults (Phase 13):** `keep` (proposed 2) and whether to also age out `reports/`; leftover `runs/` folders stay report-only.
+6. **Should a resolution ever exclude an order from the completion verdict?** Recommended no (report-only); doing so weakens RPT-04.
+
+**Other gaps to handle at plan or execution time:**
+- Exact CLI flags and exit-code semantics for the orchestrator (`run_baseline.py`, `check_baseline.py`, `prune_staging.py`) to be confirmed against the code at planning.
+- Distinct exit status or handling for `batch_lock_held` so a manual overlap does not email as a hard failure.
+- `TimeoutStartSec` and the first-run procedure: do the first baseline by hand and measure; do not let a `Persistent=true` timer trigger the first full load.
+- Failure-only email cannot detect a timer that never fired; accept and document, with a `last_success` timestamp for external monitoring.
+- New vocabulary: decide events, stages and reasons per phase up front (pins of 24 stages and 93 reasons, three assertions each); event-vocabulary tests also need checking for new `SuccessEvent` names.
+- `report.py` `database_free_space` schema change: check whether any consumer pins the field set before deciding on a schema version bump.
+- Notify-body data: a cleanly decided source (`last-run.json` preferred over journal reading, to avoid the `systemd-journal` group).
+- Closure duplication: the module may bring two nixpkgs generations; document `inputs.nixpkgs.follows` as opt-in and re-run the live grid check if a consumer sets it.
 
 ## Sources
 
 ### Primary (HIGH confidence)
-- Direct reading of this repository at commit ec62ae4 (2026-09-30): vicmap_acquire/candidates.py, graph.py, naming.py, staging.py, publish.py, evidence.py, download.py; read_mailbox.py, discover_order.py, stage_order.py, publish_order.py; vicmap.toml; db/provision_vicmap_loader.sql
-- .planning/PROJECT.md, .planning/codebase/CONCERNS.md, .planning/RETROSPECTIVE.md, .planning/WINDOWS.md
-- Orchestrator's read-only Graph metadata scan of the full inbox (2026-09-30) - measured order/message counts and subject templates
-- AWS: Authenticating Requests Using Query Parameters (SigV4) - https://docs.aws.amazon.com/AmazonS3/latest/API/sigv4-query-string-auth.html
-- PostgreSQL / pgpedia: pg_try_advisory_lock, pg_advisory_unlock - https://pgpedia.info/p/pg_try_advisory_lock.html
-- Microsoft Graph best practices and throttling guidance - https://learn.microsoft.com/en-us/graph/best-practices-concept , https://learn.microsoft.com/en-us/graph/throttling
-- python-o365 Connection API docs - https://o365.github.io/python-o365/latest/api/connection.html
+- Repo at HEAD: `flake.nix`, `vicmap.toml`, `vicmap_acquire/{config,graph,batch,batch_local,batch_plan,completion,completion_runtime,operator_zip,runlock,audit,report,evidence,staging}.py`, `run_baseline.py`, `check_baseline.py`, `prune_staging.py`, `db/provision_*.sql`, `tests/test_evidence.py`, `.planning/PROJECT.md`, `.planning/ROADMAP.md`
+- Pinned nixpkgs source (`0ae2bc1`): postgresql module, `pkgs.formats.toml`, `system_stats` package, testers; offline `nix eval` for the version baseline
+- opnix `nix/module.nix` at locked rev `0ea3a9e` and `main`
+- python-o365 v2.1 `O365/message.py` (`Message.send`, `/sendMail`, `saveToSentItems`, returns `False` on error)
+- Microsoft Learn, RBAC for Applications in Exchange Online (page updated 2026-10-27): replaces Application Access Policies, additive with Entra grants, 30 min to 2 h cache, `Test-ServicePrincipalAuthorization`
+- Microsoft Graph `user: sendMail`
+- PostgreSQL admin function and predefined-role docs (no free-space function; `pg_ls_dir`/`pg_stat_file` superuser-only)
+- systemd.exec(5), systemd.timer(5): `EnvironmentFile`, `StateDirectory`, `DynamicUser`, `Persistent`
 
 ### Secondary (MEDIUM confidence)
-- General ETL idempotency and partial-batch-failure isolation patterns (AWS SQS batchItemFailures, CDC initial-snapshot convention) - used only to corroborate uncontroversial industry convention
-- Postgres advisory-lock and statement_timeout/lock_timeout behavior - cross-checked across multiple independent blog sources
+- EnterpriseDB `system_stats` upstream README (`pg_sys_disk_info`, `monitor_system_stats`)
+- NixOS RFC 42 and freeform-modules docs (settings pattern)
+- opnix v0.12.0 CHANGELOG/docs (`templates`; docs lag code)
+- systemd `OnFailure=` `MONITOR_*` variables (>= 249), `Restart=` on `Type=oneshot` (244+), NixOS `wantedBy = [ "timers.target" ]`, `restartIfChanged`: established behaviour, not re-fetched
 
-### Tertiary (LOW confidence)
-- Generic web-search results on idempotency/provenance/backfill patterns cited in FEATURES.md and PITFALLS.md - treated as illustrative corroboration only
+### Tertiary (LOW confidence, needs validation)
+- One Microsoft Q&A answer (Sept 2025) that Exchange scopes do not constrain Graph app-only calls: contradicts the official docs; the live negative probe settles it
+- Transport-rule recipient limit for the sender mailbox: unofficial source, test it
+- Behaviour of an `export` prefix in a systemd `EnvironmentFile`: unverified, test empirically
 
 ---
-Research completed: 2026-09-30
-Ready for roadmap: yes
+*Research completed: 2026-11-30*
+*Ready for roadmap: yes*
