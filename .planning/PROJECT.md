@@ -2,7 +2,7 @@
 
 ## What This Is
 
-Vicmap Database is an automated delivery pipeline for spatial datasets used by Vegetation Link's GIS work. It reads the `automations@vegetationlink.com.au` inbox for Vicmap order updates, downloads ready geodatabase packages (or takes operator-supplied zips for expired links), discovers their spatial layers, and safely refreshes the corresponding PostGIS tables, with a durable audit trail. v0.1 proved this for one order; v0.2 loaded a verified baseline of every order in the inbox through one batch command and proved it complete. Unattended daily systemd operation is the next step.
+Vicmap Database is an automated delivery pipeline for spatial datasets used by Vegetation Link's GIS work. It reads the `automations@vegetationlink.com.au` inbox for Vicmap order updates, downloads ready geodatabase packages (or takes operator-supplied zips for expired links), discovers their spatial layers, and safely refreshes the corresponding PostGIS tables, with a durable audit trail. v0.1 proved this for one order; v0.2 loaded a verified baseline of every order in the inbox through one batch command and proved it complete. v0.3 makes it installable on the server as a NixOS module and runs it unattended on a systemd timer.
 
 ## Core Value
 
@@ -18,13 +18,19 @@ Vicmap updates must reach the correct PostGIS layers automatically without expos
 - The legacy `vicmap.vmadd_address` was adopted under order `OK0VUZ` (Phase 7).
 - A local dev copy of vicmap is kept up to date automatically. The work server is reachable over Tailscale.
 
-## Next Milestone Goals
+## Current Milestone: v0.3 Scheduling
 
-Not yet defined. Likely candidates:
-- Unattended daily operation under systemd with journal logging and failure-only email (OPS-05).
-- Backlog 999.5: check the database server's own free disk space.
-- Backlog 999.6: retention for superseded zips.
-- Operator-resolved inventory orders (999.3).
+**Goal:** The repo can be added as a flake input on the server, where `services.vicmap-database` options produce a hardened systemd timer. The timer runs the batch, completion check and pruning unattended, and failures arrive by email.
+
+**Target features:**
+- Flake `packages.default` (the app plus GDAL, PROJ data with the ICSM grid, and psycopg) and `nixosModules.default`
+- NixOS module: `enable`, `scheduler.{onCalendar, user}` (raw OnCalendar, Persistent), `settings` rendered to TOML, state under `StateDirectory=/var/lib/vicmap-database`
+- Secrets from an `environmentFile` (default) or an optional opnix integration
+- Scheduled run: `run_baseline.py` (with the drop folder), then `check_baseline.py`, then pruning; journal logging; a non-zero exit fails the unit
+- Failure-only email through Microsoft Graph (OPS-05). The `Mail.Send` scoping is decided in research and needs operator sign-off
+- Backlog folded in: 999.6 superseded-zip retention, 999.5 DB-server disk check, 999.3 operator-resolved orders, 999.2 DB bootstrap
+
+**Key context:** The Graph credential is read-only but tenant-wide today, and Mail.Send changes that trust posture. `day`/`frequency` became a single OnCalendar string, so there is no fortnightly skip guard. Phase numbering continues from 11.
 
 ## Requirements
 
@@ -49,7 +55,9 @@ Not yet defined. Likely candidates:
 
 ### Active
 
-- [ ] Run daily under systemd with journal logging and failure-only email (OPS-05) — next milestone candidate
+- [ ] Install via flake input and a NixOS module with `services.vicmap-database` options — v0.3
+- [ ] Run on a systemd timer (batch, then completion check, then pruning) with journal logging and failure-only email (OPS-05) — v0.3
+- [ ] Superseded-zip retention, DB-server disk check, operator-resolved orders, DB bootstrap (999.6, 999.5, 999.3, 999.2) — v0.3
 
 ### Out of Scope
 
@@ -130,4 +138,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-11-30 after v0.2 milestone*
+*Last updated: 2026-11-30 after starting v0.3 milestone*
