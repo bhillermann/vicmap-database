@@ -65,7 +65,7 @@ Full detail in `.planning/research/ARCHITECTURE.md`. Timer starts `vicmap-databa
 6. `config.py`, `batch.py`, `batch_local.py`, `report.py`, `evidence.py`, `audit.py` (small additive changes): optional `[notify]`/`[retention]` sections and DB-disk keys, `db_space_ok` closure beside `extra_space_ok`, new reasons (budget them: 1-3), `order_resolutions` read/record.
 7. `db/` SQL (append-only to audit v2; bootstrap script plus idempotent loader provisioning; text-pinned tests updated deliberately).
 
-**Config path resolution (settled):** `config.py:442/513` uses `path.parent.resolve()`. Install the rendered TOML into the state dir as a real 0640 file at `ExecStartPre` and pass an absolute `--config`. A symlink would in fact resolve to the state dir at that line, so ARCHITECTURE's symlink and PITFALLS' "symlink fails" claims are both discounted. The real-file approach is robust regardless of which is right. Also `WorkingDirectory=<state>` as a guard, never `--config` into `/nix/store`.
+**Config path resolution (settled, operator-confirmed 2026-12-01):** `config.py:442/513` and `read_mailbox.py:602` use `path.parent.resolve()`, and no CLI resolves `--config` first. The rendered TOML stays immutable in the store, reached through a tmpfiles `L+` symlink at `/var/lib/vicmap-database/vicmap.toml`, so state resolves under the state dir. Pin this with a regression test. Never pass the store path itself as `--config`.
 
 ### Critical Pitfalls
 
