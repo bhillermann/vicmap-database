@@ -99,12 +99,45 @@ Which phases cover which requirements. Updated during roadmap creation.
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
+| PKG-01 | Phase 11 | Pending |
+| PKG-02 | Phase 11 | Pending |
+| PKG-03 | Phase 12 | Pending |
+| RUN-01 | Phase 11 | Pending |
+| RUN-02 | Phase 11 | Pending |
+| RUN-03 | Phase 11 | Pending |
+| RUN-04 | Phase 11 | Pending |
+| RUN-05 | Phase 12 | Pending |
+| MOD-01 | Phase 12 | Pending |
+| MOD-02 | Phase 12 | Pending |
+| MOD-03 | Phase 12 | Pending |
+| MOD-04 | Phase 12 | Pending |
+| MOD-05 | Phase 12 | Pending |
+| MOD-06 | Phase 13 | Pending |
+| MOD-07 | Phase 12 | Pending |
+| CRED-01 | Phase 12 | Pending |
+| CRED-02 | Phase 13 | Pending |
+| OPS-05 | Phase 13 | Pending |
+| NOTIF-01 | Phase 13 | Pending |
+| NOTIF-02 | Phase 13 | Pending |
+| NOTIF-03 | Phase 13 | Pending |
+| RET-01 | Phase 11 | Pending |
+| RET-02 | Phase 11 | Pending |
+| RET-03 | Phase 11 | Pending |
+| DISK-01 | Phase 14 | Pending |
+| DISK-02 | Phase 14 | Pending |
+| DISK-03 | Phase 14 | Pending |
+| BOOT-01 | Phase 14 | Pending |
+| BOOT-02 | Phase 14 | Pending |
+| BOOT-03 | Phase 14 | Pending |
+| RES-01 | Phase 15 | Pending |
+| RES-02 | Phase 15 | Pending |
+| RES-03 | Phase 15 | Pending |
 
 **Coverage:**
 - v0.3 requirements: 33 total
-- Mapped to phases: 0
-- Unmapped: 33 ⚠️
+- Mapped to phases: 33 (Phase 11: 9, Phase 12: 9, Phase 13: 6, Phase 14: 6, Phase 15: 3)
+- Unmapped: 0 ✓
 
 ---
 *Requirements defined: 2026-12-01*
-*Last updated: 2026-12-01 after initial definition*
+*Last updated: 2026-12-01 after roadmap creation (traceability mapped to Phases 11-15)*

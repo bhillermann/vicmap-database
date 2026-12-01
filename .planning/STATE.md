@@ -3,10 +3,10 @@ gsd_state_version: "1.0"
 milestone: v0.3
 milestone_name: Scheduling
 status: planning
-last_updated: "2026-11-30T05:11:54.508Z"
-last_activity: 2026-11-30
+last_updated: "2026-12-01T00:39:10.000Z"
+last_activity: 2026-12-01
 progress:
-  total_phases: 0
+  total_phases: 5
   completed_phases: 0
   total_plans: 0
   completed_plans: 0
@@ -20,13 +20,13 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-30)
 
 **Core value:** Vicmap updates must reach the correct PostGIS layers automatically without exposing users to partial, invalid, or duplicate data loads.
-**Current focus:** Planning next milestone (v0.2 shipped 2026-11-30)
+**Current focus:** Phase 11: Packaged Scheduled Run (v0.3 Scheduling; v0.2 shipped 2026-11-30)
 
 ## Position
 
-**Milestone:** v0.2 Load All Layers
-**Current phase:** 10
-**Status:** v0.2 milestone complete
+**Milestone:** v0.3 Scheduling
+**Current phase:** 11
+**Status:** Roadmap created, ready to plan Phase 11
 
 ## Session Log
 
@@ -38,22 +38,25 @@ See: .planning/PROJECT.md (updated 2026-11-30)
 - 2026-09-30: Phases 01-04 re-verified (stale digests after 04/05.1 edits; all passed, no regressions). v0.1 archived to .planning/milestones/ (override_closeout: 1 acknowledged audit item).
 - 2026-09-30: v0.2 roadmap created — Phases 6-10 (Inbox Inventory, Classification & Report; Audit Foundation & Legacy Adoption; Operator-Supplied Zip Ingestion; Batch Orchestrator; Baseline Completion Report). 25/25 v0.2 requirements mapped, no orphans. Ready for /gsd-plan-phase 6.
 - 2026-11-04: Phase 6 (Inbox Inventory, Classification and Report) complete: 7/7 plans; verification, security and validation passed; code review converged. INV-01..06, RPT-01a, RPT-02a, RPT-03 validated; RPT-01b/RPT-02b moved to Phase 9. Transitioned to Phase 7.
+- 2026-12-01: v0.3 roadmap created — Phases 11-15 (Packaged Scheduled Run; NixOS Module; Scoped Credential and Failure Email; Database Server Readiness; Operator-Resolved Orders). 33/33 v0.3 requirements mapped, no orphans. Ready for /gsd-discuss-phase 11.
 
 ## Current Position
 
-Phase: Not started (defining requirements)
-Plan: —
-Status: Defining requirements
-Last activity: 2026-11-30 — Milestone v0.3 started
+Phase: 11 of 15 (Packaged Scheduled Run), v0.3 covers Phases 11-15
+Plan: — (not yet planned)
+Status: Ready to plan
+Last activity: 2026-12-01 — v0.3 roadmap created (33/33 requirements mapped to Phases 11-15)
+
+Progress: [░░░░░░░░░░] 0%
 
 
 ## Session
 
-**Last session:** 2026-11-28T05:57:46.780Z
-**Stopped at:** Phase 10 complete — all phases complete
+**Last session:** 2026-12-01T00:39:10.000Z
+**Stopped at:** v0.3 roadmap created (Phases 11-15); nothing planned yet
 **Resume file:** None
 
-Next: verify Phase 10 (/gsd-verify-work 10), then verify Phase 9 (/gsd-verify-work 9); follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space, D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB)
+Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention covers superseded zips, reports and staging, not `runs/`)
 
 ## Performance Metrics
 
@@ -291,6 +294,10 @@ Next: verify Phase 10 (/gsd-verify-work 10), then verify Phase 9 (/gsd-verify-wo
 - [Phase 10]: 10-02: loaded row count comes from staging_validation joined on the newest marker (published_at, recorded_at, run_ts desc); no count(*)
 - [Phase 10]: 10-04: a reader proof without a successful login (not_run) is never complete; oracle-proven hardening in decide_order
 - [Phase 10]: 10-05: informational count 9 (not 7) accepted; two new orders placed after the last batch run have no ready notification yet (D-182)
+- [v0.3] Roadmap shape: 5 phases (11-15), 33/33 mapped. Retention (RET-01..03) sits with the orchestrator in Phase 11 because RUN-01 names retention and the staging prune as steps; DISK and BOOT share Phase 14 (database side); resolved orders stay last and promotable
+- [v0.3] Operator decisions (2026-12-01): step order retention, batch (incl. drop folder), completion check, staging prune (14d default, reverses D-168 for scheduled runs); rendered TOML stays in the Nix store behind a tmpfiles `L+` symlink (MOD-03); new app registration scoped to `automations@` by Exchange RBAC (CRED-02); same-host and remote DB disk checks (DISK-01..03); resolutions are report-only (RES-03)
+- [v0.3] CRED-02's formal acceptance (read and send, 403 on another mailbox) lands in Phase 13, which has the send path. Phase 12's first live run reads mail with the new registration, so the Exchange work starts at kickoff
+- [v0.3] Resolved orders (Phase 15) come after email: RUN-02's exit contract in Phase 11 is what keeps standing conditions from failing the unit, and NOTIF-03 de-duplicates repeats. Promote Phase 15 if unattended runs show noise
 
 ### Pending Todos
 
@@ -303,6 +310,9 @@ None yet.
 - [Phase 6] D-112 accepted residual risk: a forged legacy-shape Authentication-Results header can count on an inbound path where Exchange adds no header of its own (all 413 observed messages carry exactly one Exchange-stamped header).
 - [Phase 6] IN-01: the `newer_unauthenticated_message` note is sender-influenceable. In Phase 9 it must mean "needs operator review", never a permanent download refusal; any hold must clear on operator acknowledgement or a newer authenticated delivery.
 - [Phase 8] Review IN-06: the "kept drop file is a run failure" rule (`zip_drop_file_not_removed`, exit 1) lives only in ingest_zip.py's renderer; Phase 9's batch must apply it when it calls `process_drop_folder`, and give a re-saved-file case a hint that does not say "remove by hand".
+- [v0.3] Exchange RBAC for Applications on the new app registration needs an Exchange admin and 30 min to 2 h to propagate. Phase 12's first live run (Mail.Read) and Phase 13's acceptance test depend on it; start at kickoff
+- [v0.3] RUN-02 versus RES-03: `check_baseline` exits 1 for any incomplete order, including an expired order awaiting a zip. Phase 11 must separate standing conditions from hard failures from the closed-vocabulary output (exit 0, or a code mapped to success), or Phase 15 has nothing to remove
+- [v0.3] Failure-only email cannot detect a timer that never fired; `last_success` (RUN-03) is the hook for external monitoring. Accepted gap
 
 ## Accumulated Context
 
@@ -313,11 +323,13 @@ None yet.
 - v0.2 roadmap created: Phases 6 (Inbox Inventory, Classification and Report), 7 (Audit Foundation and Legacy Adoption), 8 (Operator-Supplied Zip Ingestion), 9 (Batch Orchestrator), 10 (Baseline Completion Report) — 25/25 v0.2 requirements mapped, no orphans
 - Backlog 999.3 (operator-resolved inventory orders) and 999.4 (unwrap Outlook Safe Links) added during Phase 6
 - RPT-01/RPT-02 split into a/b (2026-11-04): a-parts complete in Phase 6, b-parts moved to Phase 9 (27 v0.2 requirements)
+- v0.3 roadmap created (2026-12-01): Phases 11 (Packaged Scheduled Run), 12 (NixOS Module), 13 (Scoped Credential and Failure Email), 14 (Database Server Readiness), 15 (Operator-Resolved Orders) — 33/33 v0.3 requirements mapped, no orphans. Backlog 999.2, 999.3, 999.5 and 999.6 folded in
 
 ## Operator Next Steps
 
 
-- Start the next milestone with /gsd-new-milestone
+- Start the Exchange RBAC for Applications work for the new app registration now (30 min to 2 h propagation; needed before Phase 12's first live run)
+- Plan Phase 11 with /gsd-discuss-phase 11, then /gsd-plan-phase 11
 
 
 ## Deferred Items
