@@ -2,9 +2,14 @@
 gsd_state_version: "1.0"
 milestone: v0.3
 milestone_name: Scheduling
+current_phase: 11
+current_phase_name: Packaged Scheduled Run
 status: planning
-last_updated: "2026-12-01T00:39:10.000Z"
+stopped_at: Phase 11 context gathered
+last_updated: "2026-12-03T04:58:12.637Z"
 last_activity: 2026-12-01
+last_activity_desc: v0.3 roadmap created (33/33 requirements mapped to Phases 11-15)
+state_head: 7e3c213b0d7bcf05df121b59da70a99cecb88a2d
 progress:
   total_phases: 5
   completed_phases: 0
@@ -52,9 +57,9 @@ Progress: [░░░░░░░░░░] 0%
 
 ## Session
 
-**Last session:** 2026-12-01T00:39:10.000Z
-**Stopped at:** v0.3 roadmap created (Phases 11-15); nothing planned yet
-**Resume file:** None
+**Last session:** 2026-12-03T04:58:12.610Z
+**Stopped at:** Phase 11 context gathered
+**Resume file:** .planning/phases/11-packaged-scheduled-run/11-CONTEXT.md
 
 Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention covers superseded zips, reports and staging, not `runs/`)
 
