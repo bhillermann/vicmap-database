@@ -20,9 +20,9 @@
         opnixEnvConfig = {
           format = "shell";
           vars = [
-            { name = "O365_AUTH_ID";     reference = "op://nixos-services/o365_app_credentials/username"; }
-            { name = "O365_AUTH_SECRET"; reference = "op://nixos-services/o365_app_credentials/password"; }
-            { name = "TENANT_ID";        reference = "op://nixos-services/o365_app_credentials/tenant_id"; }
+            { name = "O365_AUTH_ID";     reference = "op://nixos-services/vicmap_database_365_credentials/username"; }
+            { name = "O365_AUTH_SECRET"; reference = "op://nixos-services/vicmap_database_365_credentials/password"; }
+            { name = "TENANT_ID";        reference = "op://nixos-services/vicmap_database_365_credentials/tenant_id"; }
             # D-58/T-03-03: the vicmap_loader role's PostgreSQL password. Only an op://
             # reference lives here; the value comes from 1Password through opnix exactly
             # as O365_AUTH_SECRET does above. Never read from vicmap.toml, never appears
