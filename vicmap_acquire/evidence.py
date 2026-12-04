@@ -8,7 +8,7 @@ import json
 import math
 import re
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime, timezone
 from enum import Enum
 from types import MappingProxyType
@@ -774,6 +774,61 @@ _COMPLETION_READER_FAILURES = frozenset(
 )
 _COMPLETION_READER_LOGINS = frozenset({"ok", "failed", "not_run"})
 
+# Phase 11 closed sets (D-194 to D-209): the scheduled cycle's run_finished
+# vocabulary and the retention step's closing event. The full outcome
+# vocabulary is defined here once so later plans add behaviour, not words.
+_SCHEDULED_STEPS = frozenset({"retention", "batch", "completion", "staging_prune"})
+_SCHEDULED_STEP_OUTCOMES = frozenset(
+    {"ok", "standing", "failed", "skipped", "killed", "not_run"}
+)
+_SCHEDULED_OUTCOMES = frozenset(
+    {
+        "completed",
+        "completed_with_standing_actions",
+        "completed_with_skips",
+        "skipped_lock_held",
+        "failed",
+        "preflight_failed",
+        "killed",
+    }
+)
+# 143 is 128 + SIGTERM: systemd treats any non-zero exit as a failed unit.
+_SCHEDULED_OUTCOME_EXIT_CODES = MappingProxyType(
+    {
+        "completed": 0,
+        "completed_with_standing_actions": 0,
+        "completed_with_skips": 0,
+        "skipped_lock_held": 0,
+        "failed": 1,
+        "preflight_failed": 1,
+        "killed": 143,
+    }
+)
+_SCHEDULED_STANDING_CODES = frozenset({"awaiting_operator_zip", "unclassified_mail"})
+_SCHEDULED_FAILURE_CODES = frozenset(
+    {
+        "step_output_unrecognised",
+        "step_killed",
+        "held_for_review",
+        "completion_incomplete",
+        "completion_no_orders",
+        "standing_action_escalated",
+        "standing_state_invalid",
+        "state_write_failed",
+        "secrets_missing",
+        "scheduled_lock_unavailable",
+    }
+)
+_SCHEDULED_CLEAN_OUTCOMES = frozenset(
+    {
+        "completed",
+        "completed_with_standing_actions",
+        "completed_with_skips",
+        "skipped_lock_held",
+    }
+)
+_RETENTION_MODES = frozenset({"list", "delete"})
+
 
 # D-57: a non-spatial layer's geometry, SRID, and extent checks are recorded
 # as this exact literal -- never as passed.
@@ -969,6 +1024,14 @@ def _require_batch_reason(value: object) -> str:
     return _require_closed(
         value, _BATCH_PLAN_REASONS | _REASON_CODE_VALUES, "reason"
     )
+
+
+def _sorted_unique(values: object, validate: Callable[[object], str]) -> list[str]:
+    """Validate every item, then render the set sorted and de-duplicated."""
+
+    if not isinstance(values, (tuple, list, frozenset, set)):
+        raise ValueError("expected a collection")
+    return sorted({validate(value) for value in values})
 
 
 def _require_report_directory(value: object) -> str:
@@ -1830,6 +1893,147 @@ class SuccessEvent(_SafeEvent):
                 "event": "staging_prune_finished",
                 "mode": mode,
                 "older_than_seconds": older_than_seconds,
+                **counts,
+            }
+        )
+
+
+    @classmethod
+    def run_finished(
+        cls,
+        *,
+        outcome: str,
+        exit_code: int,
+        steps: tuple[tuple[str, str], ...],
+        failure_codes: tuple[str, ...],
+        standing_codes: tuple[str, ...],
+        failed_order_ids: tuple[str, ...],
+        standing_order_ids: tuple[str, ...],
+        standing_action_count: int,
+        report_directory: str | None,
+    ) -> "SuccessEvent":
+        """D-194, D-208: the scheduled cycle's one closing line.
+
+        Every value is a closed code, a regex-validated order ID, a count or
+        a report directory name: nothing a child process printed can cross
+        over as free text. ``exit_code`` must be the one the outcome maps to,
+        so the line can never disagree with the process exit status.
+        """
+
+        outcome = _require_closed(outcome, _SCHEDULED_OUTCOMES, "outcome")
+        if (
+            isinstance(exit_code, bool)
+            or not isinstance(exit_code, int)
+            or exit_code != _SCHEDULED_OUTCOME_EXIT_CODES[outcome]
+        ):
+            raise ValueError("exit_code does not match the outcome")
+        if not isinstance(steps, (tuple, list)):
+            raise ValueError("steps must be a sequence of (step, outcome) pairs")
+        rendered_steps: list[dict[str, str]] = []
+        for pair in steps:
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValueError("each step must be a (step, outcome) pair")
+            rendered_steps.append(
+                {
+                    "step": _require_closed(pair[0], _SCHEDULED_STEPS, "step"),
+                    "outcome": _require_closed(
+                        pair[1], _SCHEDULED_STEP_OUTCOMES, "step outcome"
+                    ),
+                }
+            )
+        if len({entry["step"] for entry in rendered_steps}) != len(rendered_steps):
+            raise ValueError("step names must be unique")
+        failures = _sorted_unique(
+            failure_codes,
+            lambda code: _require_closed(
+                code, _REASON_CODE_VALUES | _SCHEDULED_FAILURE_CODES, "failure code"
+            ),
+        )
+        standing = _sorted_unique(
+            standing_codes,
+            lambda code: _require_closed(
+                code, _SCHEDULED_STANDING_CODES, "standing code"
+            ),
+        )
+        failed_ids = _sorted_unique(failed_order_ids, _require_order_id)
+        standing_ids = _sorted_unique(standing_order_ids, _require_order_id)
+        standing_action_count = _require_count(standing_action_count)
+        if outcome in _SCHEDULED_CLEAN_OUTCOMES and failures:
+            raise ValueError("a clean outcome carries no failure codes")
+        if outcome in {"failed", "preflight_failed"} and not failures:
+            raise ValueError("a failed outcome needs at least one failure code")
+        if outcome == "completed" and standing_action_count != 0:
+            raise ValueError("a completed run has no standing actions")
+        if outcome == "completed_with_standing_actions" and standing_action_count < 1:
+            raise ValueError("completed_with_standing_actions needs a standing action")
+        return cls(
+            {
+                "event": "run_finished",
+                "outcome": outcome,
+                "exit_code": exit_code,
+                "steps": rendered_steps,
+                "failure_codes": failures,
+                "standing_codes": standing,
+                "failed_order_ids": failed_ids,
+                "standing_order_ids": standing_ids,
+                "failed_order_count": len(failed_ids),
+                "standing_action_count": standing_action_count,
+                "report_directory": (
+                    NOT_APPLICABLE
+                    if report_directory is None
+                    else _require_report_directory(report_directory)
+                ),
+            }
+        )
+
+    @classmethod
+    def artifact_retention_finished(
+        cls,
+        *,
+        mode: str,
+        keep_superseded: int,
+        report_retention_days: int,
+        run_retention_days: int,
+        reviewed_count: int,
+        candidate_count: int,
+        candidate_bytes: int,
+        deleted_count: int,
+        deleted_bytes: int,
+        anomaly_count: int,
+    ) -> "SuccessEvent":
+        """D-196: the retention step's closing line, the contract the
+        scheduled cycle classifies on. ``list`` never deletes; nothing
+        counted can exceed what was reviewed."""
+
+        mode = _require_closed(mode, _RETENTION_MODES, "mode")
+        policy = {
+            "keep_superseded": _require_count(keep_superseded),
+            "report_retention_days": _require_count(report_retention_days),
+            "run_retention_days": _require_count(run_retention_days),
+        }
+        counts = {
+            "reviewed_count": _require_count(reviewed_count),
+            "candidate_count": _require_count(candidate_count),
+            "candidate_bytes": _require_count(candidate_bytes),
+            "deleted_count": _require_count(deleted_count),
+            "deleted_bytes": _require_count(deleted_bytes),
+            "anomaly_count": _require_count(anomaly_count),
+        }
+        if counts["candidate_count"] > counts["reviewed_count"]:
+            raise ValueError("candidate_count cannot exceed reviewed_count")
+        if counts["anomaly_count"] > counts["reviewed_count"]:
+            raise ValueError("anomaly_count cannot exceed reviewed_count")
+        if counts["deleted_count"] > counts["candidate_count"]:
+            raise ValueError("deleted_count cannot exceed candidate_count")
+        if counts["deleted_bytes"] > counts["candidate_bytes"]:
+            raise ValueError("deleted_bytes cannot exceed candidate_bytes")
+        if mode == "list" and (counts["deleted_count"] or counts["deleted_bytes"]):
+            raise ValueError("a list-only retention run deletes nothing")
+        return cls(
+            {
+                "event": "artifact_retention_finished",
+                "mode": mode,
+                **policy,
                 **counts,
             }
         )

@@ -54,7 +54,7 @@ _HOSTNAME = re.compile(
 )
 _INVENTORY_KEYS = {"expiry_margin_seconds", "link_retention_days", "report_dir"}
 # D-152: sections load_config tolerates but never reads; each has its own loader.
-_OPTIONAL_SECTIONS = frozenset({"inventory", "operator_zips", "batch"})
+_OPTIONAL_SECTIONS = frozenset({"inventory", "operator_zips", "batch", "scheduled"})
 _OPERATOR_ZIP_KEYS = frozenset({"drop_dir"})
 # D-165: the batch's unpack check; 1..100 is a typo guard (OK0VUZ measured 4.18).
 _BATCH_REQUIRED_KEYS = frozenset({"free_space_multiple"})
@@ -63,6 +63,22 @@ _BATCH_REQUIRED_KEYS = frozenset({"free_space_multiple"})
 _BATCH_FREE_SPACE_KEYS = frozenset({"free_space_check_paths", "min_free_bytes"})
 _BATCH_OPTIONAL_KEYS = _BATCH_FREE_SPACE_KEYS
 _FREE_SPACE_MULTIPLE_BOUNDS = (1, 100)
+# D-211: the scheduled run's retention and escalation policy. Every key is
+# required and none has a code default: the defaults live in vicmap.toml.
+_SCHEDULED_KEYS = frozenset(
+    {
+        "keep_superseded",
+        "report_retention_days",
+        "staging_retention_days",
+        "run_retention_days",
+        "standing_escalation_days",
+    }
+)
+_KEEP_SUPERSEDED_BOUNDS = (0, 100)
+# 3650 is prune_staging's own --older-than ceiling, so a staging value can
+# never produce an argv that prune_staging rejects.
+_RETENTION_DAYS_BOUNDS = (1, 3650)
+_STANDING_ESCALATION_DAYS_BOUNDS = (1, 365)
 # 1 byte to 1 PiB; the upper bound is a typo guard.
 _MIN_FREE_BYTES_BOUNDS = (1, 1024**5)
 # D-107: link_retention_days is bounded 1..90. The upper bound is a typo guard,
@@ -396,7 +412,8 @@ def load_config(path: Path) -> AcquisitionConfig:
     Three optional sections are tolerated here but never read by this
     function: ``inventory``, read only by ``load_inventory_config`` (D-99),
     ``operator_zips``, read only by ``load_operator_zip_config`` (D-152), and
-    ``batch``, read only by ``load_batch_config`` (D-165).
+    ``batch``, read only by ``load_batch_config`` (D-165). A fourth,
+    ``scheduled``, is read only by ``load_scheduled_config`` (D-211).
     """
 
     try:
@@ -725,6 +742,63 @@ def load_batch_config(path: Path) -> BatchConfig:
             ),
             min_free_bytes=_bounded_integer(
                 section["min_free_bytes"], *_MIN_FREE_BYTES_BOUNDS
+            ),
+        )
+    except AcquisitionFailure:
+        raise
+    except (
+        OSError,
+        UnicodeError,
+        tomllib.TOMLDecodeError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
+        raise AcquisitionFailure("config_invalid") from None
+
+
+@dataclass(frozen=True)
+class ScheduledConfig:
+    """D-211: the scheduled run's own settings, all five required."""
+
+    keep_superseded: int
+    report_retention_days: int
+    staging_retention_days: int
+    run_retention_days: int
+    standing_escalation_days: int
+
+
+def load_scheduled_config(path: Path) -> ScheduledConfig:
+    """Load the ``[scheduled]`` section ``run_scheduled.py`` reads (D-211).
+
+    Calls ``load_config`` first so the shared contract still applies. The
+    section is required here and its key set must equal the five D-211 keys
+    exactly: there are no optional keys and no code defaults, so the shipped
+    ``vicmap.toml`` is the one place a default lives. Every value is a
+    bounded integer. Every shape fault is ``config_invalid``.
+    """
+
+    load_config(path)
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        section = raw["scheduled"]
+        if not isinstance(section, dict) or set(section) != _SCHEDULED_KEYS:
+            raise AcquisitionFailure("config_invalid")
+        return ScheduledConfig(
+            keep_superseded=_bounded_integer(
+                section["keep_superseded"], *_KEEP_SUPERSEDED_BOUNDS
+            ),
+            report_retention_days=_bounded_integer(
+                section["report_retention_days"], *_RETENTION_DAYS_BOUNDS
+            ),
+            staging_retention_days=_bounded_integer(
+                section["staging_retention_days"], *_RETENTION_DAYS_BOUNDS
+            ),
+            run_retention_days=_bounded_integer(
+                section["run_retention_days"], *_RETENTION_DAYS_BOUNDS
+            ),
+            standing_escalation_days=_bounded_integer(
+                section["standing_escalation_days"], *_STANDING_ESCALATION_DAYS_BOUNDS
             ),
         )
     except AcquisitionFailure:

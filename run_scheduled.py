@@ -1,0 +1,70 @@
+"""The scheduled run: retention, batch, completion check, staging prune (RUN-01).
+
+``run_scheduled.py --config <path>``
+
+One invocation runs the four steps named in ``vicmap_acquire.scheduled.STEPS``
+in order -- ``retention``, ``batch``, ``completion``, ``staging_prune`` -- each
+as its own subprocess with the path given here passed on exactly as written
+(D-213), so the ten existing CLIs stay unchanged and keep their own contracts
+(D-195). Their output is echoed live. A failing step never stops the cycle:
+every later step still runs, and the cycle exits 1.
+
+``--config`` is required, with no default: a scheduler's unit file must name
+the file it runs, and a bare run in some other working directory must not
+silently pick up a different ``vicmap.toml``.
+
+Every invocation that gets past argument parsing writes ``last-run.json``
+beside the config file (schema version 1, atomically) and prints exactly one
+``run_finished`` line, the last on stdout. Output is closed-vocabulary only:
+no host, path, URL, sender, subject, message ID or secret is ever printed
+(D-208, D-209). The exit status is the outcome's: 0 for a completed cycle or a
+stand-down, 1 for a failure or a failed preflight (``vicmap_acquire.scheduled``
+documents the full contract).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+
+from vicmap_acquire import scheduled
+
+
+def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run the scheduled cycle: retention, batch, completion check, staging prune"
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        required=True,
+        help="Path to vicmap.toml; passed unchanged to every step.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+    clock: Callable[[], datetime] | None = None,
+    runner: scheduled.Runner | None = None,
+    steps: Sequence[scheduled.Step] | None = None,
+    script_dir: Path | None = None,
+) -> int:
+    args = _parse_args(argv)
+    return scheduled.run_cycle(
+        args.config,
+        environ=os.environ if environ is None else environ,
+        clock=(lambda: datetime.now(timezone.utc)) if clock is None else clock,
+        runner=scheduled.popen_runner if runner is None else runner,
+        steps=scheduled.STEPS if steps is None else steps,
+        script_dir=scheduled.SCRIPT_DIR if script_dir is None else script_dir,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
