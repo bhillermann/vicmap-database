@@ -1711,6 +1711,215 @@ class NoStandingTouchOnStandDownTest(_StandingCase):
                 self.assertUntouched(seed)
 
 
+# ------------------------------------------------------------- termination
+
+
+class _HookedProcess(_FakeProcess):
+    def __init__(self, run, on_wait=None) -> None:
+        super().__init__(run)
+        self.on_wait = on_wait
+        self.terminate_calls = 0
+
+    def terminate(self) -> None:
+        self.terminate_calls += 1
+
+    def wait(self) -> scheduled.StepRun:
+        if self.on_wait is not None:
+            self.on_wait()
+        return self._run
+
+
+class _HookedRunner(_FakeRunner):
+    """A fake runner with per-script hooks: ``on_start`` runs while the child
+    is being started (before the cycle holds it), ``on_wait`` while the cycle
+    waits for it. Hooks stand in for a SIGTERM arriving at that moment."""
+
+    def __init__(self, runs, *, on_start=None, on_wait=None) -> None:
+        super().__init__(runs)
+        self.on_start = {SCRIPTS[name]: hook for name, hook in (on_start or {}).items()}
+        self.on_wait = {SCRIPTS[name]: hook for name, hook in (on_wait or {}).items()}
+        self.processes: dict[str, _HookedProcess] = {}
+
+    def __call__(self, argv, env, stdout, stderr):
+        self.argv.append(list(argv))
+        script = Path(argv[1]).name
+        if script in self.on_start:
+            self.on_start[script]()
+        process = _HookedProcess(self.runs[script], self.on_wait.get(script))
+        self.processes[script] = process
+        return process
+
+
+class TerminationCycleTest(_StandingCase):
+    """D-203: a SIGTERM still leaves a truthful record (the handler itself is
+    tested in tests/test_run_scheduled.py; here the hooks call
+    ``control.request_stop()`` exactly as the handler does)."""
+
+    def killed_cycle(self, start, control, runner):
+        self.now = start - timedelta(seconds=1)
+        self._ticks = 0
+        stdout = io.StringIO()
+        code = scheduled.run_cycle(
+            self.config,
+            environ=FAKE_ENVIRON,
+            clock=self.clock,
+            runner=runner,
+            script_dir=Path("/scripts-never-run"),
+            stdout=stdout,
+            stderr=io.StringIO(),
+            control=control,
+        )
+        lines = stdout.getvalue().splitlines()
+        finished = [json.loads(line) for line in lines if '"event":"run_finished"' in line]
+        self.assertEqual(1, len(finished), finished)
+        self.assertEqual(finished[0], json.loads(lines[-1]))
+        return code, finished[0], self.last_run()
+
+    def seed(self) -> str:
+        """A healthy standing run: one clock, and a last_success to carry."""
+
+        self.cycle_at(self.T0, **sighting())
+        return self.last_run()["last_success"]
+
+    def test_a_stop_requested_before_the_first_step_runs_nothing(self):
+        last_success = self.seed()
+        control = scheduled.CycleControl()
+        control.request_stop()
+        runner = self.runner(**sighting())
+
+        code, finished, document = self.killed_cycle(
+            self.T0 + timedelta(days=20), control, runner
+        )
+
+        self.assertEqual(143, code)
+        self.assertEqual("killed", finished["outcome"])
+        self.assertEqual(143, finished["exit_code"])
+        self.assertEqual(["not_run"] * 4, [e["outcome"] for e in finished["steps"]])
+        self.assertEqual(["step_killed"], finished["failure_codes"])
+        self.assertEqual([], runner.argv)
+        self.assertEqual("killed", document["outcome"])
+        self.assertEqual(143, document["exit_code"])
+        self.assertEqual(last_success, document["last_success"])
+        self.assertEqual(["not_run"] * 4, [e["outcome"] for e in document["steps"]])
+        self.assertEqual(
+            {("awaiting_operator_zip", "EXP001"): _canonical(self.T0)}, self.clocks()
+        )
+
+    def test_a_stop_while_a_step_runs_kills_it_and_leaves_later_steps_not_run(self):
+        last_success = self.seed()
+        control = scheduled.CycleControl()
+        runner = _HookedRunner(
+            {**healthy_runs(), "batch": _run(-15)},
+            on_wait={"batch": control.request_stop},
+        )
+
+        code, finished, document = self.killed_cycle(
+            self.T0 + timedelta(days=20), control, runner
+        )
+
+        self.assertEqual(143, code)
+        self.assertEqual("killed", finished["outcome"])
+        self.assertEqual(
+            ["ok", "killed", "not_run", "not_run"],
+            [e["outcome"] for e in finished["steps"]],
+        )
+        self.assertIn("step_killed", finished["failure_codes"])
+        self.assertEqual(
+            ["prune_artifacts.py", "run_baseline.py"], runner.scripts
+        )
+        self.assertEqual(1, runner.processes["run_baseline.py"].terminate_calls)
+        self.assertEqual(0, runner.processes["prune_artifacts.py"].terminate_calls)
+        self.assertEqual(
+            ["ok", "killed", "not_run", "not_run"],
+            [e["outcome"] for e in document["steps"]],
+        )
+        self.assertEqual(last_success, document["last_success"])
+        # A killed observer observes nothing: the clock is carried unchanged.
+        self.assertEqual(
+            {("awaiting_operator_zip", "EXP001"): _canonical(self.T0)}, self.clocks()
+        )
+        self.assertIsNone(control.active)
+
+    def test_a_stop_while_the_child_is_being_started_still_terminates_it(self):
+        control = scheduled.CycleControl()
+        runner = _HookedRunner(
+            {**healthy_runs(), "completion": _run(-15)},
+            on_start={"completion": control.request_stop},
+        )
+
+        code, finished, _document = self.killed_cycle(self.T0, control, runner)
+
+        self.assertEqual(143, code)
+        self.assertEqual(
+            ["ok", "ok", "killed", "not_run"], [e["outcome"] for e in finished["steps"]]
+        )
+        self.assertEqual(1, runner.processes["check_baseline.py"].terminate_calls)
+
+    def test_a_stop_during_the_first_step_runs_no_later_step(self):
+        control = scheduled.CycleControl()
+        runner = _HookedRunner(
+            healthy_runs(), on_wait={"retention": control.request_stop}
+        )
+
+        code, finished, document = self.killed_cycle(self.T0, control, runner)
+
+        self.assertEqual(143, code)
+        self.assertEqual("killed", finished["outcome"])
+        self.assertEqual(["prune_artifacts.py"], runner.scripts)
+        self.assertEqual(
+            ["killed", "not_run", "not_run", "not_run"],
+            [e["outcome"] for e in finished["steps"]],
+        )
+
+    def test_a_killed_run_never_advances_last_success(self):
+        control = scheduled.CycleControl()
+        control.request_stop()
+
+        _code, _finished, document = self.killed_cycle(
+            self.T0, control, self.runner()
+        )
+
+        self.assertIsNone(document["last_success"])
+
+    def test_request_stop_marks_the_flag_and_never_raises(self):
+        class Exploding:
+            def terminate(self) -> None:
+                raise ProcessLookupError("gone")
+
+        control = scheduled.CycleControl()
+        self.assertFalse(control.terminated)
+        self.assertIsNone(control.active)
+        control.active = Exploding()
+
+        control.request_stop()
+        control.request_stop()
+
+        self.assertTrue(control.terminated)
+
+    def test_a_cycle_with_no_control_behaves_as_before(self):
+        code, finished, _document, _ = self.cycle_at(self.T0)
+
+        self.assertEqual(0, code)
+        self.assertEqual("completed", finished["outcome"])
+
+    def test_standing_conditions_a_killed_run_still_saw_are_recorded(self):
+        control = scheduled.CycleControl()
+        runner = _HookedRunner(
+            {**healthy_runs(), **sighting(), "completion": _run(-15)},
+            on_wait={"completion": control.request_stop},
+        )
+
+        code, finished, document = self.killed_cycle(self.T0, control, runner)
+
+        self.assertEqual(143, code)
+        # The batch finished with its closing event before the kill.
+        self.assertEqual(
+            {("awaiting_operator_zip", "EXP001"): _canonical(self.T0)}, self.clocks()
+        )
+        self.assertEqual(["awaiting_operator_zip"], finished["standing_codes"])
+        self.assertEqual("killed", document["outcome"])
+
+
 class LeakageCanaryTest(unittest.TestCase):
     """RUN-04 through the real runner: child text is echoed but never kept."""
 

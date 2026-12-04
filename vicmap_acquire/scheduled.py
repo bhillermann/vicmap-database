@@ -107,6 +107,16 @@ A step that died by a signal this process did not send (a negative return code,
 or 143) is a hard failure, ``step_killed``; only the ``terminated`` flag makes a
 step ``killed`` (research Pitfall 6).
 
+There is no per-step timeout (D-203): Phase 12's ``TimeoutStartSec`` is the only
+bound on a run. When systemd (or an operator) sends SIGTERM, :func:`terminate_on_sigterm`
+makes the handler set a flag and forward the signal to the step that is running;
+the cycle never raises out of the handler. That step is recorded ``killed``,
+every later step ``not_run``, ``standing.json`` and ``last-run.json`` are still
+written, exactly one ``run_finished`` line is still emitted with outcome
+``killed``, and the process exits 143. ``last_success`` does not advance. SIGINT
+is not handled like SIGTERM: D-203 names SIGTERM only, and a child shares a
+terminal's process group, so Ctrl-C reaches it directly.
+
 The cycle's entry runs in this order (D-200 to D-202): take
 ``<config root>/.scheduled.lock`` (held: stand down; unusable: fail); preflight
 (every config section loads, five secret env vars present, never a value read
@@ -133,7 +143,9 @@ publish module.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import signal
 import subprocess
 import sys
 import threading
@@ -368,7 +380,12 @@ class _PopenProcess:
         self._stderr = stderr_sink
 
     def terminate(self) -> None:
-        self._process.terminate()
+        # Only a still-running child is signalled; one that has just exited is
+        # not an error (a SIGTERM can land in that window).
+        try:
+            self._process.terminate()
+        except (ProcessLookupError, OSError):
+            pass
 
     def wait(self) -> StepRun:
         returncode = self._process.wait()
@@ -974,6 +991,65 @@ def advance_standing(
     )
 
 
+# ---------------------------------------------------------- termination
+
+
+class CycleControl:
+    """What a SIGTERM handler may touch: the stop flag and the running step.
+
+    ``terminated`` is set by :meth:`request_stop`; ``active`` is the step
+    process the cycle is waiting for (or ``None``); ``signalled`` records that
+    a stop reached the CURRENT step while it was active, which is what makes
+    that step ``killed`` (a stop that lands between steps leaves every finished
+    step as classified and only prevents later ones from starting).
+    """
+
+    def __init__(self) -> None:
+        self.terminated = False
+        self.active: StepProcess | None = None
+        self.signalled = False
+
+    def request_stop(self) -> None:
+        """Flag the cycle to stop and forward the signal to the running step.
+
+        Safe to call from a signal handler: it never raises.
+        """
+
+        self.terminated = True
+        active = self.active
+        if active is None:
+            return
+        self.signalled = True
+        try:
+            active.terminate()
+        except Exception:
+            pass
+
+
+@contextlib.contextmanager
+def terminate_on_sigterm(control: CycleControl):
+    """Install a SIGTERM handler that calls ``control.request_stop()`` and
+    restore the previous one on the way out (mirrors ``batch._sigterm_as_exit``,
+    but sets a flag and forwards instead of raising, so the cycle can still
+    write its state). Off the main thread no handler can be installed, and
+    none is."""
+
+    def handler(signum, frame) -> None:
+        control.request_stop()
+
+    try:
+        previous = signal.signal(signal.SIGTERM, handler)
+    except ValueError:
+        installed = False
+    else:
+        installed = True
+    try:
+        yield control
+    finally:
+        if installed:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
+
+
 # --------------------------------------------------------------- the cycle
 
 
@@ -986,6 +1062,7 @@ def _run_step(
     script_dir: Path,
     stdout: TextIO,
     stderr: TextIO,
+    control: CycleControl,
 ) -> StepResult:
     argv = [
         sys.executable,
@@ -994,15 +1071,29 @@ def _run_step(
         str(config_path),
         *step.args(cfg),
     ]
+    control.signalled = False
     try:
         process = runner(argv, dict(environ), stdout, stderr)
+        control.active = process
+        if control.terminated:
+            # The stop arrived while the child was being started, before the
+            # handler could see it: forward it now.
+            control.signalled = True
+            try:
+                process.terminate()
+            except Exception:
+                pass
         run = process.wait()
     except Exception:
         # A step that cannot even start is a failed step, never a stopped loop.
         return StepResult(
             step.name, "failed", (_INTERNAL_FAILURE,), (), (), (), frozenset(), None
         )
-    return classify_step(step.name, run)
+    finally:
+        control.active = None
+    # Read after ``active`` is cleared: a stop landing from here on belongs to
+    # no step, so a step that finished on its own keeps its classification.
+    return classify_step(step.name, run, terminated=control.signalled)
 
 
 def _step_entry(
@@ -1142,6 +1233,7 @@ class _CycleRecord:
     standing_invalid: bool = False
     state_write_failed: bool = False
     internal_failure: bool = False
+    terminated: bool = False
 
     def flags(self) -> dict[str, object]:
         return {
@@ -1149,6 +1241,7 @@ class _CycleRecord:
             "escalated": self.escalated,
             "state_write_failed": self.state_write_failed,
             "internal_failure": self.internal_failure,
+            "terminated": self.terminated,
         }
 
 
@@ -1189,9 +1282,10 @@ def _execute(
     stderr: TextIO,
     started_at: datetime,
     record: _CycleRecord,
+    control: CycleControl,
 ) -> CycleVerdict:
     """Preflight, the ``.batch.lock`` probe (D-200), the standing clocks, then
-    the steps."""
+    the steps. A stop request ends the loop: no later step is started."""
 
     try:
         checked = preflight(config_path, environ)
@@ -1214,10 +1308,20 @@ def _execute(
         previous = None
         record.standing_invalid = True
     for step in steps:
+        if control.terminated:
+            break
         record.results[step.name] = _run_step(
-            step, checked.scheduled, config_path, environ, runner, script_dir, stdout, stderr
+            step,
+            checked.scheduled,
+            config_path,
+            environ,
+            runner,
+            script_dir,
+            stdout,
+            stderr,
+            control,
         )
-    ordered = [record.results[step.name] for step in steps]
+    ordered = [record.results[step.name] for step in steps if step.name in record.results]
     if previous is not None:
         _advance_standing_files(
             config_root,
@@ -1227,6 +1331,11 @@ def _execute(
             escalation_days=checked.scheduled.standing_escalation_days,
             record=record,
         )
+    record.terminated = control.terminated
+    if not ordered:
+        # Stopped before the first step: nothing ran, so there is no step
+        # result to aggregate. (Only a stop gets here; STEPS is never empty.)
+        return CycleVerdict("killed", 143, False, ("step_killed",), ())
     return aggregate(ordered, **record.flags())
 
 
@@ -1240,9 +1349,16 @@ def run_cycle(
     script_dir: Path = SCRIPT_DIR,
     stdout: TextIO | None = None,
     stderr: TextIO | None = None,
+    control: CycleControl | None = None,
 ) -> int:
-    """Run one scheduled cycle and return the process exit code."""
+    """Run one scheduled cycle and return the process exit code.
 
+    ``control`` lets the caller (``run_scheduled.main``, inside
+    :func:`terminate_on_sigterm`) stop the cycle: see the module docstring
+    for what a stop leaves behind.
+    """
+
+    control = CycleControl() if control is None else control
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
     started_at = clock()
@@ -1283,6 +1399,7 @@ def run_cycle(
                     err,
                     started_at,
                     record,
+                    control,
                 )
             except Exception:
                 verdict = CycleVerdict("failed", 1, False, (_INTERNAL_FAILURE,), ())
@@ -1384,9 +1501,10 @@ def _with_state_write_failed(
 ) -> CycleVerdict:
     if ran:
         return aggregate(ran, **{**record.flags(), "state_write_failed": True})
+    killed = verdict.outcome == "killed"
     return CycleVerdict(
-        "failed",
-        1,
+        "killed" if killed else "failed",
+        143 if killed else 1,
         False,
         tuple(sorted({*verdict.failure_codes, "state_write_failed"})),
         verdict.failed_order_ids,

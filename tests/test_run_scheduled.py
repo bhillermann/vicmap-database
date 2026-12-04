@@ -23,6 +23,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
@@ -217,7 +218,7 @@ class _CycleCase(unittest.TestCase):
         _write_stub(self.stub_dir, "check_baseline.py", stdout=_completion_lines())
         _write_stub(self.stub_dir, "prune_staging.py", stdout=_staging_prune_lines())
 
-    def run_main(self, config: Path | None = None, environ=None):
+    def run_main(self, config: Path | None = None, environ=None, runner=None):
         """Run ``run_scheduled.main`` and return (exit code, stdout, stderr)."""
 
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -226,6 +227,7 @@ class _CycleCase(unittest.TestCase):
                 ["--config", str(config or self.config)],
                 environ=FAKE_ENVIRON if environ is None else environ,
                 clock=self.clock,
+                runner=runner,
                 script_dir=self.stub_dir,
             )
         return code, stdout.getvalue(), stderr.getvalue()
@@ -1275,6 +1277,384 @@ class EnvNamesPinTest(unittest.TestCase):
             self.assertNotRegex(source, rf"(?m)^\s*(from|import)\s+vicmap_acquire(\.|\s+import\s+.*\b){module}\b")
         for token in ("psycopg", "sqlalchemy", "asyncpg", "pg8000"):
             self.assertNotIn(token, source)
+
+
+# ------------------------------------------------------- Task 3: SIGTERM
+
+SIGTERM_BOUND_SECONDS = 30.0
+POLL_INTERVAL_SECONDS = 0.02
+
+# A retention stand-in that reports its pid and then sleeps far longer than any
+# test waits, so only a forwarded SIGTERM ends it in time.
+_SLEEPER_STUB = """\
+import json, os, sys, time
+_here = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(_here, {log!r}), "a", encoding="utf-8") as handle:
+    handle.write(json.dumps({{"script": os.path.basename(__file__), "argv": sys.argv[1:]}}) + "\\n")
+with open(os.path.join(_here, "sleeper.pid.tmp"), "w", encoding="utf-8") as handle:
+    handle.write(str(os.getpid()))
+os.replace(os.path.join(_here, "sleeper.pid.tmp"), os.path.join(_here, "sleeper.pid"))
+time.sleep(60)
+sys.exit(0)
+"""
+
+
+def _wait_for(predicate, *, what: str, bound: float = SIGTERM_BOUND_SECONDS):
+    """Poll ``predicate`` until it returns something truthy, within a bound."""
+
+    deadline = time.monotonic() + bound
+    while time.monotonic() < deadline:
+        found = predicate()
+        if found:
+            return found
+        time.sleep(POLL_INTERVAL_SECONDS)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+def _read_pid(path: Path) -> int | None:
+    try:
+        text = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    return int(text) if text.isdigit() else None
+
+
+def _process_is_gone(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        return False
+    return False
+
+
+def _kill_quietly(pid: int | None) -> None:
+    if pid is None:
+        return
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _canned(lines: list[str], returncode: int = 0) -> scheduled.StepRun:
+    events = tuple(
+        event
+        for event in (scheduled.parse_event_line(line + "\n", stream="stdout") for line in lines)
+        if event is not None
+    )
+    return scheduled.StepRun(returncode, events, (), False)
+
+
+class _SigtermCase(_CycleCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.pid_file = self.stub_dir / "sleeper.pid"
+        self.addCleanup(lambda: _kill_quietly(_read_pid(self.pid_file)))
+        # Stands in for whatever handler was installed before the cycle. A
+        # SIGTERM that reaches it was NOT intercepted by the cycle: record it
+        # and end the sleeper rather than let the signal kill the test run.
+        self.previous_calls: list[int] = []
+
+        def previous(signum, frame):
+            self.previous_calls.append(signum)
+            _kill_quietly(_read_pid(self.pid_file))
+
+        self.previous_handler = previous
+        original = signal.signal(signal.SIGTERM, previous)
+        self.addCleanup(signal.signal, signal.SIGTERM, original)
+
+    def write_sleeper(self) -> None:
+        (self.stub_dir / "prune_artifacts.py").write_text(
+            _SLEEPER_STUB.format(log=ARGV_LOG), encoding="utf-8"
+        )
+
+    def seed_success(self) -> str:
+        """One healthy run, so a later killed run has a last_success to carry."""
+
+        self.healthy_stubs()
+        code, _stdout, _stderr = self.run_main()
+        self.assertEqual(0, code)
+        value = self.last_run()["last_success"]
+        self.assertIsNotNone(value)
+        (self.stub_dir / ARGV_LOG).unlink()
+        return value
+
+    def assertGone(self, pid: int) -> None:
+        _wait_for(lambda: _process_is_gone(pid), what=f"process {pid} to be gone")
+        self.assertTrue(_process_is_gone(pid))
+
+
+class InProcessSigtermTest(_SigtermCase):
+    def test_a_sigterm_during_retention_is_forwarded_and_still_leaves_the_record(self):
+        last_success = self.seed_success()
+        self.write_sleeper()
+        main_thread = threading.get_ident()
+        sent = threading.Event()
+
+        sent_at: list[float] = []
+
+        def deliver() -> None:
+            _wait_for(lambda: _read_pid(self.pid_file), what="the sleeper's pid file")
+            sent.set()
+            sent_at.append(time.monotonic())
+            signal.pthread_kill(main_thread, signal.SIGTERM)
+
+        sender = threading.Thread(target=deliver, daemon=True)
+        sender.start()
+
+        code, stdout, _stderr = self.run_main()
+        returned_at = time.monotonic()
+        sender.join(timeout=SIGTERM_BOUND_SECONDS)
+
+        self.assertTrue(sent.is_set())
+        # The sleeper sleeps 60 seconds: returning within the bound proves the
+        # signal was forwarded to it rather than waited out.
+        self.assertLess(returned_at - sent_at[0], SIGTERM_BOUND_SECONDS)
+        self.assertEqual([], self.previous_calls, "the cycle did not intercept SIGTERM")
+        self.assertEqual(143, code)
+        finished = self.run_finished(stdout)
+        self.assertEqual("killed", finished["outcome"])
+        self.assertEqual(143, finished["exit_code"])
+        self.assertEqual(
+            ["killed", "not_run", "not_run", "not_run"],
+            [entry["outcome"] for entry in finished["steps"]],
+        )
+        self.assertIn("step_killed", finished["failure_codes"])
+        self.assertEqual(["prune_artifacts.py"], [e["script"] for e in self.argv_log()])
+        document = self.last_run()
+        self.assertEqual("killed", document["outcome"])
+        self.assertEqual(143, document["exit_code"])
+        self.assertEqual(last_success, document["last_success"])
+        self.assertEqual(
+            ["killed", "not_run", "not_run", "not_run"],
+            [entry["outcome"] for entry in document["steps"]],
+        )
+        # standing.json is written too (an empty clock set here).
+        self.assertEqual(
+            {"schema_version": 1, "conditions": []},
+            json.loads((self.root / "standing.json").read_text(encoding="utf-8")),
+        )
+        self.assertGone(_read_pid(self.pid_file))
+        # The previous handler is back in place.
+        self.assertIs(self.previous_handler, signal.getsignal(signal.SIGTERM))
+
+    def test_the_previous_handler_is_restored_after_a_normal_run_too(self):
+        self.healthy_stubs()
+
+        code, _stdout, _stderr = self.run_main()
+
+        self.assertEqual(0, code)
+        self.assertIs(self.previous_handler, signal.getsignal(signal.SIGTERM))
+
+    def test_the_handler_is_the_orchestrators_while_a_step_runs(self):
+        self.healthy_stubs()
+        seen: list[object] = []
+
+        class _Spy:
+            def __init__(self, inner) -> None:
+                self.inner = inner
+
+            def __call__(self, argv, env, stdout, stderr):
+                seen.append(signal.getsignal(signal.SIGTERM))
+                return self.inner(argv, env, stdout, stderr)
+
+        code, _stdout, _stderr = self.run_main(runner=_Spy(scheduled.popen_runner))
+
+        self.assertEqual(0, code)
+        self.assertEqual(4, len(seen))
+        for handler in seen:
+            self.assertTrue(callable(handler))
+            self.assertIsNot(self.previous_handler, handler)
+
+
+class FakeRunnerSigtermTest(_SigtermCase):
+    """SIGTERM delivered while the batch's ``wait()`` is in progress."""
+
+    class _Process:
+        def __init__(self, run, on_wait=None) -> None:
+            self.run = run
+            self.on_wait = on_wait
+            self.terminated = False
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+        def wait(self):
+            if self.on_wait is not None:
+                self.on_wait()
+            return self.run
+
+    def runner(self):
+        processes: dict[str, FakeRunnerSigtermTest._Process] = {}
+        canned = {
+            "prune_artifacts.py": _canned(_retention_lines()),
+            "check_baseline.py": _canned(_completion_lines()),
+            "prune_staging.py": _canned(_staging_prune_lines()),
+        }
+
+        def run(argv, env, stdout, stderr):
+            script = Path(argv[1]).name
+            if script == "run_baseline.py":
+                process = self._Process(
+                    scheduled.StepRun(-signal.SIGTERM, (), (), False),
+                    on_wait=lambda: signal.raise_signal(signal.SIGTERM),
+                )
+            else:
+                process = self._Process(canned[script])
+            processes[script] = process
+            return process
+
+        run.processes = processes  # type: ignore[attr-defined]
+        return run
+
+    def test_a_sigterm_during_the_batch_wait_kills_the_batch_and_skips_the_rest(self):
+        runner = self.runner()
+
+        code, stdout, _stderr = self.run_main(runner=runner)
+
+        self.assertEqual([], self.previous_calls)
+        self.assertEqual(143, code)
+        finished = self.run_finished(stdout)
+        self.assertEqual("killed", finished["outcome"])
+        self.assertEqual(
+            ["ok", "killed", "not_run", "not_run"],
+            [entry["outcome"] for entry in finished["steps"]],
+        )
+        self.assertEqual(["prune_artifacts.py", "run_baseline.py"], list(runner.processes))
+        self.assertTrue(runner.processes["run_baseline.py"].terminated)
+        self.assertFalse(runner.processes["prune_artifacts.py"].terminated)
+        document = self.last_run()
+        self.assertEqual("killed", document["outcome"])
+        self.assertEqual(
+            ["ok", "killed", "not_run", "not_run"],
+            [entry["outcome"] for entry in document["steps"]],
+        )
+        self.assertIsNone(document["last_success"])
+        self.assertIs(self.previous_handler, signal.getsignal(signal.SIGTERM))
+
+
+_DRIVER = """\
+import sys
+from pathlib import Path
+import run_scheduled
+sys.exit(run_scheduled.main(["--config", sys.argv[1]], script_dir=Path(sys.argv[2])))
+"""
+
+
+class RealDriverSigtermTest(_CycleCase):
+    """A real ``run_scheduled.main`` process, killed the way systemd would."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.pid_file = self.stub_dir / "sleeper.pid"
+        self.addCleanup(lambda: _kill_quietly(_read_pid(self.pid_file)))
+        home = Path(self.root.parent) / "home"
+        home.mkdir()
+        # Built from scratch: never a copy of os.environ, so no live credential
+        # can reach the driver or the stubs it starts.
+        self.env = {
+            "PYTHONPATH": str(REPO_ROOT),
+            "HOME": str(home),
+            **{name: f"fake-{name.lower()}-7f3a9c" for name in scheduled.REQUIRED_SECRET_ENV_VARS},
+        }
+
+    def test_a_sigterm_to_the_driver_stops_its_step_and_records_killed(self):
+        self.healthy_stubs()
+        (self.stub_dir / "prune_artifacts.py").write_text(
+            _SLEEPER_STUB.format(log=ARGV_LOG), encoding="utf-8"
+        )
+        driver = subprocess.Popen(
+            [sys.executable, "-c", _DRIVER, str(self.config), str(self.stub_dir)],
+            env=self.env,
+            cwd=str(self.root.parent),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(lambda: driver.poll() is None and driver.kill())
+        try:
+            pid = _wait_for(lambda: _read_pid(self.pid_file), what="the stub's pid file")
+            started = time.monotonic()
+            driver.send_signal(signal.SIGTERM)
+            stdout, stderr = driver.communicate(timeout=SIGTERM_BOUND_SECONDS)
+        finally:
+            if driver.poll() is None:
+                driver.kill()
+                driver.communicate()
+
+        self.assertLess(time.monotonic() - started, SIGTERM_BOUND_SECONDS)
+        self.assertEqual(143, driver.returncode, stderr)
+        lines = stdout.splitlines()
+        finished = [json.loads(line) for line in lines if '"event":"run_finished"' in line]
+        self.assertEqual(1, len(finished), stdout)
+        self.assertEqual(finished[0], json.loads(lines[-1]))
+        self.assertEqual("killed", finished[0]["outcome"])
+        self.assertEqual(143, finished[0]["exit_code"])
+        document = self.last_run()
+        self.assertEqual("killed", document["outcome"])
+        self.assertEqual(143, document["exit_code"])
+        self.assertEqual(
+            ["killed", "not_run", "not_run", "not_run"],
+            [entry["outcome"] for entry in document["steps"]],
+        )
+        self.assertEqual(["prune_artifacts.py"], [e["script"] for e in self.argv_log()])
+        self.assertGone(pid)
+
+    def assertGone(self, pid: int) -> None:
+        _wait_for(lambda: _process_is_gone(pid), what=f"process {pid} to be gone")
+        self.assertTrue(_process_is_gone(pid))
+
+
+class OffMainThreadTest(_CycleCase):
+    def test_no_handler_is_installed_off_the_main_thread(self):
+        before = signal.getsignal(signal.SIGTERM)
+        outcome: dict[str, object] = {}
+
+        def work() -> None:
+            try:
+                control = scheduled.CycleControl()
+                with scheduled.terminate_on_sigterm(control):
+                    outcome["inside"] = signal.getsignal(signal.SIGTERM)
+                outcome["ok"] = True
+            except BaseException as error:  # pragma: no cover - the failure being tested
+                outcome["error"] = error
+
+        worker = threading.Thread(target=work)
+        worker.start()
+        worker.join(timeout=SIGTERM_BOUND_SECONDS)
+
+        self.assertNotIn("error", outcome)
+        self.assertTrue(outcome.get("ok"))
+        self.assertIs(before, outcome["inside"])
+        self.assertIs(before, signal.getsignal(signal.SIGTERM))
+
+    def test_a_whole_cycle_runs_off_the_main_thread(self):
+        self.healthy_stubs()
+        results: dict[str, object] = {}
+
+        def work() -> None:
+            stdout = io.StringIO()
+            try:
+                results["code"] = scheduled.run_cycle(
+                    self.config,
+                    environ=FAKE_ENVIRON,
+                    clock=self.clock,
+                    script_dir=self.stub_dir,
+                    stdout=stdout,
+                    stderr=io.StringIO(),
+                    control=scheduled.CycleControl(),
+                )
+            except BaseException as error:  # pragma: no cover
+                results["error"] = error
+
+        worker = threading.Thread(target=work)
+        worker.start()
+        worker.join(timeout=SIGTERM_BOUND_SECONDS)
+
+        self.assertNotIn("error", results)
+        self.assertEqual(0, results["code"])
 
 
 if __name__ == "__main__":

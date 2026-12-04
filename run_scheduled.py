@@ -20,6 +20,13 @@ no host, path, URL, sender, subject, message ID or secret is ever printed
 (D-208, D-209). The exit status is the outcome's: 0 for a completed cycle or a
 stand-down, 1 for a failure or a failed preflight (``vicmap_acquire.scheduled``
 documents the full contract).
+
+There is no per-step timeout (D-203): the scheduler's ``TimeoutStartSec`` (Phase
+12) is the only bound on a run. SIGTERM is forwarded to the step that is running
+and the cycle still writes ``standing.json`` and ``last-run.json`` and prints its
+one ``run_finished`` line, with outcome ``killed``, before exiting 143; later
+steps are recorded ``not_run`` and ``last_success`` does not advance. SIGINT is
+not handled specially.
 """
 
 from __future__ import annotations
@@ -56,14 +63,17 @@ def main(
     script_dir: Path | None = None,
 ) -> int:
     args = _parse_args(argv)
-    return scheduled.run_cycle(
-        args.config,
-        environ=os.environ if environ is None else environ,
-        clock=(lambda: datetime.now(timezone.utc)) if clock is None else clock,
-        runner=scheduled.popen_runner if runner is None else runner,
-        steps=scheduled.STEPS if steps is None else steps,
-        script_dir=scheduled.SCRIPT_DIR if script_dir is None else script_dir,
-    )
+    control = scheduled.CycleControl()
+    with scheduled.terminate_on_sigterm(control):
+        return scheduled.run_cycle(
+            args.config,
+            environ=os.environ if environ is None else environ,
+            clock=(lambda: datetime.now(timezone.utc)) if clock is None else clock,
+            runner=scheduled.popen_runner if runner is None else runner,
+            steps=scheduled.STEPS if steps is None else steps,
+            script_dir=scheduled.SCRIPT_DIR if script_dir is None else script_dir,
+            control=control,
+        )
 
 
 if __name__ == "__main__":
