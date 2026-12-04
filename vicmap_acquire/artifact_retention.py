@@ -48,15 +48,21 @@ REPORT_NAME = re.compile(r"[0-9]{8}T[0-9]{12}Z")
 REPORT_NAME_SHAPE = re.compile(r"[0-9]{8}T")
 ORDER_ID = re.compile(r"[A-Za-z0-9]+")
 PROVENANCE_SUFFIX = ".provenance.json"
+RUN_TS = re.compile(r"[0-9]{8}T[0-9]{6}Z")
+TEMP_PREFIX = ".tmp-"
+PROOF_NAMES = frozenset({"manifest.json", "manifest.json.sha256", "summary.json"})
 
 KIND_SUPERSEDED = "superseded"
 KIND_REPORT = "report"
+KIND_RUN = "run"
+KIND_TEMP = "temp"
 
 WOULD_DELETE = "would_delete"
 DELETED = "deleted"
 KEPT_WITHIN_KEEP = "kept_within_keep"
 KEPT_TOO_RECENT = "kept_too_recent"
 KEPT_CHANGED = "kept_changed"
+KEPT_LATEST_PROOF = "kept_latest_proof"
 ANOMALY = "anomaly"
 
 _ZIP_PREFIX = "Order_"
@@ -438,3 +444,18 @@ def delete_report_directory(report_root: Path, item: RetentionItem) -> bool:
     except OSError:
         raise RetentionDeleteFailed() from None
     return True
+
+
+# -- run directories (RET-04) ------------------------------------------------
+
+
+def parse_run_timestamp(name: str) -> datetime | None:
+    raise NotImplementedError
+
+
+def plan_runs(run_root: Path, *, now: datetime, older_than_days: int) -> tuple[RetentionItem, ...]:
+    raise NotImplementedError
+
+
+def delete_run_directory(run_root: Path, item: RetentionItem) -> bool:
+    raise NotImplementedError

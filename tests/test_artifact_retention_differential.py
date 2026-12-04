@@ -1,4 +1,4 @@
-"""Differential test: retention eligibility vs an independent oracle (RET-01, RET-02).
+"""Differential test: retention eligibility vs an independent oracle (RET-01, RET-02, RET-04).
 
 CRITICAL PROPERTY OF THIS FILE (state it here so a future refactor does not
 casually undo it): the oracle below (every ``_oracle_*`` function) MUST stay
@@ -21,13 +21,31 @@ disk the code under test reads:
   digits and ``T`` without being a report name, is an anomaly. Every other
   name is ignored.
 
+* RET-04 / D-214 / D-216: ``runs/`` holds order IDs at the top level and run
+  timestamps at the second level, ``runs/<ORDER>/<run_ts>/``. A plain file at
+  the top level is ignored (``.batch.lock``); a directory whose name is not
+  letters and digits, a symlink, or anything else that is not a real
+  directory is an anomaly, and an order directory is descended only when it is
+  a real directory. Inside it a real directory named ``<run_ts>`` (a real
+  date, fourteen digits, ``T``, ``Z``) is a run and a real directory named
+  ``.tmp-<run_ts>`` is a temp leftover; every other entry is an anomaly.
+  A run or temp directory is deleted only when strictly more than ``days``
+  days old; exactly that old, newer and future-dated ones are kept. The
+  operator-selected proof rule (option-keep-latest-proof): among an order's
+  run directories that hold only proof files (``manifest.json``,
+  ``manifest.json.sha256``, ``summary.json`` and ``db_load_*.stderr``, each a
+  regular file, and at least one of them), the newest by timestamp is kept
+  whatever its age; the older ones and every other old run and temp
+  directory are deleted. Temp directories and anomalies are never the latest
+  proof.
+
 The oracle slices digits and builds ``datetime(year, month, ...)`` itself
 instead of using ``strptime`` or the module's regexes, compares contents as
 sets, sorts integer tuples and measures age in integer microseconds from
 ``date.toordinal``. It never imports ``report_directory_name``.
 
-If this file ever imports anything but ``plan_superseded``, ``plan_reports``
-and ``parse_report_timestamp`` from ``artifact_retention`` -- even for
+If this file ever imports anything but ``plan_superseded``, ``plan_reports``,
+``plan_runs``, ``parse_report_timestamp`` and ``parse_run_timestamp`` from ``artifact_retention`` -- even for
 deduplication -- it proves nothing anymore. ``ImportIndependenceTest``
 enforces it via ``ast`` inspection of this module's own source.
 
@@ -58,7 +76,9 @@ from pathlib import Path
 
 from vicmap_acquire.artifact_retention import (
     parse_report_timestamp,
+    parse_run_timestamp,
     plan_reports,
+    plan_runs,
     plan_superseded,
 )
 
@@ -83,14 +103,26 @@ _BAD_ORDERS = ("A-B", "a b", "A.B", "")
 # ---------------------------------------------------------------------------
 
 
+_RUN_NOW = datetime(2026, 12, 4, 3, 0, 0, tzinfo=UTC)
+
+
 class Case:
-    def __init__(self, keep, days, now, superseded, reports, label=""):
+    """``runs`` is ((top name, kind, children), ...) where ``children`` are
+    ((name, kind, members), ...) for a top-level ``dir`` and are ignored for
+    every other kind."""
+
+    def __init__(
+        self, keep, days, now, superseded, reports, label="", runs=(), run_days=14, run_now=_RUN_NOW
+    ):
         self.keep = keep
         self.days = days
         self.now = now
         self.superseded = superseded
         self.reports = reports
         self.label = label
+        self.runs = runs
+        self.run_days = run_days
+        self.run_now = run_now
 
 
 def _stamp_text(moment):
@@ -222,6 +254,98 @@ def _oracle_reports(case):
     return verdicts
 
 
+_ORACLE_PROOF = ("manifest.json", "manifest.json.sha256", "summary.json")
+
+
+def _oracle_run_stamp(text):
+    """The (y, mo, d, h, mi, s, 0) tuple of a run-name text, or None."""
+
+    if not isinstance(text, str) or len(text) != 16:
+        return None
+    if text[8] != "T" or text[15] != "Z":
+        return None
+    for character in text[:8] + text[9:15]:
+        if character not in _DIGITS:
+            return None
+    parts = (
+        int(text[0:4]),
+        int(text[4:6]),
+        int(text[6:8]),
+        int(text[9:11]),
+        int(text[11:13]),
+        int(text[13:15]),
+        0,
+    )
+    try:
+        datetime(*parts)
+    except ValueError:
+        return None
+    return parts
+
+
+def _oracle_is_order(name):
+    return len(name) > 0 and all(character in _ALNUM for character in name)
+
+
+def _oracle_proof_only(members):
+    """True when the members are one or more regular files, all proof files."""
+
+    if len(members) == 0:
+        return False
+    for member_name, member_kind, _size in members:
+        if member_kind != "reg":
+            return False
+        if member_name in _ORACLE_PROOF:
+            continue
+        if len(member_name) >= 15 and member_name[:8] == "db_load_" and member_name[-7:] == ".stderr":
+            continue
+        return False
+    return True
+
+
+def _oracle_runs(case):
+    """(order or None, name) -> (verdict, what, stamp-tuple); ignored absent.
+
+    verdict: delete | keep | latest_proof | anomaly. ``what`` is run or temp
+    (None for an anomaly)."""
+
+    verdicts = {}
+    now = case.run_now
+    now_micros = _oracle_micros(
+        (now.year, now.month, now.day, now.hour, now.minute, now.second, now.microsecond)
+    )
+    limit = case.run_days * 86_400 * 1_000_000
+    for top, top_kind, children in case.runs:
+        if top_kind == "file":
+            continue
+        if top_kind != "dir" or not _oracle_is_order(top):
+            verdicts[(None, top)] = ("anomaly", None, None)
+            continue
+        found = []
+        for name, kind, members in children:
+            stamp = _oracle_run_stamp(name)
+            what = "run"
+            if stamp is None and name[:5] == ".tmp-":
+                stamp = _oracle_run_stamp(name[5:])
+                what = "temp"
+            if kind != "dir" or stamp is None:
+                verdicts[(top, name)] = ("anomaly", None, None)
+                continue
+            proof = what == "run" and _oracle_proof_only(members)
+            found.append((stamp, name, what, proof))
+        proofs = [stamp for stamp, _name, _what, proof in found if proof]
+        latest = max(proofs) if proofs else None
+        for stamp, name, what, proof in found:
+            if proof and stamp == latest:
+                verdict = "latest_proof"
+            elif now_micros - _oracle_micros(stamp) > limit:
+                verdict = "delete"
+            else:
+                verdict = "keep"
+            verdicts[(top, name)] = (verdict, what, stamp)
+    return verdicts
+
+
 # ---------------------------------------------------------------------------
 # Materialising a description on disk (for the code under test to read).
 # ---------------------------------------------------------------------------
@@ -258,8 +382,13 @@ def _build(case, root):
     artifacts = root / "artifacts"
     reports = root / "reports"
     outside = root / "outside"
-    for directory in (artifacts, reports, outside, outside / "linkdir", outside / "reportdir"):
+    runs = root / "runs"
+    for directory in (artifacts, reports, runs, outside, outside / "linkdir", outside / "reportdir"):
         directory.mkdir()
+    (outside / "orderlink").mkdir()
+    (outside / "orderlink" / "20261101T010203Z").mkdir()
+    _write(outside / "orderlink" / "20261101T010203Z" / "stage.bin", 6)
+    _write(runs / ".batch.lock", 0)
     _write(outside / "precious.txt", 4)
     for member_name, _kind, size in _pair("Q1"):
         _write(outside / "linkdir" / member_name, size)
@@ -274,7 +403,15 @@ def _build(case, root):
         _materialise(artifacts, name, kind, members, outside, nowhere, outside / "linkdir")
     for name, kind, members in case.reports:
         _materialise(reports, name, kind, members, outside, nowhere, outside / "reportdir")
-    return artifacts, reports
+    for name, kind, children in case.runs:
+        if kind == "dir":
+            order = runs / name
+            order.mkdir()
+            for child_name, child_kind, members in children:
+                _materialise(order, child_name, child_kind, members, outside, nowhere, outside / "linkdir")
+        else:
+            _materialise(runs, name, kind, (), outside, nowhere, outside / "orderlink")
+    return artifacts, reports, runs
 
 
 # ---------------------------------------------------------------------------
@@ -440,10 +577,141 @@ def _report_entries(rng, now, days):
     return result
 
 
-def _random_case(rng, index):
+def _run_text(moment):
+    return "%04d%02d%02dT%02d%02d%02dZ" % (
+        moment.year,
+        moment.month,
+        moment.day,
+        moment.hour,
+        moment.minute,
+        moment.second,
+    )
+
+
+def _members(*names, size=3):
+    return tuple((name, "reg", size) for name in names)
+
+
+_PROOF_SETS = (
+    _members("manifest.json", "manifest.json.sha256", "summary.json"),
+    _members("manifest.json", "manifest.json.sha256", "summary.json", "db_load_vmadd_address.stderr"),
+    _members("summary.json"),
+    _members("db_load_.stderr"),
+    _members("manifest.json", "db_load_a.stderr", "db_load_b.stderr"),
+)
+_LEFTOVER_SETS = (
+    (),
+    _members("summary.json", "notes.txt"),
+    _members("manifest.json", "manifest.json.bak"),
+    _members("manifest.json", "db_load_x"),
+    _members("manifest.json", "x.stderr"),
+    _members("Manifest.json"),
+    _members("summary.json") + (("stage", "dir", 0),),
+    (("manifest.json", "reg", 3), ("summary.json", "link", 0)),
+    (("manifest.json", "dir", 0),),
+    (("manifest.json", "link", 0), ("summary.json", "reg", 3)),
+    _members("db_load_x.stderr.bak"),
+    _members("summary.json", "stage.bin", size=500),
+)
+_MALFORMED_RUN_NAMES = (
+    "2026112T035401Z",
+    "20261123T0354Z",
+    "20261340T000000Z",
+    "20260230T000000Z",
+    "20261123T240000Z",
+    "20261123T046000Z",
+    "20261123T035460Z",
+    "00000101T000000Z",
+    "20261123T035401z",
+    "20261123T035401Z ",
+    "20261123T035401Z\n",
+    " 20261123T035401Z",
+    "20261123t035401Z",
+    "２０２６1123T035401Z",
+    "20261123T035401",
+    "20261123T035401ZZ",
+    "20261123T041025612568Z",
+    "20261123T035401Z.bak",
+    "scratch",
+    "notes.txt",
+    "latest",
+    ".tmp-",
+    ".tmp-2026112T035401Z",
+    ".tmp-20261340T000000Z",
+    ".tmp-20261123T035401z",
+    ".tmp-scratch",
+    ".TMP-20261123T035401Z",
+    "tmp-20261123T035401Z",
+    ".tmp-.tmp-20261123T035401Z",
+    ".tmp-20261123T041025612568Z",
+)
+_BAD_TOPS = ("not-an-order!", "A-B", "a b", ".hidden", "A.B", "order\n", "２０２６", "A_B")
+_EXTRA_ORDERS = ("ZZZ1", "Y1Y1")
+_RUN_NOW_MICROS = (0, 0, 1, 999_999, 500_000)
+
+
+def _run_moment(rng, base, days):
+    """A whole-second moment: near the boundary, old, recent, future or random."""
+
+    floor = base - timedelta(days=days)
+    choice = rng.randint(0, 5)
+    if choice == 0:
+        return floor + timedelta(seconds=rng.choice((-1, 0, 1)))
+    if choice == 1:
+        return floor - timedelta(days=rng.randint(1, 300), seconds=rng.randint(0, 86_399))
+    if choice == 2:
+        return base - timedelta(seconds=rng.randint(0, days * 86_400 - 1))
+    if choice == 3:
+        return base + timedelta(seconds=rng.randint(1, 400 * 86_400))
+    if choice == 4:
+        return floor + timedelta(seconds=rng.randint(-5, 5))
+    return _random_stamp(rng).replace(microsecond=0)
+
+
+def _run_children(rng, base, days):
+    entries = {}
+    for _ in range(rng.randint(0, 6)):
+        name = _run_text(_run_moment(rng, base, days))
+        kind = rng.choice(("dir",) * 8 + ("link_dir", "file", "link_file", "link_dangling"))
+        members = rng.choice(_PROOF_SETS + _LEFTOVER_SETS) if kind == "dir" else ()
+        entries[name] = (name, kind, members)
+    for _ in range(rng.randint(0, 2)):
+        name = ".tmp-" + _run_text(_run_moment(rng, base, days))
+        kind = rng.choice(("dir",) * 6 + ("link_dir", "file", "link_dangling"))
+        members = rng.choice(_PROOF_SETS + _LEFTOVER_SETS + (_members("x.bin"),)) if kind == "dir" else ()
+        entries[name] = (name, kind, members)
+    for _ in range(rng.randint(0, 3)):
+        name = rng.choice(_MALFORMED_RUN_NAMES)
+        kind = rng.choice(("dir", "dir", "file", "link_dir"))
+        entries[name] = (name, kind, rng.choice(_LEFTOVER_SETS) if kind == "dir" else ())
+    result = list(entries.values())
+    rng.shuffle(result)
+    return tuple(result)
+
+
+def _run_entries(rng, base, days):
+    tops = {}
+    for order in rng.sample(_ORDERS, rng.randint(0, 3)):
+        tops[order] = (order, "dir", _run_children(rng, base, days))
+    for _ in range(rng.randint(0, 2)):
+        name = rng.choice(_BAD_TOPS)
+        kind = rng.choice(("dir", "dir", "link_dir", "file", "link_file", "link_dangling"))
+        tops[name] = (name, kind, _run_children(rng, base, days) if kind == "dir" else ())
+    for _ in range(rng.randint(0, 2)):
+        name = rng.choice(_EXTRA_ORDERS)
+        kind = rng.choice(("link_dir", "file", "link_file", "link_dangling", "dir"))
+        tops[name] = (name, kind, _run_children(rng, base, days) if kind == "dir" else ())
+    result = list(tops.values())
+    rng.shuffle(result)
+    return tuple(result)
+
+
+def _random_case(rng, index, run_rng):
     keep = rng.choice((0, 1, 2, 3))
     days = rng.choice((1, 90))
     now = datetime(2026, 12, 4, 3, 0, 0, rng.randint(0, 999_999), tzinfo=UTC)
+    run_days = run_rng.choice((1, 14))
+    run_now = _RUN_NOW.replace(microsecond=run_rng.choice(_RUN_NOW_MICROS))
     return Case(
         keep,
         days,
@@ -451,12 +719,16 @@ def _random_case(rng, index):
         _superseded_entries(rng),
         _report_entries(rng, now, days),
         label="fuzz-%d" % index,
+        runs=_run_entries(run_rng, run_now.replace(microsecond=0), run_days),
+        run_days=run_days,
+        run_now=run_now,
     )
 
 
 def _fuzz_cases(count, seed=SEED):
     rng = random.Random(seed)
-    return [_random_case(rng, index) for index in range(count)]
+    run_rng = random.Random(seed + 7919)
+    return [_random_case(rng, index, run_rng) for index in range(count)]
 
 
 _FIXED_NOW = datetime(2026, 12, 4, 3, 0, 0, 500_000, tzinfo=UTC)
@@ -523,6 +795,108 @@ def _enumerated_cases():
     return cases
 
 
+def _run_case_of(label, runs, *, days=14, run_now=_RUN_NOW):
+    return Case(1, 90, _FIXED_NOW, [], [], label, runs=runs, run_days=days, run_now=run_now)
+
+
+def _enumerated_run_cases():
+    cases = []
+    origin = datetime(2026, 11, 1, 1, 2, 3, tzinfo=UTC)
+    order = "A1B2C3"
+    # Every age and content mix for one to three run directories of one order,
+    # created in both orders.
+    mixes = list(itertools.product(("old", "recent"), ("proof", "leftover")))
+    for count in (1, 2, 3):
+        for combo in itertools.product(mixes, repeat=count):
+            children = []
+            for index, (age, content) in enumerate(combo):
+                if age == "old":
+                    moment = _RUN_NOW - timedelta(days=30 + index, seconds=7 * index)
+                else:
+                    moment = _RUN_NOW - timedelta(days=2, hours=index, seconds=3 * index)
+                members = _PROOF_SETS[index % len(_PROOF_SETS)] if content == "proof" else _LEFTOVER_SETS[1 + index]
+                children.append((_run_text(moment), "dir", members))
+            for ordering in ((children, "asc"), (list(reversed(children)), "desc")):
+                cases.append(
+                    _run_case_of(
+                        "runs-mix-%d-%s-%s" % (count, "".join(a[0] + c[0] for a, c in combo), ordering[1]),
+                        [(order, "dir", tuple(ordering[0]))],
+                    )
+                )
+    # Ages within a microsecond either side of the boundary, both limits.
+    for days in (1, 14):
+        for delta in (-2, -1, 0, 1, 2):
+            run_now = origin + timedelta(days=days, microseconds=delta)
+            older = (_run_text(origin), "dir", _LEFTOVER_SETS[1])
+            temp = (".tmp-" + _run_text(origin), "dir", _members("x.bin"))
+            pair = [
+                (_run_text(origin), "dir", _PROOF_SETS[0]),
+                (_run_text(origin + timedelta(days=days + 5)), "dir", _PROOF_SETS[0]),
+            ]
+            for label, children in (("leftover", [older]), ("temp", [temp]), ("proofpair", pair)):
+                cases.append(
+                    _run_case_of(
+                        "runs-age-%d-%+d-%s" % (days, delta, label),
+                        [(order, "dir", tuple(children))],
+                        days=days,
+                        run_now=run_now,
+                    )
+                )
+    # Future-dated entries.
+    for offset in (timedelta(seconds=1), timedelta(days=3), timedelta(days=400)):
+        for label, name, members in (
+            ("leftover", _run_text(_RUN_NOW + offset), _LEFTOVER_SETS[1]),
+            ("proof", _run_text(_RUN_NOW + offset), _PROOF_SETS[0]),
+            ("temp", ".tmp-" + _run_text(_RUN_NOW + offset), _members("x.bin")),
+        ):
+            cases.append(_run_case_of("runs-future-%s-%s" % (label, offset), [(order, "dir", ((name, "dir", members),))]))
+    # Every top-level kind, with a valid and with an invalid order name.
+    leftover = ((_run_text(origin), "dir", _LEFTOVER_SETS[1]),)
+    for kind in ("dir", "link_dir", "file", "link_file", "link_dangling"):
+        for name in ("A1B2C3", "not-an-order!", "２０２６", "A_B", "order\n"):
+            cases.append(
+                _run_case_of("runs-top-%s-%r" % (kind, name), [(name, kind, leftover if kind == "dir" else ())])
+            )
+    # Every child kind, as a run name and as a temp name.
+    for kind in ("dir", "link_dir", "file", "link_file", "link_dangling"):
+        for name in (_run_text(origin), ".tmp-" + _run_text(origin)):
+            cases.append(
+                _run_case_of(
+                    "runs-child-%s-%s" % (kind, name),
+                    [(order, "dir", ((name, kind, _LEFTOVER_SETS[1] if kind == "dir" else ()),))],
+                )
+            )
+    # Malformed child names, in three kinds each.
+    for index, name in enumerate(_MALFORMED_RUN_NAMES):
+        for kind in ("dir", "file", "link_dir"):
+            cases.append(
+                _run_case_of(
+                    "runs-malformed-%d-%s" % (index, kind),
+                    [(order, "dir", ((name, kind, _LEFTOVER_SETS[1] if kind == "dir" else ()),))],
+                )
+            )
+    # Each content set alone, and under a newer proof-only run.
+    for index, members in enumerate(_PROOF_SETS + _LEFTOVER_SETS):
+        old = (_run_text(origin), "dir", members)
+        newer = (_run_text(origin + timedelta(days=1)), "dir", _PROOF_SETS[0])
+        cases.append(_run_case_of("runs-members-%d-alone" % index, [(order, "dir", (old,))]))
+        cases.append(_run_case_of("runs-members-%d-under-proof" % index, [(order, "dir", (old, newer))]))
+        newest_leftover = (_run_text(origin + timedelta(days=1)), "dir", _LEFTOVER_SETS[1])
+        cases.append(_run_case_of("runs-members-%d-under-leftover" % index, [(order, "dir", (old, newest_leftover))]))
+    # Two orders are independent; an empty order directory has no entries.
+    cases.append(
+        _run_case_of(
+            "runs-two-orders",
+            [
+                ("A1B2C3", "dir", ((_run_text(origin), "dir", _PROOF_SETS[0]), (_run_text(origin + timedelta(days=1)), "dir", _PROOF_SETS[1]))),
+                ("ZZ9", "dir", ((_run_text(origin), "dir", _LEFTOVER_SETS[1]),)),
+                ("Q9Q9Q9", "dir", ()),
+            ],
+        )
+    )
+    return cases
+
+
 # ---------------------------------------------------------------------------
 # Running a case and accounting for disagreements.
 # ---------------------------------------------------------------------------
@@ -531,6 +905,7 @@ _CODE_VERDICT = {
     "would_delete": "delete",
     "kept_within_keep": "keep",
     "kept_too_recent": "keep",
+    "kept_latest_proof": "latest_proof",
     "anomaly": "anomaly",
 }
 
@@ -576,10 +951,39 @@ def _compare(code_items, oracle, *, check_bytes):
     return leak, strand, other
 
 
-def _run_case(case, plan_superseded_fn, plan_reports_fn, root):
-    """((leak, strand, other) superseded, (leak, strand, other) reports)."""
+def _compare_runs(code_items, oracle):
+    """(leak, strand, other) disagreement lists for the runs/ area of one case."""
 
-    artifacts, reports = _build(case, root)
+    leak, strand, other = [], [], []
+    code = {(item.order_id, item.name): item for item in code_items}
+    for key in sorted(set(code) | set(oracle), key=repr):
+        item = code.get(key)
+        expected = oracle.get(key)
+        code_verdict = _CODE_VERDICT.get(item.disposition, "?") if item is not None else "absent"
+        oracle_verdict = expected[0] if expected is not None else "absent"
+        if code_verdict == oracle_verdict:
+            if expected is None:
+                continue
+            _verdict, what, stamp = expected
+            if what is None:
+                if item.timestamp is not None or item.byte_count != 0:
+                    other.append((key, "anomaly fields"))
+            elif item.kind != what or _stamp_of(item.timestamp) != stamp:
+                other.append((key, "fields"))
+            continue
+        if code_verdict == "delete":
+            leak.append((key, code_verdict, oracle_verdict))
+        elif oracle_verdict == "delete":
+            strand.append((key, code_verdict, oracle_verdict))
+        else:
+            other.append((key, code_verdict, oracle_verdict))
+    return leak, strand, other
+
+
+def _run_case(case, plan_superseded_fn, plan_reports_fn, root, plan_runs_fn=plan_runs):
+    """((leak, strand, other) for superseded, for reports, for runs)."""
+
+    artifacts, reports, runs = _build(case, root)
     superseded = _compare(
         plan_superseded_fn(artifacts, keep=case.keep), _oracle_superseded(case), check_bytes=True
     )
@@ -588,20 +992,26 @@ def _run_case(case, plan_superseded_fn, plan_reports_fn, root):
         _oracle_reports(case),
         check_bytes=False,
     )
-    return superseded, reported
+    ran = _compare_runs(
+        plan_runs_fn(runs, now=case.run_now, older_than_days=case.run_days), _oracle_runs(case)
+    )
+    return superseded, reported, ran
 
 
-def _run_cases(cases, plan_superseded_fn, plan_reports_fn):
+def _run_cases(cases, plan_superseded_fn, plan_reports_fn, plan_runs_fn=plan_runs):
     totals = {
         "superseded": ([], [], []),
         "reports": ([], [], []),
+        "runs": ([], [], []),
     }
     with tempfile.TemporaryDirectory() as holder:
         for index, case in enumerate(cases):
             root = Path(holder) / ("case-%d" % index)
             root.mkdir()
-            superseded, reported = _run_case(case, plan_superseded_fn, plan_reports_fn, root)
-            for area, found in (("superseded", superseded), ("reports", reported)):
+            superseded, reported, ran = _run_case(
+                case, plan_superseded_fn, plan_reports_fn, root, plan_runs_fn
+            )
+            for area, found in (("superseded", superseded), ("reports", reported), ("runs", ran)):
                 for bucket, items in zip(totals[area], found):
                     bucket.extend((case.label,) + entry for entry in items)
             shutil.rmtree(root)
@@ -653,10 +1063,40 @@ def _parse_names():
     return names
 
 
-def _run_parse_cases(names, parse_fn):
+def _run_names():
+    valid = [
+        "20261123T035401Z",
+        "20260101T000000Z",
+        "20261231T235959Z",
+        "20240229T120000Z",  # a leap day
+        "20250229T120000Z",  # not a leap year
+        "20260230T000000Z",
+        "20261123T240000Z",
+        "20261123T046000Z",
+        "20261123T035460Z",
+        "00000101T000000Z",
+        "00010101T000000Z",
+        "99991231T235959Z",
+    ]
+    names = list(valid)
+    for text in valid[:3]:
+        names.extend(_single_edits(text))
+    names.extend(_MALFORMED_RUN_NAMES)
+    names.extend(_MALFORMED_REPORTS)
+    rng = random.Random(SEED + 2)
+    for _ in range(2000):
+        digits = "".join(rng.choice(_DIGITS) for _ in range(14))
+        names.append(digits[:8] + "T" + digits[8:] + "Z")
+    for _ in range(500):
+        digits = "".join(rng.choice(_DIGITS) for _ in range(14))
+        names.append(digits[:8] + rng.choice("Tt -") + digits[8:] + rng.choice("Zz "))
+    return names
+
+
+def _run_parse_cases(names, parse_fn, oracle_fn=_oracle_stamp):
     leak, strand, other = [], [], []
     for name in names:
-        expected = _oracle_stamp(name)
+        expected = oracle_fn(name)
         got = parse_fn(name)
         got_stamp = _stamp_of(got)
         if got_stamp == expected:
@@ -672,20 +1112,39 @@ def _run_parse_cases(names, parse_fn):
     return leak, strand, other
 
 
-def _disagreement_counts(plan_superseded_fn, plan_reports_fn, parse_fn, *, fuzz_cases=300):
+def _all_cases(fuzz_cases):
+    return _enumerated_cases() + _enumerated_run_cases() + _fuzz_cases(fuzz_cases)
+
+
+def _disagreement_counts(
+    plan_superseded_fn,
+    plan_reports_fn,
+    parse_fn,
+    *,
+    fuzz_cases=300,
+    plan_runs_fn=plan_runs,
+    parse_run_fn=parse_run_timestamp,
+):
     """Total disagreements per area, for a scratch script running mutants."""
 
-    cases = _enumerated_cases() + _fuzz_cases(fuzz_cases)
-    totals = _run_cases(cases, plan_superseded_fn, plan_reports_fn)
+    totals = _run_cases(_all_cases(fuzz_cases), plan_superseded_fn, plan_reports_fn, plan_runs_fn)
     parse = _run_parse_cases(_parse_names(), parse_fn)
+    parse_run = _run_parse_cases(_run_names(), parse_run_fn, _oracle_run_stamp)
     counts = {
         "superseded": sum(len(bucket) for bucket in totals["superseded"]),
         "reports": sum(len(bucket) for bucket in totals["reports"]),
+        "runs": sum(len(bucket) for bucket in totals["runs"]),
         "parse": sum(len(bucket) for bucket in parse),
+        "parse_run": sum(len(bucket) for bucket in parse_run),
     }
-    counts["leak"] = len(totals["superseded"][0]) + len(totals["reports"][0]) + len(parse[0])
-    counts["strand"] = len(totals["superseded"][1]) + len(totals["reports"][1]) + len(parse[1])
-    counts["other"] = len(totals["superseded"][2]) + len(totals["reports"][2]) + len(parse[2])
+    for index, label in enumerate(("leak", "strand", "other")):
+        counts[label] = (
+            len(totals["superseded"][index])
+            + len(totals["reports"][index])
+            + len(totals["runs"][index])
+            + len(parse[index])
+            + len(parse_run[index])
+        )
     return counts
 
 
@@ -759,6 +1218,49 @@ class OracleAnchorTest(unittest.TestCase):
             {n: v[0] for n, v in _oracle_reports(case).items()},
         )
 
+    def test_the_run_rules(self):
+        now = _RUN_NOW
+        old = _run_text(now - timedelta(days=30))
+        older = _run_text(now - timedelta(days=31))
+        recent = _run_text(now - timedelta(days=1))
+        proof = _PROOF_SETS[0]
+        leftover = _LEFTOVER_SETS[1]
+
+        def verdicts(children, top="A1B2C3", kind="dir", days=14, run_now=now):
+            case = Case(1, 90, _FIXED_NOW, [], [], runs=[(top, kind, children)], run_days=days, run_now=run_now)
+            return {key: value[0] for key, value in _oracle_runs(case).items()}
+
+        self.assertEqual(
+            {("A1B2C3", old): "latest_proof", ("A1B2C3", older): "delete", ("A1B2C3", recent): "keep"},
+            verdicts(((old, "dir", proof), (older, "dir", proof), (recent, "dir", leftover))),
+        )
+        self.assertEqual(
+            {("A1B2C3", old): "delete", ("A1B2C3", older): "latest_proof"},
+            verdicts(((old, "dir", leftover), (older, "dir", proof))),
+        )
+        self.assertEqual({("A1B2C3", old): "delete"}, verdicts(((old, "dir", ()),)))
+        self.assertEqual({(None, "bad name"): "anomaly"}, verdicts((), top="bad name"))
+        self.assertEqual({}, verdicts((), kind="file"))
+        self.assertEqual({(None, "ZZ9"): "anomaly"}, verdicts((), top="ZZ9", kind="link_dir"))
+        self.assertEqual(
+            {("A1B2C3", "scratch"): "anomaly", ("A1B2C3", ".tmp-" + old): "delete"},
+            verdicts((("scratch", "dir", ()), (".tmp-" + old, "dir", proof))),
+        )
+
+    def test_the_run_boundary(self):
+        name = _run_text(_RUN_NOW - timedelta(days=14))
+        for delta, expected in ((-1, "keep"), (0, "keep"), (1, "delete")):
+            run_now = _RUN_NOW + timedelta(microseconds=delta)
+            case = Case(
+                1, 90, _FIXED_NOW, [], [], runs=[("A1", "dir", ((name, "dir", _LEFTOVER_SETS[1]),))], run_now=run_now
+            )
+            self.assertEqual(expected, _oracle_runs(case)[("A1", name)][0])
+
+    def test_the_run_stamp_reader_agrees_with_the_context_examples(self):
+        self.assertEqual((2026, 11, 23, 3, 54, 1, 0), _oracle_run_stamp("20261123T035401Z"))
+        for bad in ("2026112T035401Z", "20261123T0354Z", "20261340T000000Z", "20261123T035401z", "20261123T035401Z ", "20261123T035460Z"):
+            self.assertIsNone(_oracle_run_stamp(bad))
+
     def test_the_stamp_reader_agrees_with_the_context_examples(self):
         self.assertEqual((2026, 11, 23, 4, 10, 25, 612568), _oracle_stamp("20261123T041025612568Z"))
         for bad in ("2026112T041025612568Z", "20261123T0410256Z", "20261340T000000000000Z", "20261123T041025612568z", "20261123T041025612568Z "):
@@ -774,7 +1276,7 @@ class GeneratorCoverageTest(unittest.TestCase):
     """The cases must actually exercise what the plan lists."""
 
     def setUp(self):
-        self.cases = _enumerated_cases() + _fuzz_cases(CASE_COUNT)
+        self.cases = _enumerated_cases() + _enumerated_run_cases() + _fuzz_cases(CASE_COUNT)
 
     def test_per_order_counts_zero_to_five_all_appear(self):
         seen = set()
@@ -791,6 +1293,7 @@ class GeneratorCoverageTest(unittest.TestCase):
     def test_keep_and_day_dimensions_are_covered(self):
         self.assertEqual({0, 1, 2, 3}, {case.keep for case in self.cases})
         self.assertEqual({1, 90}, {case.days for case in self.cases})
+        self.assertEqual({1, 14}, {case.run_days for case in self.cases})
 
     def test_every_entry_kind_and_defect_appears(self):
         kinds = {kind for case in self.cases for _n, kind, _m in case.superseded + case.reports}
@@ -819,10 +1322,75 @@ class GeneratorCoverageTest(unittest.TestCase):
         self.assertTrue({-1, 0, 1} <= deltas)
         self.assertTrue(future)
 
+    def test_every_runs_verdict_kind_and_defect_appears(self):
+        verdicts = set()
+        whats = set()
+        top_anomalies = order_anomalies = 0
+        for case in self.cases:
+            for (order, _name), (verdict, what, _stamp) in _oracle_runs(case).items():
+                verdicts.add(verdict)
+                whats.add(what)
+                if verdict == "anomaly":
+                    if order is None:
+                        top_anomalies += 1
+                    else:
+                        order_anomalies += 1
+        self.assertEqual({"delete", "keep", "latest_proof", "anomaly"}, verdicts)
+        self.assertEqual({"run", "temp", None}, whats)
+        self.assertTrue(top_anomalies and order_anomalies)
+        run_kinds = {kind for case in self.cases for _n, kind, _c in case.runs}
+        self.assertEqual({"dir", "link_dir", "file", "link_file", "link_dangling"}, run_kinds)
+        child_kinds = {
+            kind for case in self.cases for _n, top, children in case.runs if top == "dir" for _c, kind, _m in children
+        }
+        self.assertEqual({"dir", "link_dir", "file", "link_file", "link_dangling"}, child_kinds)
+
+    def test_proof_only_and_leftover_contents_both_decide_the_latest_proof(self):
+        latest_over_leftover = older_proof_deleted = leftover_newest = False
+        for case in self.cases:
+            verdicts = _oracle_runs(case)
+            for top, top_kind, children in case.runs:
+                if top_kind != "dir":
+                    continue
+                stamps = {name: verdicts[(top, name)] for name, kind, _m in children if (top, name) in verdicts}
+                latest = [v for v in stamps.values() if v[0] == "latest_proof"]
+                if latest:
+                    newest_run = max(v[2] for v in stamps.values() if v[1] == "run")
+                    if latest[0][2] != newest_run:
+                        latest_over_leftover = True
+                    if any(v[0] == "delete" and v[1] == "run" and v[2] < latest[0][2] for v in stamps.values()):
+                        older_proof_deleted = True
+                if any(v[0] == "delete" and v[1] == "run" for v in stamps.values()) and not latest:
+                    leftover_newest = True
+        self.assertTrue(latest_over_leftover and older_proof_deleted and leftover_newest)
+
+    def test_run_boundary_and_future_ages_appear(self):
+        deltas = set()
+        future = False
+        for case in self.cases:
+            now = case.run_now
+            now_micros = _oracle_micros((now.year, now.month, now.day, now.hour, now.minute, now.second, now.microsecond))
+            for _top, top_kind, children in case.runs:
+                if top_kind != "dir":
+                    continue
+                for name, _kind, _members in children:
+                    stamp = _oracle_run_stamp(name) or (_oracle_run_stamp(name[5:]) if name[:5] == ".tmp-" else None)
+                    if stamp is None:
+                        continue
+                    age = now_micros - _oracle_micros(stamp)
+                    if age < 0:
+                        future = True
+                    deltas.add(age - case.run_days * 86_400 * 1_000_000)
+        self.assertTrue({-1, 0, 1} <= deltas)
+        self.assertTrue(future)
+
     def test_lenient_and_malformed_names_appear(self):
         names = {name for case in self.cases for name, _k, _m in case.superseded + case.reports}
         for needle in ("superseded-2026112T041025612568Z", "20261123T041025612568z", "20261340T000000000000Z"):
             self.assertIn(needle, names)
+        run_names = {n for case in self.cases for _t, k, c in case.runs if k == "dir" for n, _k, _m in c}
+        for needle in ("2026112T035401Z", "20261123T035401z", "20261340T000000Z", ".tmp-20261123T035401z"):
+            self.assertIn(needle, run_names)
 
 
 class DifferentialTest(unittest.TestCase):
@@ -834,10 +1402,20 @@ class DifferentialTest(unittest.TestCase):
                 self.assertEqual([], other[:5])
 
     def test_the_enumerated_cases_agree(self):
-        self._assert_agreement(_run_cases(_enumerated_cases(), plan_superseded, plan_reports))
+        self._assert_agreement(
+            _run_cases(_enumerated_cases() + _enumerated_run_cases(), plan_superseded, plan_reports, plan_runs)
+        )
 
     def test_the_seeded_fuzz_agrees(self):
-        self._assert_agreement(_run_cases(_fuzz_cases(CASE_COUNT), plan_superseded, plan_reports))
+        self._assert_agreement(
+            _run_cases(_fuzz_cases(CASE_COUNT), plan_superseded, plan_reports, plan_runs)
+        )
+
+    def test_the_strict_run_parser_agrees_with_the_oracle(self):
+        leak, strand, other = _run_parse_cases(_run_names(), parse_run_timestamp, _oracle_run_stamp)
+        self.assertEqual([], leak[:5], "LEAK: parsed a run name the oracle rejects")
+        self.assertLessEqual(len(strand), STRAND_BASELINE, strand[:5])
+        self.assertEqual([], other[:5])
 
     def test_the_strict_parser_agrees_with_the_oracle(self):
         leak, strand, other = _run_parse_cases(_parse_names(), parse_report_timestamp)
@@ -848,13 +1426,24 @@ class DifferentialTest(unittest.TestCase):
     def test_disagreement_counts_are_all_zero_for_the_real_code(self):
         counts = _disagreement_counts(plan_superseded, plan_reports, parse_report_timestamp)
         self.assertEqual(
-            {"superseded": 0, "reports": 0, "parse": 0, "leak": 0, "strand": 0, "other": 0}, counts
+            {
+                "superseded": 0,
+                "reports": 0,
+                "runs": 0,
+                "parse": 0,
+                "parse_run": 0,
+                "leak": 0,
+                "strand": 0,
+                "other": 0,
+            },
+            counts,
         )
 
     def test_the_same_seed_gives_the_same_cases(self):
         def fingerprint(cases):
             return [
-                (c.keep, c.days, c.now, c.superseded, c.reports) for c in cases
+                (c.keep, c.days, c.now, c.superseded, c.reports, c.runs, c.run_days, c.run_now)
+                for c in cases
             ]
 
         self.assertEqual(fingerprint(_fuzz_cases(200)), fingerprint(_fuzz_cases(200)))
@@ -879,6 +1468,42 @@ class DifferentialTest(unittest.TestCase):
         totals = _run_cases(_enumerated_cases(), leaky, plan_reports)
         self.assertTrue(totals["superseded"][0], "a leaky planner must be reported as a leak")
 
+    def test_the_oracle_catches_a_leaky_runs_planner(self):
+        def leaky(run_root, *, now, older_than_days):
+            # Marks every item deletable, anomalies and the latest proof included.
+            items = plan_runs(run_root, now=now, older_than_days=older_than_days)
+            return tuple(
+                type(item)(
+                    kind=item.kind,
+                    name=item.name,
+                    order_id=item.order_id,
+                    timestamp=item.timestamp,
+                    byte_count=item.byte_count,
+                    disposition="would_delete",
+                )
+                for item in items
+            )
+
+        totals = _run_cases(_enumerated_run_cases(), plan_superseded, plan_reports, leaky)
+        self.assertTrue(totals["runs"][0], "a leaky runs planner must be reported as a leak")
+
+    def test_the_oracle_catches_a_planner_that_deletes_the_latest_proof(self):
+        def forgetful(run_root, *, now, older_than_days):
+            items = plan_runs(run_root, now=now, older_than_days=older_than_days)
+            return tuple(
+                type(item)(
+                    kind=item.kind,
+                    name=item.name,
+                    order_id=item.order_id,
+                    timestamp=item.timestamp,
+                    byte_count=item.byte_count,
+                    disposition="would_delete" if item.disposition == "kept_latest_proof" else item.disposition,
+                )
+                for item in items
+            )
+
+        totals = _run_cases(_enumerated_run_cases(), plan_superseded, plan_reports, forgetful)
+        self.assertTrue(totals["runs"][0], "deleting the latest proof must be reported as a leak")
 
 class ImportIndependenceTest(unittest.TestCase):
     def setUp(self):
@@ -894,7 +1519,16 @@ class ImportIndependenceTest(unittest.TestCase):
 
     def test_only_the_functions_under_test_come_from_artifact_retention(self):
         imported = self._imported_from("vicmap_acquire.artifact_retention")
-        self.assertEqual({"plan_superseded", "plan_reports", "parse_report_timestamp"}, imported)
+        self.assertEqual(
+            {
+                "plan_superseded",
+                "plan_reports",
+                "plan_runs",
+                "parse_report_timestamp",
+                "parse_run_timestamp",
+            },
+            imported,
+        )
         self.assertFalse({name for name in imported if name.startswith("_")})
 
     def test_the_module_is_never_imported_whole_or_as_a_name(self):
