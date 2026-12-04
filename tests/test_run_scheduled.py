@@ -12,19 +12,26 @@ fixture.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import io
 import json
 import os
 import re
+import select
+import signal
+import stat
+import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import run_scheduled
-from vicmap_acquire import evidence, scheduled, scheduled_state
+import read_mailbox
+from vicmap_acquire import evidence, publish, runlock, scheduled, scheduled_state, staging
 from vicmap_acquire.config import ScheduledConfig
 from vicmap_acquire.evidence import ReasonCode, SafeFailure, SuccessEvent
 
@@ -840,6 +847,428 @@ class ArtifactRetentionFinishedEventTest(unittest.TestCase):
     def test_list_mode_with_nothing_deleted_is_valid(self):
         event = self._event(mode="list", deleted_count=0, deleted_bytes=0)
         self.assertEqual("list", event["mode"])
+
+
+# ----------------------------------------------------------- Task 2: guards
+
+HOLDER_READY_SECONDS = 30.0
+
+_HOLDER_SCRIPT = (
+    "import sys, time\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "from pathlib import Path\n"
+    "from vicmap_acquire.runlock import acquire_run_lock\n"
+    "kwargs = {'lock_file_name': sys.argv[3]} if len(sys.argv) > 3 else {}\n"
+    "lock = acquire_run_lock(Path(sys.argv[2]), **kwargs)\n"
+    "print('held', flush=True)\n"
+    "time.sleep(600)\n"
+)
+
+
+class _Holder:
+    """A child process that takes a lock and sleeps (a local copy of
+    test_runlock's pattern: no test module imports another)."""
+
+    def __init__(self, directory: Path, lock_file_name: str | None = None) -> None:
+        argv = [sys.executable, "-c", _HOLDER_SCRIPT, str(REPO_ROOT), str(directory)]
+        if lock_file_name is not None:
+            argv.append(lock_file_name)
+        self.process = subprocess.Popen(
+            argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        )
+        ready, _, _ = select.select([self.process.stdout], [], [], HOLDER_READY_SECONDS)
+        line = self.process.stdout.readline() if ready else ""
+        if line.strip() != "held":
+            self.kill()
+            raise AssertionError(f"the holder never reported held: {line!r}")
+
+    def kill(self) -> None:
+        if self.process.poll() is None:
+            self.process.send_signal(signal.SIGKILL)
+        self.process.wait(timeout=30)
+        for stream in (self.process.stdout, self.process.stderr):
+            if stream is not None:
+                stream.close()
+
+
+_PROBE_STUB = """\
+import json, os, sys
+sys.path.insert(0, {repo!r})
+from pathlib import Path
+from vicmap_acquire.runlock import RunLockHeld, acquire_run_lock
+root = Path(sys.argv[2]).parent
+def probe(directory, **kwargs):
+    try:
+        lock = acquire_run_lock(directory, **kwargs)
+    except RunLockHeld:
+        return "held"
+    lock.close()
+    return "acquired"
+result = {{
+    "scheduled": probe(root, lock_file_name=".scheduled.lock"),
+    "batch": probe(root / "runs"),
+}}
+here = os.path.dirname(os.path.abspath(__file__))
+Path(here, "probe.json").write_text(json.dumps(result), encoding="utf-8")
+for _text in {stdout!r}:
+    print(_text, flush=True)
+"""
+
+
+class RunLockKeywordTest(unittest.TestCase):
+    def setUp(self) -> None:
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.root = Path(holder.name)
+
+    def test_the_default_still_locks_the_batch_lock_file(self):
+        with runlock.acquire_run_lock(self.root):
+            self.assertTrue((self.root / ".batch.lock").is_file())
+            self.assertFalse((self.root / ".scheduled.lock").exists())
+
+    def test_a_named_lock_file_is_separate_and_0600(self):
+        with runlock.acquire_run_lock(self.root, lock_file_name=".scheduled.lock"):
+            path = self.root / ".scheduled.lock"
+            self.assertEqual(0o600, stat.S_IMODE(path.stat().st_mode))
+            # The batch lock is still free while the scheduled one is held.
+            runlock.acquire_run_lock(self.root).close()
+            with self.assertRaises(runlock.RunLockHeld):
+                runlock.acquire_run_lock(self.root, lock_file_name=".scheduled.lock")
+
+    def test_the_lock_file_name_is_keyword_only(self):
+        with self.assertRaises(TypeError):
+            runlock.acquire_run_lock(self.root, ".scheduled.lock")  # type: ignore[misc]
+
+
+class LockStandDownTest(_CycleCase):
+    def _seed_success(self) -> str:
+        self.healthy_stubs()
+        code, _stdout, _stderr = self.run_main()
+        self.assertEqual(0, code)
+        last_success = self.last_run()["last_success"]
+        self.assertIsNotNone(last_success)
+        (self.stub_dir / ARGV_LOG).unlink()
+        return last_success
+
+    def _assert_stood_down(self, last_success: str) -> None:
+        code, stdout, _stderr = self.run_main()
+
+        self.assertEqual(0, code)
+        self.assertEqual([], self.argv_log())
+        finished = self.run_finished(stdout)
+        self.assertEqual("skipped_lock_held", finished["outcome"])
+        self.assertEqual(0, finished["exit_code"])
+        self.assertEqual(["not_run"] * 4, [e["outcome"] for e in finished["steps"]])
+        self.assertEqual([], finished["failure_codes"])
+        self.assertEqual([], finished["standing_codes"])
+        self.assertEqual("not_applicable", finished["report_directory"])
+        document = self.last_run()
+        self.assertEqual("skipped_lock_held", document["outcome"])
+        self.assertEqual(0, document["exit_code"])
+        self.assertEqual(last_success, document["last_success"])
+        self.assertEqual(
+            ["not_run"] * 4, [entry["outcome"] for entry in document["steps"]]
+        )
+
+    def test_a_held_scheduled_lock_stands_the_cycle_down(self):
+        last_success = self._seed_success()
+        holder = _Holder(self.root, ".scheduled.lock")
+        self.addCleanup(holder.kill)
+
+        self._assert_stood_down(last_success)
+
+    def test_a_held_batch_lock_at_start_up_stands_the_cycle_down(self):
+        last_success = self._seed_success()
+        holder = _Holder(self.root / "runs")
+        self.addCleanup(holder.kill)
+
+        self._assert_stood_down(last_success)
+
+    def test_a_stand_down_with_no_previous_file_has_a_null_last_success(self):
+        self.healthy_stubs()
+        holder = _Holder(self.root, ".scheduled.lock")
+        self.addCleanup(holder.kill)
+
+        code, stdout, _stderr = self.run_main()
+
+        self.assertEqual(0, code)
+        self.assertEqual("skipped_lock_held", self.run_finished(stdout)["outcome"])
+        self.assertIsNone(self.last_run()["last_success"])
+
+    def test_the_locks_are_released_after_the_cycle(self):
+        self.healthy_stubs()
+
+        self.run_main()
+
+        runlock.acquire_run_lock(self.root, lock_file_name=".scheduled.lock").close()
+        runlock.acquire_run_lock(self.root / "runs").close()
+        self.assertEqual(
+            0o600, stat.S_IMODE((self.root / ".scheduled.lock").stat().st_mode)
+        )
+
+    def test_during_the_steps_the_scheduled_lock_is_held_and_the_batch_lock_is_free(self):
+        _write_stub(self.stub_dir, "prune_artifacts.py", stdout=_retention_lines())
+        _write_stub(self.stub_dir, "run_baseline.py", stdout=_batch_lines())
+        (self.stub_dir / "check_baseline.py").write_text(
+            _PROBE_STUB.format(repo=str(REPO_ROOT), stdout=_completion_lines()),
+            encoding="utf-8",
+        )
+        _write_stub(self.stub_dir, "prune_staging.py", stdout=_staging_prune_lines())
+
+        code, _stdout, _stderr = self.run_main()
+
+        self.assertEqual(0, code)
+        probe = json.loads((self.stub_dir / "probe.json").read_text(encoding="utf-8"))
+        self.assertEqual({"scheduled": "held", "batch": "acquired"}, probe)
+
+
+class LockFaultTest(_CycleCase):
+    def test_a_symlink_at_the_scheduled_lock_path_is_refused_and_untouched(self):
+        self.healthy_stubs()
+        target = self.root.parent / "target.txt"
+        target.write_text("keep", encoding="utf-8")
+        (self.root / ".scheduled.lock").symlink_to(target)
+
+        code, stdout, _stderr = self.run_main()
+
+        self.assertEqual(1, code)
+        self.assertEqual([], self.argv_log())
+        finished = self.run_finished(stdout)
+        self.assertEqual("failed", finished["outcome"])
+        self.assertEqual(["scheduled_lock_unavailable"], finished["failure_codes"])
+        self.assertEqual(["not_run"] * 4, [e["outcome"] for e in finished["steps"]])
+        self.assertEqual("keep", target.read_text(encoding="utf-8"))
+        self.assertEqual("failed", self.last_run()["outcome"])
+
+    def test_a_symlink_at_the_batch_lock_path_is_an_unavailable_probe(self):
+        self.healthy_stubs()
+        runs = self.root / "runs"
+        runs.mkdir()
+        target = self.root.parent / "batch-target.txt"
+        target.write_text("keep", encoding="utf-8")
+        (runs / ".batch.lock").symlink_to(target)
+
+        code, stdout, _stderr = self.run_main()
+
+        self.assertEqual(1, code)
+        self.assertEqual([], self.argv_log())
+        finished = self.run_finished(stdout)
+        self.assertEqual("failed", finished["outcome"])
+        self.assertEqual(["batch_lock_unavailable"], finished["failure_codes"])
+        self.assertEqual("keep", target.read_text(encoding="utf-8"))
+
+
+class PreflightTest(_CycleCase):
+    def _assert_preflight_failed(self, code: int, stdout: str, expected: str) -> dict:
+        self.assertEqual(1, code)
+        self.assertEqual([], self.argv_log())
+        finished = self.run_finished(stdout)
+        self.assertEqual("preflight_failed", finished["outcome"])
+        self.assertEqual([expected], finished["failure_codes"])
+        self.assertEqual(["not_run"] * 4, [e["outcome"] for e in finished["steps"]])
+        document = self.last_run()
+        self.assertEqual("preflight_failed", document["outcome"])
+        return finished
+
+    def test_each_missing_or_blank_secret_fails_preflight_without_leaking_the_others(self):
+        for name in scheduled.REQUIRED_SECRET_ENV_VARS:
+            for blank in (None, "", "   "):
+                with self.subTest(name=name, blank=blank):
+                    self.healthy_stubs()
+                    environ = {
+                        other: f"canary-{other.lower()}-7f3a9c"
+                        for other in scheduled.REQUIRED_SECRET_ENV_VARS
+                        if other != name
+                    }
+                    if blank is not None:
+                        environ[name] = blank
+                    (self.stub_dir / ARGV_LOG).unlink(missing_ok=True)
+
+                    code, stdout, stderr = self.run_main(environ=environ)
+
+                    self._assert_preflight_failed(code, stdout, "secrets_missing")
+                    document_text = (self.root / "last-run.json").read_text(encoding="utf-8")
+                    for other, value in environ.items():
+                        self.assertNotIn(value, stdout)
+                        self.assertNotIn(value, stderr)
+                        self.assertNotIn(value, document_text)
+
+    def test_a_non_string_secret_value_fails_preflight(self):
+        self.healthy_stubs()
+        environ = dict(FAKE_ENVIRON)
+        environ["TENANT_ID"] = 12345  # type: ignore[assignment]
+
+        code, stdout, _stderr = self.run_main(environ=environ)
+
+        self._assert_preflight_failed(code, stdout, "secrets_missing")
+
+    def test_a_config_without_an_operator_zips_table_passes_preflight(self):
+        self.healthy_stubs()
+        self.assertNotIn(
+            "operator_zips", tomllib.loads(self.config.read_text(encoding="utf-8"))
+        )
+
+        code, stdout, _stderr = self.run_main()
+
+        self.assertEqual(0, code)
+        self.assertEqual("completed", self.run_finished(stdout)["outcome"])
+
+    def test_an_invalid_operator_zips_table_fails_preflight(self):
+        self.healthy_stubs()
+        self.config.write_text(
+            self.config.read_text(encoding="utf-8") + "\n[operator_zips]\nbogus = 1\n",
+            encoding="utf-8",
+        )
+
+        code, stdout, _stderr = self.run_main()
+
+        self._assert_preflight_failed(code, stdout, "config_invalid")
+
+    def test_an_invalid_batch_table_fails_preflight(self):
+        self.healthy_stubs()
+        text = self.config.read_text(encoding="utf-8")
+        broken = text.replace("free_space_multiple = 5", "free_space_multiple = 0")
+        self.assertNotEqual(text, broken)
+        self.config.write_text(broken, encoding="utf-8")
+
+        code, stdout, _stderr = self.run_main()
+
+        self._assert_preflight_failed(code, stdout, "config_invalid")
+
+    def test_an_invalid_inventory_table_fails_preflight(self):
+        self.healthy_stubs()
+        text = self.config.read_text(encoding="utf-8")
+        broken = text.replace("link_retention_days = 15", "link_retention_days = 0")
+        self.assertNotEqual(text, broken)
+        self.config.write_text(broken, encoding="utf-8")
+
+        code, stdout, _stderr = self.run_main()
+
+        self._assert_preflight_failed(code, stdout, "config_invalid")
+
+    def test_an_invalid_database_table_fails_preflight(self):
+        self.healthy_stubs()
+        text = self.config.read_text(encoding="utf-8")
+        broken = text.replace('staging_schema = "vicmap_staging"', "staging_schema = 7")
+        self.assertNotEqual(text, broken)
+        self.config.write_text(broken, encoding="utf-8")
+
+        code, stdout, _stderr = self.run_main()
+
+        self._assert_preflight_failed(code, stdout, "config_invalid")
+
+    def test_preflight_runs_before_the_batch_lock_probe(self):
+        self.healthy_stubs()
+        holder = _Holder(self.root / "runs")
+        self.addCleanup(holder.kill)
+
+        code, stdout, _stderr = self.run_main(
+            environ={k: v for k, v in FAKE_ENVIRON.items() if k != "TENANT_ID"}
+        )
+
+        self._assert_preflight_failed(code, stdout, "secrets_missing")
+
+
+class LastSuccessCarryForwardTest(_CycleCase):
+    def _failing_stubs(self) -> None:
+        _write_stub(self.stub_dir, "prune_artifacts.py", stdout=_retention_lines())
+        _write_stub(
+            self.stub_dir,
+            "run_baseline.py",
+            stderr=[_line(SafeFailure(ReasonCode.DB_CONNECTION_FAILED))],
+            code=1,
+        )
+        _write_stub(self.stub_dir, "check_baseline.py", stdout=_completion_lines())
+        _write_stub(self.stub_dir, "prune_staging.py", stdout=_staging_prune_lines())
+
+    def test_a_failing_run_keeps_the_previous_runs_last_success(self):
+        self.healthy_stubs()
+        self.run_main()
+        first = self.last_run()
+        self.assertEqual(first["finished_at"], first["last_success"])
+
+        self._failing_stubs()
+        code, _stdout, _stderr = self.run_main()
+
+        self.assertEqual(1, code)
+        second = self.last_run()
+        self.assertEqual("failed", second["outcome"])
+        self.assertEqual(first["finished_at"], second["last_success"])
+        self.assertNotEqual(second["finished_at"], second["last_success"])
+
+    def test_a_healthy_run_after_a_failing_one_advances_last_success(self):
+        self._failing_stubs()
+        self.run_main()
+        self.assertIsNone(self.last_run()["last_success"])
+
+        self.healthy_stubs()
+        self.run_main()
+
+        document = self.last_run()
+        self.assertEqual(document["finished_at"], document["last_success"])
+
+    def test_a_corrupt_previous_file_followed_by_a_failing_run_gives_null(self):
+        (self.root / "last-run.json").write_text("{not json", encoding="utf-8")
+        self._failing_stubs()
+
+        code, _stdout, _stderr = self.run_main()
+
+        self.assertEqual(1, code)
+        self.assertIsNone(self.last_run()["last_success"])
+
+    def test_a_corrupt_previous_file_followed_by_a_healthy_run_uses_this_finish(self):
+        (self.root / "last-run.json").write_text("{not json", encoding="utf-8")
+        self.healthy_stubs()
+
+        self.run_main()
+
+        document = self.last_run()
+        self.assertEqual(document["finished_at"], document["last_success"])
+
+    def test_a_preflight_failure_carries_the_previous_last_success_forward(self):
+        self.healthy_stubs()
+        self.run_main()
+        first = self.last_run()
+
+        self.run_main(config=_write_config(self.root, keep_superseded=-1))
+
+        second = self.last_run()
+        self.assertEqual("preflight_failed", second["outcome"])
+        self.assertEqual(first["last_success"], second["last_success"])
+
+
+class EnvNamesPinTest(unittest.TestCase):
+    def test_the_required_names_are_the_five_the_steps_read(self):
+        self.assertEqual(
+            (
+                "O365_AUTH_ID",
+                "O365_AUTH_SECRET",
+                "TENANT_ID",
+                "VICMAP_DB_PASSWORD",
+                "VICMAP_READER_PASSWORD",
+            ),
+            scheduled.REQUIRED_SECRET_ENV_VARS,
+        )
+
+    def test_the_database_names_match_the_modules_that_read_them(self):
+        self.assertIn(staging.PASSWORD_ENV_VAR, scheduled.REQUIRED_SECRET_ENV_VARS)
+        self.assertIn(publish.READER_PASSWORD_ENV_VAR, scheduled.REQUIRED_SECRET_ENV_VARS)
+
+    def test_the_mailbox_names_match_the_credential_check(self):
+        source = inspect.getsource(read_mailbox._require_credentials)
+        for name in ("O365_AUTH_ID", "O365_AUTH_SECRET", "TENANT_ID"):
+            self.assertIn(f'"{name}"', source)
+            self.assertIn(name, scheduled.REQUIRED_SECRET_ENV_VARS)
+
+    def test_the_lock_file_name_is_pinned(self):
+        self.assertEqual(".scheduled.lock", scheduled.SCHEDULED_LOCK_FILE_NAME)
+
+    def test_the_scheduled_module_imports_neither_staging_nor_publish(self):
+        source = (REPO_ROOT / "vicmap_acquire" / "scheduled.py").read_text(encoding="utf-8")
+        for module in ("staging", "publish"):
+            self.assertNotRegex(source, rf"(?m)^\s*(from|import)\s+vicmap_acquire(\.|\s+import\s+.*\b){module}\b")
+        for token in ("psycopg", "sqlalchemy", "asyncpg", "pg8000"):
+            self.assertNotIn(token, source)
 
 
 if __name__ == "__main__":
