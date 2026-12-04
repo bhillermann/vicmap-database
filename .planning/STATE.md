@@ -5,16 +5,16 @@ milestone_name: Scheduling
 current_phase: 11
 current_phase_name: Packaged Scheduled Run
 status: executing
-stopped_at: Completed 11-02-PLAN.md
-last_updated: "2026-12-04T03:07:21.904Z"
+stopped_at: Completed 11-03-PLAN.md
+last_updated: "2026-12-04T03:28:31.529Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 11 execution started
-state_head: 12855d79f183a832b46a48a33a3c60f1cca31675
+state_head: cba519075dc66ec924620605f53ebd2324ed5fd6
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 7
-  completed_plans: 2
+  completed_plans: 3
   percent: 0
 ---
 
@@ -48,7 +48,7 @@ See: .planning/PROJECT.md (updated 2026-11-30)
 ## Current Position
 
 Phase: 11 (Packaged Scheduled Run) — EXECUTING
-Plan: 3 of 7
+Plan: 4 of 7
 Status: Ready to execute
 Last activity: 2026-12-04 — Phase 11 execution started
 
@@ -57,8 +57,8 @@ Progress: [░░░░░░░░░░] 0%
 
 ## Session
 
-**Last session:** 2026-12-04T03:07:21.874Z
-**Stopped at:** Completed 11-02-PLAN.md
+**Last session:** 2026-12-04T03:28:31.501Z
+**Stopped at:** Completed 11-03-PLAN.md
 **Resume file:** None
 
 Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention covers superseded zips, reports and staging, not `runs/`)
@@ -137,6 +137,7 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 | Phase 10 P05 | live proof (operator run) | 2 tasks | 1 files |
 | Phase 11 P01 | 12 min | 2 tasks | 8 files |
 | Phase 11 P02 | 14 min | 2 tasks | 5 files |
+| Phase 11 P03 | 19 min | 2 tasks | 8 files |
 
 ## Decisions
 
@@ -309,6 +310,8 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 - [Phase 11]: 11-01: a nonexistent config directory is a preflight failure before any lock, because acquire_run_lock would mkdir a mistyped path
 - [Phase 11]: [scheduled] sits before the [batch] comment block so [batch] stays the last table — Keeps the batch note 'uncomment the two lines at the end of this file' true and the section-list pin simple
 - [Phase 11]: Scheduled state-file ignore patterns are unanchored — Covers the repository-root config root in the dev checkout and any nested config root
+- [Phase 11]: 11-03: a superseded directory is emptied with descriptor unlink/rmdir (never rmtree) after a writable-parent check, so a permission fault cannot leave a half-emptied anomaly
+- [Phase 11]: 11-03: anomalies exit 1 in list mode as well as delete mode; mutant M6a (strptime without round trip) is equivalent on Python 3.14, measured over 2.04M names
 
 ### Pending Todos
 

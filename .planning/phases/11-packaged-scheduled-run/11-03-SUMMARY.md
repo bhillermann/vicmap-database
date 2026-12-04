@@ -182,7 +182,7 @@ Task 1 carried `tdd="true"` inside an `execute` plan with `workflow.tdd_mode` un
 
 ## Oracle Results
 
-`python -m unittest tests.test_artifact_retention_differential` reports OK with **leak 0, strand 0, other 0** over the enumerated cases (about 280), the 3,000 seeded-fuzz cases and about 3,400 parser names. The oracle is built from an abstract tree description (not the disk), slices digits and builds `datetime(...)` itself, compares contents as sets, sorts integer tuples and measures age in integer microseconds from `date.toordinal`; `ImportIndependenceTest` enforces that only `plan_superseded`, `plan_reports` and `parse_report_timestamp` are imported.
+`python -m unittest tests.test_artifact_retention_differential` reports OK with **leak 0, strand 0, other 0** over the 194 enumerated cases, the 3,000 seeded-fuzz cases and 3,996 parser names. The oracle is built from an abstract tree description (not the disk), slices digits and builds `datetime(...)` itself, compares contents as sets, sorts integer tuples and measures age in integer microseconds from `date.toordinal`; `ImportIndependenceTest` enforces that only `plan_superseded`, `plan_reports` and `parse_report_timestamp` are imported.
 
 ## Mutants
 

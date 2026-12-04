@@ -46,8 +46,8 @@ Requirements for this milestone. Each maps to roadmap phases.
 
 ### Retention
 
-- [ ] **RET-01**: The scheduled run keeps the last N superseded zips per order (default 2, configurable), deleting only strictly-named `superseded-<ts>` directories holding exactly the expected zip and sidecar, ordered by the parsed timestamp. It holds the run lock, follows no symlinks, never touches a live `Order_*.zip` and offers a dry run
-- [ ] **RET-02**: The scheduled run deletes report directories older than N days (default 90, configurable)
+- [x] **RET-01**: The scheduled run keeps the last N superseded zips per order (default 2, configurable), deleting only strictly-named `superseded-<ts>` directories holding exactly the expected zip and sidecar, ordered by the parsed timestamp. It holds the run lock, follows no symlinks, never touches a live `Order_*.zip` and offers a dry run
+- [x] **RET-02**: The scheduled run deletes report directories older than N days (default 90, configurable)
 - [ ] **RET-03**: The scheduled run prunes staging older than N days (default 14, configurable in the service settings). This is an operator-approved reversal of D-168 for scheduled runs only
 
 ### Database Disk
@@ -120,8 +120,8 @@ Which phases cover which requirements. Updated during roadmap creation.
 | NOTIF-01 | Phase 13 | Pending |
 | NOTIF-02 | Phase 13 | Pending |
 | NOTIF-03 | Phase 13 | Pending |
-| RET-01 | Phase 11 | Pending |
-| RET-02 | Phase 11 | Pending |
+| RET-01 | Phase 11 | Complete |
+| RET-02 | Phase 11 | Complete |
 | RET-03 | Phase 11 | Pending |
 | DISK-01 | Phase 14 | Pending |
 | DISK-02 | Phase 14 | Pending |
