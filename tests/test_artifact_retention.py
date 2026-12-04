@@ -257,7 +257,7 @@ class PlanSupersededTest(_TreeCase):
         )
 
     def test_items_are_sorted_by_kind_order_then_name(self):
-        for order, moment in (("ZZZ", T1), ("AAA", T3), ("AAA", T1), ("MMM", T2)):
+        for order, moment in (("ZZZ", T1), ("AAA", T3), ("AAA", T2), ("MMM", T4)):
             self.pair(moment, order)
         names = [(i.order_id, i.name) for i in self.plan(keep=9)]
         self.assertEqual(sorted(names), names)
