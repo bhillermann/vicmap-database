@@ -115,7 +115,7 @@ import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import IO, Protocol, TextIO
 
@@ -886,6 +886,68 @@ def aggregate(
             "completed_with_standing_actions", 0, True, (), (), ordered_standing
         )
     return CycleVerdict("completed", 0, True, (), ())
+
+
+# ------------------------------------------------------- the standing clock
+
+
+@dataclass(frozen=True)
+class StandingAdvance:
+    """The standing clocks after one run. ``state`` is what to persist (carried
+    and new keys), ``first_seen`` maps every condition seen THIS run to its
+    clock, and ``escalated`` lists, sorted, the conditions seen this run that
+    are older than the escalation window. Keys are plain ``(code, order ID or
+    None)`` tuples, the form ``scheduled_state`` reads and writes."""
+
+    state: dict[tuple[str, str | None], datetime]
+    first_seen: dict[tuple[str, str | None], datetime]
+    escalated: tuple[StandingKey, ...]
+
+
+def advance_standing(
+    previous: Mapping[tuple[str, str | None], datetime],
+    results: Sequence[StepResult],
+    *,
+    now: datetime,
+    escalation_days: int,
+) -> StandingAdvance:
+    """Advance the standing clocks by one run (D-197 to D-199, research Pitfall 4).
+
+    * A condition a step listed keeps its first-seen time, or starts at ``now``.
+    * A condition no step listed is dropped when a step that observes its code
+      finished with its closing event (it was resolved: a later reappearance
+      starts again at day 0), and carried unchanged when no such step did (the
+      step failed, was skipped, killed or not run, so nothing was learned).
+    * A condition seen this run escalates when ``now - first_seen`` is strictly
+      greater than ``escalation_days`` days, compared as a full-precision
+      timedelta with no rounding. A first-seen time in the future is an age of
+      zero and never escalates, and a carried condition nobody saw this run
+      cannot escalate.
+    """
+
+    present: set[tuple[str, str | None]] = set()
+    observers: set[str] = set()
+    for result in results:
+        present.update((key.code, key.order_id) for key in result.standing)
+        observers.update(result.observed)
+    state: dict[tuple[str, str | None], datetime] = {}
+    for key, first_seen in previous.items():
+        if key in present or key[0] not in observers:
+            state[key] = first_seen
+    for key in present:
+        state.setdefault(key, now)
+    window = timedelta(days=escalation_days)
+    escalated = [
+        StandingKey(code, order_id)
+        for (code, order_id) in present
+        if now - state[(code, order_id)] > window
+    ]
+    escalated.sort(key=lambda key: (key.code, key.order_id or ""))
+    return StandingAdvance(
+        state=state,
+        first_seen={key: state[key] for key in present},
+        escalated=tuple(escalated),
+    )
 
 
 # --------------------------------------------------------------- the cycle

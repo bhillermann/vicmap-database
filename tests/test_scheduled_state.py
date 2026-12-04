@@ -373,5 +373,296 @@ class ReadLastSuccessTest(unittest.TestCase):
         self.assertEqual(FINISHED, scheduled_state.read_last_success(self.root))
 
 
+class StandingStateTest(unittest.TestCase):
+    """standing.json (D-198): the first-seen clock of each standing condition."""
+
+    ZIP_KEY = ("awaiting_operator_zip", "EXP001")
+    SCAN_KEY = ("unclassified_mail", None)
+
+    def setUp(self) -> None:
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.root = Path(holder.name)
+        self.path = self.root / "standing.json"
+
+    def put(self, text: str | bytes) -> None:
+        data = text.encode("utf-8") if isinstance(text, str) else text
+        self.path.write_bytes(data)
+
+    def document(self, conditions=None, **overrides) -> str:
+        if conditions is None:
+            conditions = [
+                {
+                    "code": "awaiting_operator_zip",
+                    "key": "EXP001",
+                    "first_seen": "2026-12-01T00:00:00.000000+00:00",
+                }
+            ]
+        fields = {"schema_version": 1, "conditions": conditions}
+        fields.update(overrides)
+        return json.dumps(fields)
+
+    def condition(self, **overrides) -> dict:
+        fields = {
+            "code": "awaiting_operator_zip",
+            "key": "EXP001",
+            "first_seen": "2026-12-01T00:00:00.000000+00:00",
+        }
+        fields.update(overrides)
+        return fields
+
+    def assertInvalid(self, text: str | bytes) -> None:
+        self.put(text)
+        before = self.path.read_bytes()
+        with self.assertRaises(scheduled_state.StandingStateInvalid):
+            scheduled_state.read_standing(self.root)
+        self.assertEqual(before, self.path.read_bytes())
+
+    def test_the_constants_are_the_contract(self):
+        self.assertEqual("standing.json", scheduled_state.STANDING_FILE_NAME)
+        self.assertEqual(1, scheduled_state.STANDING_SCHEMA_VERSION)
+        self.assertEqual(0o600, scheduled_state.STANDING_MODE)
+        self.assertEqual(
+            frozenset({"schema_version", "conditions"}), scheduled_state.STANDING_KEYS
+        )
+        self.assertEqual(
+            frozenset({"code", "key", "first_seen"}), scheduled_state.CONDITION_KEYS
+        )
+        self.assertEqual("scan", scheduled_state.SCAN_KEY)
+        self.assertEqual(10000, scheduled_state.MAX_STANDING_CONDITIONS)
+
+    def test_an_absent_file_is_an_empty_state(self):
+        self.assertEqual({}, scheduled_state.read_standing(self.root))
+        self.assertFalse(self.path.exists())
+
+    def test_a_state_round_trips_including_the_scan_level_key(self):
+        state = {
+            self.ZIP_KEY: datetime(2026, 12, 1, 0, 0, 0, 123456, tzinfo=timezone.utc),
+            ("awaiting_operator_zip", "ABC9"): STARTED,
+            self.SCAN_KEY: FINISHED,
+        }
+
+        scheduled_state.write_standing(self.root, state)
+
+        self.assertEqual(state, scheduled_state.read_standing(self.root))
+
+    def test_a_non_utc_aware_datetime_is_stored_as_the_same_instant_in_utc(self):
+        local = datetime(2026, 12, 4, 11, 0, 0, tzinfo=timezone(timedelta(hours=10)))
+
+        scheduled_state.write_standing(self.root, {self.ZIP_KEY: local})
+
+        self.assertEqual(
+            "2026-12-04T01:00:00.000000+00:00",
+            json.loads(self.path.read_text(encoding="utf-8"))["conditions"][0]["first_seen"],
+        )
+
+    def test_the_file_is_canonical_sorted_json_with_mode_0600_whatever_the_umask(self):
+        previous = os.umask(0o077 ^ 0o777)  # a permissive umask must not widen it
+        try:
+            scheduled_state.write_standing(
+                self.root,
+                {
+                    ("unclassified_mail", None): STARTED,
+                    ("awaiting_operator_zip", "ZZZ9"): STARTED,
+                    ("awaiting_operator_zip", "AAA1"): FINISHED,
+                },
+            )
+        finally:
+            os.umask(previous)
+
+        self.assertEqual(0o600, stat.S_IMODE(self.path.stat().st_mode))
+        document = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual({"schema_version", "conditions"}, set(document))
+        self.assertEqual(
+            [
+                ("awaiting_operator_zip", "AAA1"),
+                ("awaiting_operator_zip", "ZZZ9"),
+                ("unclassified_mail", "scan"),
+            ],
+            [(item["code"], item["key"]) for item in document["conditions"]],
+        )
+        self.assertEqual(
+            json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+            + "\n",
+            self.path.read_text(encoding="utf-8"),
+        )
+
+    def test_a_write_leaves_no_temp_file_and_a_failed_write_leaves_none_either(self):
+        scheduled_state.write_standing(self.root, {self.ZIP_KEY: STARTED})
+        self.assertEqual(["standing.json"], sorted(p.name for p in self.root.iterdir()))
+
+        with mock.patch.object(scheduled_state.os, "replace", side_effect=OSError("nope")):
+            with self.assertRaises(StateWriteFailed):
+                scheduled_state.write_standing(self.root, {self.ZIP_KEY: FINISHED})
+
+        self.assertEqual(["standing.json"], sorted(p.name for p in self.root.iterdir()))
+        self.assertEqual({self.ZIP_KEY: STARTED}, scheduled_state.read_standing(self.root))
+
+    def test_an_empty_state_writes_a_valid_empty_file(self):
+        scheduled_state.write_standing(self.root, {})
+
+        self.assertEqual({}, scheduled_state.read_standing(self.root))
+        self.assertTrue(self.path.is_file())
+
+    def test_a_valid_hand_written_file_is_accepted(self):
+        self.put(self.document([self.condition(), self.condition(code="unclassified_mail", key="scan")]))
+
+        state = scheduled_state.read_standing(self.root)
+
+        self.assertEqual({self.ZIP_KEY, self.SCAN_KEY}, set(state))
+        self.assertEqual(
+            datetime(2026, 12, 1, tzinfo=timezone.utc), state[self.ZIP_KEY]
+        )
+
+    def test_garbage_and_non_json_are_invalid(self):
+        for text in (
+            "",
+            "{not json",
+            "null",
+            "[]",
+            '"standing"',
+            "\ufeff{}",
+            b"\xff\xfe\x00",
+            '{"schema_version":1,"conditions":[]} trailing',
+            '{"schema_version":1,"conditions":[],"conditions":[]}',
+            '{"schema_version":NaN,"conditions":[]}',
+        ):
+            with self.subTest(text=text):
+                self.assertInvalid(text)
+
+    def test_the_top_level_keys_must_be_exactly_the_two(self):
+        self.assertInvalid(json.dumps({"schema_version": 1}))
+        self.assertInvalid(json.dumps({"conditions": []}))
+        self.assertInvalid(self.document(extra=1))
+        self.assertInvalid(json.dumps({"schema_version": 1, "conditions": [], "other": 1}))
+
+    def test_another_schema_version_is_invalid(self):
+        for version in (2, 0, "1", 1.0, True, None):
+            with self.subTest(version=version):
+                self.assertInvalid(self.document(schema_version=version))
+
+    def test_conditions_must_be_a_list(self):
+        for value in ({}, "x", None, 3):
+            with self.subTest(value=value):
+                self.assertInvalid(
+                    json.dumps({"schema_version": 1, "conditions": value})
+                )
+
+    def test_a_condition_needs_exactly_its_three_keys(self):
+        self.assertInvalid(self.document([{"code": "awaiting_operator_zip", "key": "EXP001"}]))
+        self.assertInvalid(self.document([self.condition(extra=1)]))
+        self.assertInvalid(self.document(["EXP001"]))
+
+    def test_an_unknown_code_is_invalid(self):
+        for code in ("held_for_review", "standing_action_escalated", "", None, 7):
+            with self.subTest(code=code):
+                self.assertInvalid(self.document([self.condition(code=code)]))
+
+    def test_awaiting_operator_zip_needs_an_order_id_key(self):
+        for key in ("scan", "", "bad key", "a/b", "EXP-001", None, 5, "EXP001\n"):
+            with self.subTest(key=key):
+                self.assertInvalid(self.document([self.condition(key=key)]))
+
+    def test_unclassified_mail_is_keyed_by_scan_only(self):
+        for key in ("EXP001", "SCAN", "", None):
+            with self.subTest(key=key):
+                self.assertInvalid(
+                    self.document([self.condition(code="unclassified_mail", key=key)])
+                )
+
+    def test_a_first_seen_must_be_a_utc_timestamp(self):
+        for value in (
+            "2026-12-01T00:00:00",
+            "2026-12-01",
+            "2026-12-01T10:00:00+10:00",
+            "yesterday",
+            "",
+            None,
+            1764547200,
+            True,
+        ):
+            with self.subTest(value=value):
+                self.assertInvalid(self.document([self.condition(first_seen=value)]))
+
+    def test_a_z_suffixed_utc_timestamp_is_accepted(self):
+        self.put(self.document([self.condition(first_seen="2026-12-01T00:00:00Z")]))
+
+        self.assertEqual(
+            {self.ZIP_KEY: datetime(2026, 12, 1, tzinfo=timezone.utc)},
+            scheduled_state.read_standing(self.root),
+        )
+
+    def test_a_repeated_code_and_key_is_invalid(self):
+        self.assertInvalid(self.document([self.condition(), self.condition()]))
+        self.assertInvalid(
+            self.document(
+                [
+                    self.condition(first_seen="2026-12-01T00:00:00Z"),
+                    self.condition(first_seen="2026-12-02T00:00:00Z"),
+                ]
+            )
+        )
+
+    def test_more_than_the_bound_is_invalid_and_exactly_the_bound_is_valid(self):
+        def many(count):
+            return [
+                self.condition(key=f"ORD{index:05d}") for index in range(count)
+            ]
+
+        limit = scheduled_state.MAX_STANDING_CONDITIONS
+        self.put(self.document(many(limit)))
+        self.assertEqual(limit, len(scheduled_state.read_standing(self.root)))
+
+        self.assertInvalid(self.document(many(limit + 1)))
+
+    def test_an_oversized_file_is_invalid_without_being_parsed(self):
+        self.assertInvalid(b" " * (4 * 1024 * 1024))
+
+    def test_an_unreadable_path_is_invalid_not_empty(self):
+        self.path.mkdir()
+
+        with self.assertRaises(scheduled_state.StandingStateInvalid):
+            scheduled_state.read_standing(self.root)
+        self.assertTrue(self.path.is_dir())
+
+    def test_the_invalid_fault_carries_no_path_or_content(self):
+        self.put('{"secret": "TOPSECRET-VALUE"}')
+
+        with self.assertRaises(scheduled_state.StandingStateInvalid) as caught:
+            scheduled_state.read_standing(self.root)
+
+        self.assertEqual("standing_state_invalid", caught.exception.code)
+        self.assertEqual("standing_state_invalid", str(caught.exception))
+        self.assertNotIn("TOPSECRET", repr(caught.exception))
+        self.assertNotIn(str(self.root), repr(caught.exception))
+        self.assertIsNone(caught.exception.__cause__)
+
+    def test_a_state_the_reader_would_refuse_is_never_written(self):
+        for state in (
+            {("awaiting_operator_zip", None): STARTED},
+            {("awaiting_operator_zip", "scan"): STARTED},
+            {("awaiting_operator_zip", "bad key"): STARTED},
+            {("unclassified_mail", "EXP001"): STARTED},
+            {("held_for_review", "EXP001"): STARTED},
+        ):
+            with self.subTest(state=state):
+                with self.assertRaises(ValueError):
+                    scheduled_state.write_standing(self.root, state)
+                self.assertEqual([], list(self.root.iterdir()))
+
+    def test_a_naive_datetime_is_never_written(self):
+        with self.assertRaises(ValueError):
+            scheduled_state.write_standing(
+                self.root, {self.ZIP_KEY: datetime(2026, 12, 1)}
+            )
+        self.assertEqual([], list(self.root.iterdir()))
+
+    def test_the_state_module_does_not_import_the_cycle_module(self):
+        source = Path(scheduled_state.__file__).read_text(encoding="utf-8")
+        self.assertNotIn("from vicmap_acquire.scheduled import", source)
+        self.assertNotIn("from vicmap_acquire import scheduled\n", source)
+        self.assertNotIn("import vicmap_acquire.scheduled\n", source)
+
+
 if __name__ == "__main__":
     unittest.main()

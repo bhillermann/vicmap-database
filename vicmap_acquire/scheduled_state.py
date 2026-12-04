@@ -21,9 +21,21 @@ Reading never raises for content: a file that is absent, unreadable, not the
 schema-version-1 shape or carrying a malformed timestamp reads as "no
 ``last_success``", the stale direction (research Open Question 5).
 
+``standing.json`` (D-198) beside it is the standing-condition clock: for each
+standing condition, the UTC time the scheduled run first saw it. It is keyed by
+(condition code, order ID) with the scan-level key ``scan`` for the one
+condition that concerns no order, and it adds no database table. Deleting the
+file only restarts the clocks. A file that exists but cannot be trusted is
+never read as "empty" and never rewritten: :func:`read_standing` raises
+:class:`StandingStateInvalid` so the run fails loudly and the file stays for the
+operator, because silently restarting a clock would let a standing condition
+escape escalation by corrupting or truncating its own state.
+
 This module imports only the standard library and
 ``vicmap_acquire.evidence``, so importing it starts no connection, process or
-filesystem work.
+filesystem work. Standing state is exchanged as plain
+``(code, order ID or None)`` tuples so this module never imports
+``vicmap_acquire.scheduled`` (no cycle).
 """
 
 from __future__ import annotations
@@ -320,3 +332,162 @@ def read_last_success(config_root: Path) -> datetime | None:
     if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
         return None
     return parsed.astimezone(timezone.utc)
+
+
+# ------------------------------------------------------------ standing.json
+
+STANDING_FILE_NAME = "standing.json"
+STANDING_SCHEMA_VERSION = 1
+# Not read by monitors: only the orchestrator's own clocks live here.
+STANDING_MODE = 0o600
+STANDING_KEYS = frozenset({"schema_version", "conditions"})
+CONDITION_KEYS = frozenset({"code", "key", "first_seen"})
+# The key of the one standing condition that concerns no order (D-196).
+SCAN_KEY = "scan"
+# Bounds what a corrupted or hostile file can make this process hold.
+MAX_STANDING_CONDITIONS = 10000
+
+_AWAITING_OPERATOR_ZIP = "awaiting_operator_zip"
+_UNCLASSIFIED_MAIL = "unclassified_mail"
+# A condition renders to well under 200 bytes.
+_MAX_STANDING_BYTES = MAX_STANDING_CONDITIONS * 256 + 4096
+
+StandingState = Mapping[tuple[str, "str | None"], datetime]
+
+
+class StandingStateInvalid(RuntimeError):
+    """``standing.json`` exists but cannot be trusted. Closed fault: the code
+    is fixed and no path or file content rides along."""
+
+    code = "standing_state_invalid"
+
+    def __init__(self) -> None:
+        super().__init__(self.code)
+
+
+def _no_duplicate_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _reject_constant(_name: str) -> object:
+    raise ValueError("non-finite JSON constant")
+
+
+def _condition_key(code: str, order_id: str | None) -> str:
+    """The file key for a (code, order ID) condition, or ``ValueError``."""
+
+    evidence._require_closed(code, evidence._SCHEDULED_STANDING_CODES, "standing code")
+    if code == _UNCLASSIFIED_MAIL:
+        if order_id is not None:
+            raise ValueError("unclassified_mail is a scan-level condition")
+        return SCAN_KEY
+    if order_id is None or order_id == SCAN_KEY:
+        raise ValueError("an order condition needs an order ID, not the scan key")
+    return evidence._require_order_id(order_id)
+
+
+def _parse_condition(entry: object) -> tuple[tuple[str, str | None], datetime]:
+    if not isinstance(entry, dict) or set(entry) != CONDITION_KEYS:
+        raise ValueError("condition does not have the schema-version-1 keys")
+    code, key, first_seen = entry["code"], entry["key"], entry["first_seen"]
+    if not isinstance(code, str) or not isinstance(key, str):
+        raise ValueError("code and key must be strings")
+    evidence._require_closed(code, evidence._SCHEDULED_STANDING_CODES, "standing code")
+    if code == _UNCLASSIFIED_MAIL:
+        if key != SCAN_KEY:
+            raise ValueError("unclassified_mail is keyed by the scan key only")
+        order_id = None
+    else:
+        order_id = key
+        _condition_key(code, order_id)
+    if not isinstance(first_seen, str):
+        raise ValueError("first_seen must be a string")
+    parsed = datetime.fromisoformat(first_seen)
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        raise ValueError("first_seen must be a UTC timestamp")
+    return (code, order_id), parsed.astimezone(timezone.utc)
+
+
+def read_standing(config_root: Path) -> dict[tuple[str, str | None], datetime]:
+    """Read ``config_root/standing.json`` into ``{(code, order ID or None): first_seen}``.
+
+    An absent file is an empty state (the first run, or an operator deleted it
+    to restart the clocks). Anything else that is not exactly a valid
+    schema-version-1 file -- unreadable, not UTF-8 JSON, duplicate keys,
+    unknown or extra keys, another version, a code outside the two standing
+    codes, an order condition without a safe order ID, ``unclassified_mail``
+    with any key but ``scan``, a naive or non-UTC timestamp, a repeated
+    (code, key) or more than :data:`MAX_STANDING_CONDITIONS` entries -- raises
+    :class:`StandingStateInvalid`. It never returns a partial state.
+    """
+
+    path = Path(config_root) / STANDING_FILE_NAME
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(_MAX_STANDING_BYTES + 1)
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        raise StandingStateInvalid() from None
+    try:
+        if len(raw) > _MAX_STANDING_BYTES:
+            raise ValueError("standing file is too large")
+        document = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_no_duplicate_json_keys,
+            parse_constant=_reject_constant,
+        )
+        if not isinstance(document, dict) or set(document) != STANDING_KEYS:
+            raise ValueError("standing file does not have the schema-version-1 keys")
+        version = document["schema_version"]
+        if (
+            isinstance(version, bool)
+            or not isinstance(version, int)
+            or version != STANDING_SCHEMA_VERSION
+        ):
+            raise ValueError("unsupported schema version")
+        conditions = document["conditions"]
+        if not isinstance(conditions, list) or len(conditions) > MAX_STANDING_CONDITIONS:
+            raise ValueError("conditions must be a bounded list")
+        state: dict[tuple[str, str | None], datetime] = {}
+        for entry in conditions:
+            key, first_seen = _parse_condition(entry)
+            if key in state:
+                raise ValueError("duplicate condition")
+            state[key] = first_seen
+    except (UnicodeError, ValueError, RecursionError):
+        raise StandingStateInvalid() from None
+    return state
+
+
+def write_standing(config_root: Path, state: StandingState) -> None:
+    """Replace ``config_root/standing.json`` with ``state`` (mode 0600).
+
+    Conditions are written sorted by (code, key) in canonical JSON, through
+    the same atomic idiom as ``last-run.json``. A state this module would
+    refuse to read back raises ``ValueError`` instead of being written; a
+    filesystem fault raises :class:`StateWriteFailed`.
+    """
+
+    if len(state) > MAX_STANDING_CONDITIONS:
+        raise ValueError("too many standing conditions")
+    conditions = sorted(
+        (
+            {
+                "code": code,
+                "key": _condition_key(code, order_id),
+                "first_seen": evidence._require_utc_timestamp(first_seen),
+            }
+            for (code, order_id), first_seen in state.items()
+        ),
+        key=lambda item: (item["code"], item["key"]),
+    )
+    payload = {"schema_version": STANDING_SCHEMA_VERSION, "conditions": conditions}
+    _write_json_atomic(
+        Path(config_root), STANDING_FILE_NAME, payload, mode=STANDING_MODE
+    )
