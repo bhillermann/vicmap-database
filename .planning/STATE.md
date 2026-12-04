@@ -5,16 +5,16 @@ milestone_name: Scheduling
 current_phase: 11
 current_phase_name: Packaged Scheduled Run
 status: executing
-stopped_at: Completed 11-01-PLAN.md
-last_updated: "2026-12-04T02:57:51.319Z"
+stopped_at: Completed 11-02-PLAN.md
+last_updated: "2026-12-04T03:07:21.904Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 11 execution started
-state_head: 566e3018d6b3b4deb2bd4b3bea420a6adb032c76
+state_head: 12855d79f183a832b46a48a33a3c60f1cca31675
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 7
-  completed_plans: 1
+  completed_plans: 2
   percent: 0
 ---
 
@@ -48,7 +48,7 @@ See: .planning/PROJECT.md (updated 2026-11-30)
 ## Current Position
 
 Phase: 11 (Packaged Scheduled Run) — EXECUTING
-Plan: 2 of 7
+Plan: 3 of 7
 Status: Ready to execute
 Last activity: 2026-12-04 — Phase 11 execution started
 
@@ -57,8 +57,8 @@ Progress: [░░░░░░░░░░] 0%
 
 ## Session
 
-**Last session:** 2026-12-04T02:57:51.292Z
-**Stopped at:** Completed 11-01-PLAN.md
+**Last session:** 2026-12-04T03:07:21.874Z
+**Stopped at:** Completed 11-02-PLAN.md
 **Resume file:** None
 
 Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention covers superseded zips, reports and staging, not `runs/`)
@@ -136,6 +136,7 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 | Phase 10 P04 | 35min | 2 tasks | 2 files |
 | Phase 10 P05 | live proof (operator run) | 2 tasks | 1 files |
 | Phase 11 P01 | 12 min | 2 tasks | 8 files |
+| Phase 11 P02 | 14 min | 2 tasks | 5 files |
 
 ## Decisions
 
@@ -306,6 +307,8 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 - [v0.3] Resolved orders (Phase 15) come after email: RUN-02's exit contract in Phase 11 is what keeps standing conditions from failing the unit, and NOTIF-03 de-duplicates repeats. Promote Phase 15 if unattended runs show noise
 - [Phase 11]: 11-01: classification fails closed; child events are believed only when rebuilt through their own constructor and equal to the parsed object
 - [Phase 11]: 11-01: a nonexistent config directory is a preflight failure before any lock, because acquire_run_lock would mkdir a mistyped path
+- [Phase 11]: [scheduled] sits before the [batch] comment block so [batch] stays the last table — Keeps the batch note 'uncomment the two lines at the end of this file' true and the section-list pin simple
+- [Phase 11]: Scheduled state-file ignore patterns are unanchored — Covers the repository-root config root in the dev checkout and any nested config root
 
 ### Pending Todos
 

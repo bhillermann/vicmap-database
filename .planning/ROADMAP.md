@@ -55,14 +55,14 @@
   4. Every run leaves an atomic `last-run.json` with per-step outcomes, only closed-vocabulary failure codes and validated order IDs, and a `last_success` timestamp that external monitoring can read for staleness. The journal gets exactly one closed-vocabulary `run_finished` event carrying no secrets, hosts, paths, URLs or mail metadata
   5. The run keeps only the last N superseded zips per order (default 2). It deletes only strictly-named `superseded-<ts>` directories holding exactly the expected zip and sidecar, never a live `Order_*.zip`, never through a symlink, under the run lock, with a dry run available. It deletes report directories older than N days (default 90) and prunes staging older than N days (default 14, an operator-approved reversal of D-168 for scheduled runs only)
 
-**Plans**: 1/7 plans executed
+**Plans**: 2/7 plans executed
 
 Plans:
 **Wave 1**
 - [x] 11-01-PLAN.md — Tracer: run_scheduled end to end (step table, live runner, fail-closed classifier, last-run.json, run_finished), then locks, preflight and last_success carry-forward (wave 1)
 
 **Wave 2** *(blocked on Wave 1 completion)*
-- [ ] 11-02-PLAN.md — Ship the [scheduled] defaults in vicmap.toml, pin the loader contract and the symlinked config root, git-ignore the state files (wave 2)
+- [x] 11-02-PLAN.md — Ship the [scheduled] defaults in vicmap.toml, pin the loader contract and the symlinked config root, git-ignore the state files (wave 2)
 - [ ] 11-03-PLAN.md — prune_artifacts: superseded-zip and report retention with an independent oracle, retention vocabulary and reason-code pins (wave 2)
 - [ ] 11-04-PLAN.md — Exit contract: complete classification tables and aggregate, differential oracle with mutants, real-CLI contract tests (wave 2)
 
@@ -138,7 +138,7 @@ Phases execute in numeric order: 11 → 12 → 13 → 14 → 15
 
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
-| 11. Packaged Scheduled Run | v0.3 | 1/7 | In Progress | - |
+| 11. Packaged Scheduled Run | v0.3 | 2/7 | In Progress | - |
 | 12. NixOS Module | v0.3 | 0/TBD | Not started | - |
 | 13. Scoped Credential and Failure Email | v0.3 | 0/TBD | Not started | - |
 | 14. Database Server Readiness | v0.3 | 0/TBD | Not started | - |
