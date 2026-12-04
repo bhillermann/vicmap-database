@@ -499,7 +499,16 @@ class OperatorZipsConfigTest(_ConfigCase):
             self.assertTrue(line.startswith("#"), line)
         self.assertNotIn("[operator_zips]", SHIPPED)
         self.assertEqual(
-            ["batch", "database", "discovery", "download", "extraction", "inventory", "mailbox"],
+            [
+                "batch",
+                "database",
+                "discovery",
+                "download",
+                "extraction",
+                "inventory",
+                "mailbox",
+                "scheduled",
+            ],
             sorted(tomllib.loads(SHIPPED)),
         )
         self.assertNotIn("drop_dir =", SHIPPED)

@@ -86,6 +86,30 @@ report_dir = "reports"
 # ingested file is removed from the folder once its artifact and provenance
 # sidecar are committed; anything refused or ignored is left in place.
 
+# D-211: the scheduled run's retention and escalation policy. It is read only
+# by run_scheduled.py and prune_artifacts.py, and the Phase 12 module settings
+# render into it; it carries exactly these five integers and nothing else
+# (no host, path or credential). A scheduled run does four steps in this
+# order: retention, batch (which also ingests the drop folder), completion
+# check, staging prune. D-191: a failed step never stops the later ones.
+#
+# keep_superseded is how many superseded zip folders to keep per order
+# (RET-01); 0 keeps none. report_retention_days is the age in days after which
+# reports/<ts>/ folders are removed (RET-02). staging_retention_days is the age
+# passed to prune_staging as `--older-than <N>d --yes` in scheduled runs only,
+# an operator-approved reversal of D-168 (D-192); a hand-run prune_staging
+# still needs an explicit --older-than. run_retention_days is the age in days
+# after which run folders under runs/<ORDER_ID>/ are removed by the retention
+# step (D-214). standing_escalation_days is how long an order may wait for an
+# operator zip, or mail stay unclassified, before the scheduled run turns it
+# into a failure (D-197).
+[scheduled]
+keep_superseded = 2
+report_retention_days = 90
+staging_retention_days = 14
+run_retention_days = 14
+standing_escalation_days = 14
+
 # D-165: before unpacking a zip, the batch needs free space on the filesystem
 # holding runs/ of at least free_space_multiple times the zip's real size.
 # OK0VUZ measured 4.18 times (a 234 MB zip unpacked to 977 MB), so 5 leaves
