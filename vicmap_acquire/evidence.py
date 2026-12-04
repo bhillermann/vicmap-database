@@ -841,8 +841,9 @@ _SCHEDULED_CLEAN_OUTCOMES = frozenset(
     }
 )
 _RETENTION_MODES = frozenset({"list", "delete"})
-# 11-05 extends the kinds for runs/ retention (D-214).
-_RETENTION_KINDS = frozenset({"superseded", "report"})
+# 11-05 adds runs/ retention (D-214): the run and temp kinds, and the
+# D-216 disposition for an order's newest proof-only run directory.
+_RETENTION_KINDS = frozenset({"superseded", "report", "run", "temp"})
 _RETENTION_DISPOSITIONS = frozenset(
     {
         "would_delete",
@@ -850,10 +851,12 @@ _RETENTION_DISPOSITIONS = frozenset(
         "kept_within_keep",
         "kept_too_recent",
         "kept_changed",
+        "kept_latest_proof",
         "anomaly",
     }
 )
 _SUPERSEDED_DIRECTORY_NAME = re.compile(r"superseded-[0-9]{8}T[0-9]{12}Z")
+_TEMP_DIRECTORY_NAME = re.compile(r"\.tmp-[0-9]{8}T[0-9]{6}Z")
 
 
 # D-57: a non-spatial layer's geometry, SRID, and extent checks are recorded
@@ -2075,9 +2078,10 @@ class SuccessEvent(_SafeEvent):
         byte_count: int,
     ) -> "SuccessEvent":
         """D-210: one prune_artifacts line per reviewed entry. The name is
-        always a directory name this module validated: a strict superseded
-        or report name, or, for an anomaly only, whatever ``render_drop_file_name``
-        will safely show. Never a path."""
+        always a directory name this module validated: a strict superseded,
+        report, run or temp name (a run or temp name also needs its order
+        ID), or, for an anomaly only, whatever ``render_drop_file_name`` will
+        safely show. Never a path."""
 
         kind = _require_closed(kind, _RETENTION_KINDS, "kind")
         disposition = _require_closed(disposition, _RETENTION_DISPOSITIONS, "disposition")
@@ -2089,6 +2093,20 @@ class SuccessEvent(_SafeEvent):
             rendered_name = str.__str__(name)
         elif kind == "report" and (
             isinstance(name, str) and _REPORT_DIRECTORY_NAME.fullmatch(name) is not None
+        ):
+            rendered_name = str.__str__(name)
+        elif (
+            kind == "run"
+            and order_id is not None
+            and isinstance(name, str)
+            and _STAGING_RUN_TS.fullmatch(name) is not None
+        ):
+            rendered_name = str.__str__(name)
+        elif (
+            kind == "temp"
+            and order_id is not None
+            and isinstance(name, str)
+            and _TEMP_DIRECTORY_NAME.fullmatch(name) is not None
         ):
             rendered_name = str.__str__(name)
         else:

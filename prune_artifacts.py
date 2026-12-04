@@ -1,14 +1,25 @@
-"""List, and only on request delete, superseded zips and old reports (RET-01, RET-02).
+"""List, and only on request delete, superseded zips, old reports and old run directories.
 
-``prune_artifacts.py --config <path> [--yes]``
+``prune_artifacts.py --config <path> [--yes]`` (RET-01, RET-02, RET-04)
 
-Two kinds of leftovers grow without bound on an unattended machine: the
+Three kinds of leftovers grow without bound on an unattended machine: the
 ``artifacts/superseded-<ts>/`` directories ``ingest_zip.py`` and the batch
-create each time a newer delivery replaces an order's zip (RET-01), and the
-``reports/<ts>/`` directory every run writes (RET-02). This keeps the newest
-``[scheduled] keep_superseded`` superseded directories per order and removes
-report directories more than ``[scheduled] report_retention_days`` old. The
-scheduled run (``run_scheduled.py``) runs it with ``--yes`` as its first step.
+create each time a newer delivery replaces an order's zip (RET-01), the
+``reports/<ts>/`` directory every run writes (RET-02), and the run folders
+``runs/<ORDER_ID>/<run_ts>/`` and extraction leftovers
+``runs/<ORDER_ID>/.tmp-<run_ts>/`` the batch and the single-order CLIs leave
+(RET-04, D-214). This keeps the newest ``[scheduled] keep_superseded``
+superseded directories per order, removes report directories more than
+``[scheduled] report_retention_days`` old, and removes run and temp
+directories more than ``[scheduled] run_retention_days`` old. The scheduled
+run (``run_scheduled.py``) runs it with ``--yes`` as its first step.
+
+The runs/ proof rule is D-216 (operator-selected ``option-keep-latest-proof``):
+a published run directory keeps only the proof files ``recognise_published``
+and ``adopt_tables`` read, so the newest run directory of each order that
+holds only proof files is kept (``kept_latest_proof``) whatever its age; older
+proof-only run directories and old leftovers are removed. Nothing here needs
+a database connection.
 
 Without ``--yes`` it only lists (D-210): one ``artifact_retention_reviewed``
 line per reviewed entry, then one ``artifact_retention_finished`` line, and
@@ -17,13 +28,15 @@ listing would have marked ``would_delete``, printing each line as it goes.
 
 What is never touched (``vicmap_acquire.artifact_retention`` explains why):
 a live ``artifacts/Order_<ID>.zip`` or its ``.provenance.json``, the
-operator's ``artifacts/regression/`` directory, and every other name that is
-not a ``superseded-`` entry or a report timestamp. A symlink is never
-followed. An entry under a ``superseded-`` name that is not a real directory
-holding exactly the zip and its sidecar, and a report-shaped name that is not
-a real timestamp or not a real directory, is an anomaly (D-215): it is
-reported, left alone, and makes the run exit 1 with ``retention_anomaly``.
-The other candidates are still handled.
+operator's ``artifacts/regression/`` directory, ``runs/.batch.lock`` and every
+other name that is not a ``superseded-`` entry, a report timestamp or an order
+and run directory under ``runs/``. A symlink is never followed. An entry under
+a ``superseded-`` name that is not a real directory holding exactly the zip
+and its sidecar, a report-shaped name that is not a real timestamp or not a
+real directory, a ``runs/`` entry that is not a plain file, an order
+directory or (inside one) a strict run or temp directory, is an anomaly
+(D-215): it is reported, left alone, and makes the run exit 1 with
+``retention_anomaly``. The other candidates are still handled.
 
 The whole scan and delete runs under ``runs/.batch.lock``, the lock the batch
 and the single-order CLIs take, so no delivery can be mid-write: a held lock
@@ -82,8 +95,8 @@ def _render_failure_safely(event: SafeFailure) -> None:
 def _parse_args(argv):
     parser = argparse.ArgumentParser(
         description=(
-            "List superseded zips and old reports that retention would delete; "
-            "delete them only with --yes"
+            "List superseded zips, old reports and old run directories that "
+            "retention would delete; delete them only with --yes"
         )
     )
     parser.add_argument(
@@ -110,11 +123,15 @@ def _reviewed(item: retention.RetentionItem, disposition: str) -> SuccessEvent:
     )
 
 
-def _delete(artifacts_dir: Path, report_root: Path, item: retention.RetentionItem) -> bool:
+def _delete(
+    artifacts_dir: Path, report_root: Path, run_root: Path, item: retention.RetentionItem
+) -> bool:
     try:
         if item.kind == retention.KIND_SUPERSEDED:
             return retention.delete_superseded(artifacts_dir, item)
-        return retention.delete_report_directory(report_root, item)
+        if item.kind == retention.KIND_REPORT:
+            return retention.delete_report_directory(report_root, item)
+        return retention.delete_run_directory(run_root, item)
     except retention.RetentionDeleteFailed:
         raise _Stopped(SafeFailure(ReasonCode.RETENTION_DELETE_FAILED)) from None
 
@@ -153,6 +170,8 @@ def _run(args, clock: Callable[[], datetime]) -> int:
             artifacts_dir, keep=scheduled.keep_superseded
         ) + retention.plan_reports(
             report_root, now=now, older_than_days=scheduled.report_retention_days
+        ) + retention.plan_runs(
+            run_root, now=now, older_than_days=scheduled.run_retention_days
         )
         if not args.yes:
             # Every line is built (and validated) before anything prints.
@@ -166,7 +185,7 @@ def _run(args, clock: Callable[[], datetime]) -> int:
                 if not item.candidate:
                     render_success(_reviewed(item, item.disposition))
                     continue
-                if _delete(artifacts_dir, report_root, item):
+                if _delete(artifacts_dir, report_root, run_root, item):
                     deleted_count += 1
                     deleted_bytes += item.byte_count
                     render_success(_reviewed(item, retention.DELETED))

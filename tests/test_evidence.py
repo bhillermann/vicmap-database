@@ -3665,6 +3665,8 @@ class Phase11VocabularyTest(unittest.TestCase):
     NEW_EVENTS = ("run_finished", "artifact_retention_finished", "artifact_retention_reviewed")
     SUPERSEDED = "superseded-20261123T041025612568Z"
     REPORT = "20261123T041025612568Z"
+    RUN = "20261123T035401Z"
+    TEMP = ".tmp-20261123T035401Z"
 
     def _failure(self, event):
         stream = io.StringIO()
@@ -3809,7 +3811,7 @@ class Phase11VocabularyTest(unittest.TestCase):
             evidence._SCHEDULED_FAILURE_CODES,
         )
         self.assertEqual(frozenset({"list", "delete"}), evidence._RETENTION_MODES)
-        self.assertEqual(frozenset({"superseded", "report"}), evidence._RETENTION_KINDS)
+        self.assertEqual(frozenset({"superseded", "report", "run", "temp"}), evidence._RETENTION_KINDS)
         self.assertEqual(
             frozenset(
                 {
@@ -3818,6 +3820,7 @@ class Phase11VocabularyTest(unittest.TestCase):
                     "kept_within_keep",
                     "kept_too_recent",
                     "kept_changed",
+                    "kept_latest_proof",
                     "anomaly",
                 }
             ),
@@ -3984,6 +3987,69 @@ class Phase11VocabularyTest(unittest.TestCase):
             ),
         )
 
+    def test_retention_reviewed_renders_run_and_temp_lines(self):
+        self.assertEqual(
+            {
+                "event": "artifact_retention_reviewed",
+                "kind": "run",
+                "disposition": "kept_latest_proof",
+                "name": self.RUN,
+                "order_id": "A1B2C3",
+                "byte_count": 12,
+            },
+            self._success(
+                self._reviewed(kind="run", disposition="kept_latest_proof", name=self.RUN, byte_count=12)
+            ),
+        )
+        self.assertEqual(
+            {
+                "event": "artifact_retention_reviewed",
+                "kind": "temp",
+                "disposition": "would_delete",
+                "name": self.TEMP,
+                "order_id": "ZZ9",
+                "byte_count": 300,
+            },
+            self._success(
+                self._reviewed(kind="temp", name=self.TEMP, order_id="ZZ9", byte_count=300)
+            ),
+        )
+
+    def test_run_and_temp_lines_refuse_bad_values(self):
+        for overrides in (
+            {"kind": "run", "order_id": None},  # a run needs its order
+            {"kind": "temp", "name": self.TEMP, "order_id": None},
+            {"kind": "run", "name": "2026112T035401Z"},  # not strict, not an anomaly
+            {"kind": "run", "name": "20261123T035401z"},
+            {"kind": "run", "name": self.REPORT},  # a report name under the run kind
+            {"kind": "run", "name": self.TEMP},  # a temp name under the run kind
+            {"kind": "temp", "name": self.RUN},  # a run name under the temp kind
+            {"kind": "temp", "name": ".tmp-2026112T035401Z"},
+            {"kind": "temp", "name": ".tmp-20261123T035401Z/.."},
+            {"kind": "run", "name": "../20261123T035401Z"},
+            {"kind": "run", "name": self.RUN + "\n"},
+            {"kind": "run", "name": self.RUN, "order_id": "A-B"},
+            {"kind": "superseded", "name": self.RUN},
+            {"kind": "report", "name": self.TEMP, "order_id": None},
+        ):
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(ValueError):
+                    self._reviewed(**{**{"name": self.RUN}, **overrides})
+
+    def test_an_anomalous_run_or_temp_name_needs_no_order_and_is_rendered_safely(self):
+        for kind in ("run", "temp"):
+            for raw, rendered in (
+                ("scratch", "scratch"),
+                ("not-an-order!", "unrenderable_name"),
+                (".tmp-2026112T035401Z", ".tmp-2026112T035401Z"),
+                ("a/b", "unrenderable_name"),
+            ):
+                with self.subTest(kind=kind, raw=raw):
+                    event = self._success(
+                        self._reviewed(kind=kind, disposition="anomaly", name=raw, order_id=None, byte_count=0)
+                    )
+                    self.assertEqual((rendered, "anomaly", "not_applicable"), (event["name"], event["disposition"], event["order_id"]))
+
     def test_retention_reviewed_refuses_bad_values(self):
         for overrides in (
             {"kind": "runs"},
@@ -4033,6 +4099,8 @@ class Phase11VocabularyTest(unittest.TestCase):
             self._reviewed(),
             self._reviewed(kind="report", disposition="deleted", name=self.REPORT, order_id=None),
             self._reviewed(disposition="anomaly", name="a/b", order_id=None, byte_count=0),
+            self._reviewed(kind="run", disposition="kept_latest_proof", name=self.RUN),
+            self._reviewed(kind="temp", name=self.TEMP, order_id="ZZ9"),
         )
         for event in events:
             rendered = json.dumps(dict(event))

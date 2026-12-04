@@ -767,9 +767,9 @@ class PruneStagingContractTest(unittest.TestCase):
 class RetentionContractTest(unittest.TestCase):
     """The real ``prune_artifacts.main`` against ``classify_step("retention")``.
 
-    The trees carry no ``runs/`` run directories, so the run-directory kind the
-    retention plan adds alongside (11-05) cannot change any outcome here: only
-    superseded directories and the lock are exercised.
+    Superseded directories, the lock and (11-05) ``runs/`` run directories are
+    exercised: the run and temp kinds the retention plan adds must leave the
+    classification of a clean run ``ok`` and of an anomaly ``retention_anomaly``.
     """
 
     NOW = datetime(2026, 12, 4, 3, 0, 0, 500000, tzinfo=timezone.utc)
@@ -828,6 +828,41 @@ class RetentionContractTest(unittest.TestCase):
         (failure,) = _lines(stderr)
         self.assertEqual("retention_anomaly", failure["reason"])
         self.assertTrue((anomaly / "extra.txt").is_file())
+        result = scheduled.classify_step("retention", _step_run(code, stdout, stderr))
+        self.assertEqual("failed", result.outcome)
+        self.assertEqual(("retention_anomaly",), result.failure_codes)
+
+    def run_directory(self, order: str, moment: datetime, *, temp: bool = False) -> Path:
+        name = moment.strftime("%Y%m%dT%H%M%SZ")
+        directory = self.runs / order / ((".tmp-" if temp else "") + name)
+        directory.mkdir(parents=True)
+        (directory / "stage.bin").write_bytes(b"x" * 10)
+        return directory
+
+    def test_old_run_and_temp_directories_are_deleted_and_the_step_is_ok(self):
+        old_run = self.run_directory("A1B2C3", self.NOW - timedelta(days=30))
+        old_temp = self.run_directory("A1B2C3", self.NOW - timedelta(days=20), temp=True)
+        recent = self.run_directory("A1B2C3", self.NOW - timedelta(days=1))
+
+        code, stdout, stderr = self.run_prune()
+
+        self.assertEqual((0, ""), (code, stderr))
+        self.assertFalse(old_run.exists() or old_temp.exists())
+        self.assertTrue(recent.is_dir())
+        result = scheduled.classify_step("retention", _step_run(code, stdout, stderr))
+        self.assertEqual("ok", result.outcome)
+        self.assertEqual((), result.failure_codes)
+
+    def test_an_unexpected_entry_under_runs_is_a_retention_anomaly(self):
+        stray = self.runs / "A1B2C3" / "scratch"
+        stray.mkdir(parents=True)
+
+        code, stdout, stderr = self.run_prune()
+
+        self.assertEqual(1, code)
+        (failure,) = _lines(stderr)
+        self.assertEqual("retention_anomaly", failure["reason"])
+        self.assertTrue(stray.is_dir())
         result = scheduled.classify_step("retention", _step_run(code, stdout, stderr))
         self.assertEqual("failed", result.outcome)
         self.assertEqual(("retention_anomaly",), result.failure_codes)

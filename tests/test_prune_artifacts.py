@@ -1,4 +1,4 @@
-"""Tests for ``prune_artifacts.py`` (RET-01, RET-02, D-210, D-215).
+"""Tests for ``prune_artifacts.py`` (RET-01, RET-02, RET-04, D-210, D-215, D-216).
 
 Every tree and config lives in a temporary directory: the repository's own
 ``artifacts/``, ``reports/`` and ``runs/`` are never read or written. The
@@ -157,6 +157,37 @@ class _CliCase(unittest.TestCase):
             code = prune_artifacts.main(argv, clock=clock or (lambda: NOW))
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def proof_run(self, order, when, files=("manifest.json", "manifest.json.sha256", "summary.json")):
+        directory = self.runs / order / when.strftime("%Y%m%dT%H%M%SZ")
+        directory.mkdir(parents=True)
+        for name in files:
+            (directory / name).write_bytes(b"{}" * 4)
+        return directory
+
+    def leftover_run(self, order, when):
+        directory = self.proof_run(order, when, files=("summary.json",))
+        (directory / "stage").mkdir()
+        (directory / "stage" / "layer.gdb").write_bytes(b"x" * 400)
+        return directory
+
+    def temp_run(self, order, when):
+        directory = self.runs / order / (".tmp-" + when.strftime("%Y%m%dT%H%M%SZ"))
+        directory.mkdir(parents=True)
+        (directory / "extracted.bin").write_bytes(b"x" * 200)
+        return directory
+
+    def populate_runs(self):
+        """Two orders: A1B2C3 holds two old proof-only runs (the newer is the
+        latest proof), an old and a recent leftover and an old temp directory;
+        ZZ9 holds one ancient proof-only run."""
+
+        self.proof_old = self.proof_run("A1B2C3", NOW - timedelta(days=60))
+        self.proof_latest = self.proof_run("A1B2C3", NOW - timedelta(days=40))
+        self.leftover_old = self.leftover_run("A1B2C3", NOW - timedelta(days=30))
+        self.leftover_recent = self.leftover_run("A1B2C3", NOW - timedelta(days=2))
+        self.temp_old = self.temp_run("A1B2C3", NOW - timedelta(days=20))
+        self.proof_ancient = self.proof_run("ZZ9", NOW - timedelta(days=300))
+
     def populate(self):
         """Three superseded directories for one order (keep 2 deletes T1), one
         old and one recent report, the live pair and the regression directory."""
@@ -307,6 +338,189 @@ class DeleteModeTest(_CliCase):
         (summary,) = [e for e in events if e["event"] == "artifact_retention_finished"]
         self.assertEqual((1, 0), (summary["candidate_count"], summary["deleted_count"]))
         self.assertTrue((self.artifacts / f"superseded-{report_directory_name(T1)}").is_dir())
+
+
+class RunsRetentionTest(_CliCase):
+    """RET-04, D-214, D-216: runs/<ORDER_ID>/<run_ts>/ retention."""
+
+    EXPECTED = {
+        ("run", "would_delete", "A1B2C3", "20261005T030000Z"),  # NOW - 60 days
+        ("run", "kept_latest_proof", "A1B2C3", "20261025T030000Z"),  # NOW - 40 days
+        ("run", "would_delete", "A1B2C3", "20261104T030000Z"),  # NOW - 30 days
+        ("run", "kept_too_recent", "A1B2C3", "20261202T030000Z"),  # NOW - 2 days
+        ("temp", "would_delete", "A1B2C3", ".tmp-20261114T030000Z"),  # NOW - 20 days
+        ("run", "kept_latest_proof", "ZZ9", "20260207T030000Z"),  # NOW - 300 days
+    }
+
+    def runs_lines(self, stdout):
+        return {
+            (e["kind"], e["disposition"], e["order_id"], e["name"])
+            for e in _events(stdout)
+            if e["event"] == "artifact_retention_reviewed" and e["kind"] in ("run", "temp")
+        }
+
+    def test_a_dry_run_lists_every_run_with_its_disposition_and_changes_nothing(self):
+        self.populate_runs()
+        before = _snapshot(self.root)
+        code, stdout, stderr = self.run_main()
+        self.assertEqual((0, ""), (code, stderr))
+        self.assertEqual(before, _snapshot(self.root))
+        self.assertEqual(self.EXPECTED, self.runs_lines(stdout))
+        (summary,) = [e for e in _events(stdout) if e["event"] == "artifact_retention_finished"]
+        self.assertEqual(("list", 6, 3, 0, 0), tuple(summary[k] for k in ("mode", "reviewed_count", "candidate_count", "deleted_count", "anomaly_count")))
+        self.assertEqual(14, summary["run_retention_days"])
+        self.assertEqual("artifact_retention_finished", _events(stdout)[-1]["event"])
+
+    def test_yes_deletes_exactly_the_would_delete_run_and_temp_directories(self):
+        self.populate_runs()
+        before = _snapshot(self.root)
+        code, stdout, stderr = self.run_main("--yes")
+        self.assertEqual((0, ""), (code, stderr))
+        after = _snapshot(self.root)
+        gone = set(before) - set(after)
+        self.assertEqual(set(), set(after) - set(before))
+        expected_gone = set()
+        for directory in (self.proof_old, self.leftover_old, self.temp_old):
+            relative = str(directory.relative_to(self.root))
+            expected_gone |= {name for name in before if name == relative or name.startswith(relative + "/")}
+        self.assertEqual(expected_gone, gone)
+        for directory in (self.proof_latest, self.leftover_recent, self.proof_ancient):
+            self.assertTrue(directory.is_dir())
+        # The order directories and the lock file survive.
+        self.assertTrue((self.runs / "A1B2C3").is_dir() and (self.runs / "ZZ9").is_dir())
+        self.assertEqual(before["runs/.batch.lock"], after["runs/.batch.lock"])
+        events = _events(stdout)
+        deleted = {
+            (e["kind"], e["name"]) for e in events
+            if e["event"] == "artifact_retention_reviewed" and e["disposition"] == "deleted"
+        }
+        self.assertEqual(
+            {("run", self.proof_old.name), ("run", self.leftover_old.name), ("temp", self.temp_old.name)}, deleted
+        )
+        (summary,) = [e for e in events if e["event"] == "artifact_retention_finished"]
+        self.assertEqual(("delete", 3, 3), (summary["mode"], summary["candidate_count"], summary["deleted_count"]))
+        self.assertEqual(summary["candidate_bytes"], summary["deleted_bytes"])
+
+    def test_a_second_run_finds_nothing_to_do(self):
+        self.populate_runs()
+        self.run_main("--yes")
+        code, stdout, _stderr = self.run_main("--yes")
+        self.assertEqual(0, code)
+        (summary,) = [e for e in _events(stdout) if e["event"] == "artifact_retention_finished"]
+        self.assertEqual((0, 0), (summary["candidate_count"], summary["deleted_count"]))
+        self.assertEqual(
+            {line for line in self.EXPECTED if line[1] != "would_delete"}, self.runs_lines(stdout)
+        )
+
+    def test_the_configured_run_retention_days_is_the_threshold(self):
+        self.config = _write_config(self.root, run_retention_days=45)
+        self.populate_runs()
+        _code, stdout, _stderr = self.run_main()
+        self.assertEqual(
+            {
+                ("run", "would_delete", "A1B2C3", "20261005T030000Z"),
+                ("run", "kept_latest_proof", "A1B2C3", "20261025T030000Z"),
+                ("run", "kept_too_recent", "A1B2C3", "20261104T030000Z"),
+                ("run", "kept_too_recent", "A1B2C3", "20261202T030000Z"),
+                ("temp", "kept_too_recent", "A1B2C3", ".tmp-20261114T030000Z"),
+                ("run", "kept_latest_proof", "ZZ9", "20260207T030000Z"),
+            },
+            self.runs_lines(stdout),
+        )
+
+    def test_a_symlinked_order_directory_is_an_anomaly_and_never_followed(self):
+        self.populate_runs()
+        target = self.root / "elsewhere"
+        (target / "20261005T030000Z").mkdir(parents=True)
+        (target / "20261005T030000Z" / "precious.txt").write_bytes(b"keep")
+        os.symlink(target, self.runs / "LINKED1")
+        before_target = _snapshot(target)
+        code, stdout, stderr = self.run_main("--yes")
+        self.assertEqual(1, code)
+        (failure,) = _events(stderr)
+        self.assertEqual("retention_anomaly", failure["reason"])
+        self.assertEqual(before_target, _snapshot(target))
+        self.assertTrue(os.path.islink(self.runs / "LINKED1"))
+        anomalies = [e for e in _events(stdout) if e.get("disposition") == "anomaly"]
+        self.assertEqual([("run", "LINKED1", "not_applicable")], [(e["kind"], e["name"], e["order_id"]) for e in anomalies])
+        # The other candidates are still handled.
+        self.assertFalse(self.proof_old.exists())
+        self.assertFalse(self.temp_old.exists())
+        (summary,) = [e for e in _events(stdout) if e["event"] == "artifact_retention_finished"]
+        self.assertEqual((1, 3), (summary["anomaly_count"], summary["deleted_count"]))
+
+    def test_an_anomaly_in_a_dry_run_exits_one_and_changes_nothing(self):
+        self.populate_runs()
+        (self.runs / "A1B2C3" / "scratch").mkdir()
+        (self.runs / "not-an-order!").mkdir()
+        before = _snapshot(self.root)
+        code, stdout, stderr = self.run_main()
+        self.assertEqual(1, code)
+        self.assertEqual("retention_anomaly", _events(stderr)[0]["reason"])
+        self.assertEqual(before, _snapshot(self.root))
+        anomalies = {(e["order_id"], e["name"]) for e in _events(stdout) if e.get("disposition") == "anomaly"}
+        self.assertEqual({("A1B2C3", "scratch"), ("not_applicable", "unrenderable_name")}, anomalies)
+
+    def test_the_plain_lock_file_and_other_plain_files_are_not_reviewed(self):
+        (self.runs / "notes.txt").write_bytes(b"x")
+        code, stdout, _stderr = self.run_main()
+        self.assertEqual(0, code)
+        self.assertEqual([], [e for e in _events(stdout) if e["event"] == "artifact_retention_reviewed"])
+
+    def test_a_held_lock_refuses_before_runs_is_planned_or_touched(self):
+        self.populate_runs()
+        holder = _Holder(self.runs)
+        self.addCleanup(holder.kill)
+        before = _snapshot(self.root)
+        with mock.patch.object(artifact_retention, "plan_runs") as planned:
+            code, stdout, stderr = self.run_main("--yes")
+        self.assertEqual(1, code)
+        self.assertEqual("", stdout)
+        self.assertEqual("batch_lock_held", _events(stderr)[0]["reason"])
+        planned.assert_not_called()
+        self.assertEqual(
+            {k: v for k, v in before.items() if k.startswith("runs/") and k != "runs/.batch.lock"},
+            {k: v for k, v in _snapshot(self.root).items() if k.startswith("runs/") and k != "runs/.batch.lock"},
+        )
+
+    def test_a_run_directory_that_changed_is_kept_changed_and_not_counted_deleted(self):
+        self.populate_runs()
+        with mock.patch.object(artifact_retention, "delete_run_directory", return_value=False):
+            code, stdout, stderr = self.run_main("--yes")
+        self.assertEqual((0, ""), (code, stderr))
+        changed = [e for e in _events(stdout) if e.get("disposition") == "kept_changed"]
+        self.assertEqual(3, len(changed))
+        (summary,) = [e for e in _events(stdout) if e["event"] == "artifact_retention_finished"]
+        self.assertEqual((3, 0), (summary["candidate_count"], summary["deleted_count"]))
+        self.assertTrue(self.proof_old.is_dir())
+
+    def test_the_first_failed_run_delete_stops_the_run(self):
+        self.populate_runs()
+        with mock.patch.object(
+            artifact_retention, "delete_run_directory", side_effect=artifact_retention.RetentionDeleteFailed()
+        ):
+            code, stdout, stderr = self.run_main("--yes")
+        self.assertEqual(1, code)
+        self.assertEqual("retention_delete_failed", _events(stderr)[0]["reason"])
+        self.assertEqual([], [e for e in _events(stdout) if e["event"] == "artifact_retention_finished"])
+        for directory in (self.proof_old, self.leftover_old, self.temp_old):
+            self.assertTrue(directory.is_dir())
+
+    def test_it_needs_no_database_connection(self):
+        self.populate_runs()
+        with mock.patch("socket.socket.connect", side_effect=AssertionError("network used")):
+            code, _stdout, stderr = self.run_main("--yes")
+        self.assertEqual((0, ""), (code, stderr))
+        self.assertFalse(self.proof_old.exists())
+
+    def test_the_run_lines_carry_no_path(self):
+        self.populate_runs()
+        (self.runs / "A1B2C3" / "a b").mkdir()
+        for extra in ((), ("--yes",)):
+            _code, stdout, stderr = self.run_main(*extra)
+            for text in (stdout, stderr):
+                self.assertNotIn("/", text)
+                self.assertNotIn(str(self.root), text)
 
 
 class AnomalyTest(_CliCase):
