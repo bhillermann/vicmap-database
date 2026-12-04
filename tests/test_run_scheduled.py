@@ -802,8 +802,10 @@ class RunFinishedEventTest(unittest.TestCase):
             dict(evidence._SCHEDULED_OUTCOME_EXIT_CODES),
         )
 
-    def test_the_new_vocabulary_adds_no_reason_code_or_stage(self):
-        self.assertEqual((93, 24), (len(list(ReasonCode)), len(list(evidence.Stage))))
+    def test_the_scheduled_events_add_no_stage_and_only_the_two_retention_reasons(self):
+        # 93 at 11-01 (run_finished and artifact_retention_finished added no
+        # reason); 11-03 added retention_anomaly and retention_delete_failed.
+        self.assertEqual((95, 24), (len(list(ReasonCode)), len(list(evidence.Stage))))
 
 
 class ArtifactRetentionFinishedEventTest(unittest.TestCase):

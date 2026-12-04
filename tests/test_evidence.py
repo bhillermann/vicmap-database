@@ -336,6 +336,8 @@ class EvidenceContractTest(unittest.TestCase):
             "batch_artifact_order_conflict": "db_audit",
             "batch_cleanup_failed": "batch",
             "completion_report_write_failed": "batch",
+            "retention_anomaly": "batch",
+            "retention_delete_failed": "batch",
         }
         self.assertEqual(expected, evidence.reason_stage_vocabulary())
         self.assertEqual(set(expected.values()), {stage.value for stage in evidence.Stage})
@@ -1855,9 +1857,9 @@ class Phase051VocabularyTest(unittest.TestCase):
             "publication_summary", evidence.Stage.PUBLICATION_SUMMARY.value
         )
 
-    def test_totals_are_24_stages_and_93_reasons(self):
+    def test_totals_are_24_stages_and_95_reasons(self):
         self.assertEqual(24, len(list(evidence.Stage)))
-        self.assertEqual(93, len(list(evidence.ReasonCode)))
+        self.assertEqual(95, len(list(evidence.ReasonCode)))
 
     def test_each_new_reason_renders_exactly_event_stage_reason_hint(self):
         for reason in (
@@ -1943,9 +1945,9 @@ class Phase07VocabularyTest(unittest.TestCase):
                     self._rendered(evidence.SafeFailure(evidence.ReasonCode(reason))),
                 )
 
-    def test_totals_are_24_stages_and_93_reasons(self):
+    def test_totals_are_24_stages_and_95_reasons(self):
         self.assertEqual(24, len(list(evidence.Stage)))
-        self.assertEqual(93, len(list(evidence.ReasonCode)))
+        self.assertEqual(95, len(list(evidence.ReasonCode)))
 
     def test_safe_failure_names_the_table_and_its_owner(self):
         payload = self._rendered(
@@ -2105,9 +2107,9 @@ class Phase06VocabularyTest(unittest.TestCase):
             stream.getvalue(),
         )
 
-    def test_totals_are_24_stages_and_93_reasons(self):
+    def test_totals_are_24_stages_and_95_reasons(self):
         self.assertEqual(24, len(list(evidence.Stage)))
-        self.assertEqual(93, len(list(evidence.ReasonCode)))
+        self.assertEqual(95, len(list(evidence.ReasonCode)))
 
     def test_success_event_renders_exactly_the_documented_keys(self):
         stream = io.StringIO()
@@ -2593,9 +2595,9 @@ class Phase08VocabularyTest(unittest.TestCase):
                     self._rendered(evidence.SafeFailure(evidence.ReasonCode(reason))),
                 )
 
-    def test_totals_are_24_stages_and_93_reasons(self):
+    def test_totals_are_24_stages_and_95_reasons(self):
         self.assertEqual(24, len(list(evidence.Stage)))
-        self.assertEqual(93, len(list(evidence.ReasonCode)))
+        self.assertEqual(95, len(list(evidence.ReasonCode)))
 
     def test_success_event_values_are_never_stage_values(self):
         stages = {stage.value for stage in evidence.Stage}
@@ -2874,9 +2876,9 @@ class Phase09VocabularyTest(unittest.TestCase):
                     self._rendered(evidence.SafeFailure(evidence.ReasonCode(reason))),
                 )
 
-    def test_totals_are_24_stages_and_93_reasons(self):
+    def test_totals_are_24_stages_and_95_reasons(self):
         self.assertEqual(24, len(list(evidence.Stage)))
-        self.assertEqual(93, len(list(evidence.ReasonCode)))
+        self.assertEqual(95, len(list(evidence.ReasonCode)))
 
     def test_success_event_values_are_never_stage_values(self):
         stages = {stage.value for stage in evidence.Stage}
@@ -3334,9 +3336,9 @@ class Phase10VocabularyTest(unittest.TestCase):
         self.assertEqual({stage.value for stage in evidence.Stage}, used_stages)
         self.assertEqual(set(evidence.ReasonCode), set(evidence._FAILURE_POLICY))
 
-    def test_totals_are_24_stages_and_93_reasons(self):
+    def test_totals_are_24_stages_and_95_reasons(self):
         self.assertEqual(24, len(list(evidence.Stage)))
-        self.assertEqual(93, len(list(evidence.ReasonCode)))
+        self.assertEqual(95, len(list(evidence.ReasonCode)))
 
     def test_success_event_values_are_never_stage_values(self):
         stages = {stage.value for stage in evidence.Stage}
@@ -3641,6 +3643,400 @@ class CompletionEventTest(unittest.TestCase):
         for event in events:
             with self.subTest(event=dict(event)["event"]):
                 rendered = json.dumps(dict(event))
+                for forbidden in ("/", "http", "graph_message_id", "subject", "url"):
+                    self.assertNotIn(forbidden, rendered)
+
+
+class Phase11VocabularyTest(unittest.TestCase):
+    """11-03: the two Phase 11 retention reasons, the three Phase 11 events
+    and every Phase 11 closed set, pinned as literals so a drift in this
+    module breaks a test."""
+
+    NEW_REASONS = {
+        "retention_anomaly": (
+            "batch",
+            "review_the_retention_anomalies_then_rerun",
+        ),
+        "retention_delete_failed": (
+            "batch",
+            "check_the_retention_directories_are_writable_then_rerun",
+        ),
+    }
+    NEW_EVENTS = ("run_finished", "artifact_retention_finished", "artifact_retention_reviewed")
+    SUPERSEDED = "superseded-20261123T041025612568Z"
+    REPORT = "20261123T041025612568Z"
+
+    def _failure(self, event):
+        stream = io.StringIO()
+        evidence.render_failure(event, stream=stream)
+        return json.loads(stream.getvalue())
+
+    def _success(self, event):
+        stream = io.StringIO()
+        evidence.render_success(event, stream=stream)
+        return json.loads(stream.getvalue())
+
+    def _run_finished(self, **overrides):
+        values = dict(
+            outcome="completed",
+            exit_code=0,
+            steps=(("retention", "ok"), ("batch", "ok"), ("completion", "ok"), ("staging_prune", "ok")),
+            failure_codes=(),
+            standing_codes=(),
+            failed_order_ids=(),
+            standing_order_ids=(),
+            standing_action_count=0,
+            report_directory=None,
+        )
+        values.update(overrides)
+        return evidence.SuccessEvent.run_finished(**values)
+
+    def _finished(self, **overrides):
+        values = dict(
+            mode="list",
+            keep_superseded=2,
+            report_retention_days=90,
+            run_retention_days=30,
+            reviewed_count=4,
+            candidate_count=2,
+            candidate_bytes=300,
+            deleted_count=0,
+            deleted_bytes=0,
+            anomaly_count=1,
+        )
+        values.update(overrides)
+        return evidence.SuccessEvent.artifact_retention_finished(**values)
+
+    def _reviewed(self, **overrides):
+        values = dict(
+            kind="superseded",
+            disposition="would_delete",
+            name=self.SUPERSEDED,
+            order_id="A1B2C3",
+            byte_count=120,
+        )
+        values.update(overrides)
+        return evidence.SuccessEvent.artifact_retention_reviewed(**values)
+
+    # -- the two reasons
+
+    def test_there_are_exactly_two_new_reasons(self):
+        self.assertEqual(2, len(self.NEW_REASONS))
+
+    def test_the_new_reasons_extend_the_closed_vocabulary(self):
+        vocabulary = evidence.reason_stage_vocabulary()
+        for reason, (stage, _hint) in self.NEW_REASONS.items():
+            self.assertEqual(stage, vocabulary.get(reason))
+
+    def test_each_new_reason_renders_exactly_event_stage_reason_hint(self):
+        for reason, (stage, hint) in self.NEW_REASONS.items():
+            self.assertEqual(
+                {"event": "failure", "hint": hint, "reason": reason, "stage": stage},
+                self._failure(evidence.SafeFailure(evidence.ReasonCode(reason))),
+            )
+
+    def test_every_stage_is_reachable_and_the_vocabulary_is_total(self):
+        used_stages = {stage.value for stage, _ in evidence._FAILURE_POLICY.values()}
+        self.assertEqual({stage.value for stage in evidence.Stage}, used_stages)
+        self.assertEqual(set(evidence.ReasonCode), set(evidence._FAILURE_POLICY))
+
+    def test_the_vocabulary_totals_are_24_stages_and_95_reasons(self):
+        self.assertEqual(24, len(list(evidence.Stage)))
+        self.assertEqual(95, len(list(evidence.ReasonCode)))
+
+    def test_success_event_names_are_never_stage_values(self):
+        stages = {stage.value for stage in evidence.Stage}
+        for value in self.NEW_EVENTS:
+            with self.subTest(value=value):
+                self.assertNotIn(value, stages)
+
+    # -- the closed sets, as literals
+
+    def test_the_phase_11_closed_sets_are_pinned(self):
+        self.assertEqual(
+            frozenset({"retention", "batch", "completion", "staging_prune"}),
+            evidence._SCHEDULED_STEPS,
+        )
+        self.assertEqual(
+            frozenset({"ok", "standing", "failed", "skipped", "killed", "not_run"}),
+            evidence._SCHEDULED_STEP_OUTCOMES,
+        )
+        self.assertEqual(
+            frozenset(
+                {
+                    "completed",
+                    "completed_with_standing_actions",
+                    "completed_with_skips",
+                    "skipped_lock_held",
+                    "failed",
+                    "preflight_failed",
+                    "killed",
+                }
+            ),
+            evidence._SCHEDULED_OUTCOMES,
+        )
+        self.assertEqual(
+            {
+                "completed": 0,
+                "completed_with_standing_actions": 0,
+                "completed_with_skips": 0,
+                "skipped_lock_held": 0,
+                "failed": 1,
+                "preflight_failed": 1,
+                "killed": 143,
+            },
+            dict(evidence._SCHEDULED_OUTCOME_EXIT_CODES),
+        )
+        self.assertEqual(
+            frozenset({"awaiting_operator_zip", "unclassified_mail"}),
+            evidence._SCHEDULED_STANDING_CODES,
+        )
+        self.assertEqual(
+            frozenset(
+                {
+                    "step_output_unrecognised",
+                    "step_killed",
+                    "held_for_review",
+                    "completion_incomplete",
+                    "completion_no_orders",
+                    "standing_action_escalated",
+                    "standing_state_invalid",
+                    "state_write_failed",
+                    "secrets_missing",
+                    "scheduled_lock_unavailable",
+                }
+            ),
+            evidence._SCHEDULED_FAILURE_CODES,
+        )
+        self.assertEqual(frozenset({"list", "delete"}), evidence._RETENTION_MODES)
+        self.assertEqual(frozenset({"superseded", "report"}), evidence._RETENTION_KINDS)
+        self.assertEqual(
+            frozenset(
+                {
+                    "would_delete",
+                    "deleted",
+                    "kept_within_keep",
+                    "kept_too_recent",
+                    "kept_changed",
+                    "anomaly",
+                }
+            ),
+            evidence._RETENTION_DISPOSITIONS,
+        )
+
+    def test_the_scheduled_failure_codes_are_disjoint_from_reasons_and_stages(self):
+        reasons = {reason.value for reason in evidence.ReasonCode}
+        stages = {stage.value for stage in evidence.Stage}
+        self.assertEqual(set(), evidence._SCHEDULED_FAILURE_CODES & reasons)
+        self.assertEqual(set(), evidence._SCHEDULED_FAILURE_CODES & stages)
+
+    # -- run_finished
+
+    def test_run_finished_renders_the_pinned_keys(self):
+        self.assertEqual(
+            {
+                "event",
+                "outcome",
+                "exit_code",
+                "steps",
+                "failure_codes",
+                "standing_codes",
+                "failed_order_ids",
+                "standing_order_ids",
+                "failed_order_count",
+                "standing_action_count",
+                "report_directory",
+            },
+            set(self._success(self._run_finished())),
+        )
+
+    def test_run_finished_exit_code_must_match_the_outcome(self):
+        for outcome, code in evidence._SCHEDULED_OUTCOME_EXIT_CODES.items():
+            wrong = code + 1
+            with self.subTest(outcome=outcome):
+                with self.assertRaises(ValueError):
+                    self._run_finished(
+                        outcome=outcome,
+                        exit_code=wrong,
+                        failure_codes=("step_killed",),
+                        standing_action_count=1,
+                    )
+
+    def test_run_finished_refuses_unknown_codes_and_outcomes(self):
+        for overrides in (
+            {"failure_codes": ("not_a_code",), "outcome": "failed", "exit_code": 1},
+            {"standing_codes": ("not_a_standing_code",)},
+            {"steps": (("retention", "exploded"),)},
+            {"steps": (("not_a_step", "ok"),)},
+            {"outcome": "not_an_outcome"},
+        ):
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(ValueError):
+                    self._run_finished(**overrides)
+
+    def test_run_finished_completed_cannot_carry_a_failure_code_or_standing_count(self):
+        with self.assertRaises(ValueError):
+            self._run_finished(failure_codes=("step_killed",))
+        with self.assertRaises(ValueError):
+            self._run_finished(standing_action_count=1)
+
+    def test_run_finished_failed_needs_a_failure_code(self):
+        with self.assertRaises(ValueError):
+            self._run_finished(outcome="failed", exit_code=1)
+        rendered = self._success(
+            self._run_finished(outcome="failed", exit_code=1, failure_codes=("retention_anomaly",))
+        )
+        self.assertEqual(["retention_anomaly"], rendered["failure_codes"])
+
+    def test_run_finished_lists_come_back_sorted_and_deduplicated(self):
+        rendered = self._success(
+            self._run_finished(
+                outcome="failed",
+                exit_code=1,
+                failure_codes=("step_killed", "held_for_review", "step_killed"),
+                failed_order_ids=("ZZ9", "A1", "ZZ9"),
+            )
+        )
+        self.assertEqual(["held_for_review", "step_killed"], rendered["failure_codes"])
+        self.assertEqual(["A1", "ZZ9"], rendered["failed_order_ids"])
+        self.assertEqual(2, rendered["failed_order_count"])
+
+    def test_run_finished_report_directory_none_renders_not_applicable(self):
+        self.assertEqual("not_applicable", self._success(self._run_finished())["report_directory"])
+        self.assertEqual(
+            self.REPORT,
+            self._success(self._run_finished(report_directory=self.REPORT))["report_directory"],
+        )
+
+    # -- artifact_retention_finished
+
+    def test_retention_finished_renders_the_pinned_keys(self):
+        self.assertEqual(
+            {
+                "event",
+                "mode",
+                "keep_superseded",
+                "report_retention_days",
+                "run_retention_days",
+                "reviewed_count",
+                "candidate_count",
+                "candidate_bytes",
+                "deleted_count",
+                "deleted_bytes",
+                "anomaly_count",
+            },
+            set(self._success(self._finished())),
+        )
+
+    def test_retention_finished_count_orderings(self):
+        for overrides in (
+            {"candidate_count": 5},  # more candidates than reviewed
+            {"anomaly_count": 5},
+            {"mode": "delete", "deleted_count": 3},  # more deleted than candidates
+            {"mode": "delete", "deleted_bytes": 301},
+            {"mode": "list", "deleted_count": 1},  # a list run deletes nothing
+            {"mode": "list", "deleted_bytes": 1},
+            {"mode": "unknown"},
+            {"reviewed_count": -1},
+            {"keep_superseded": True},
+        ):
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(ValueError):
+                    self._finished(**overrides)
+        self.assertEqual(
+            2,
+            self._success(self._finished(mode="delete", deleted_count=2, deleted_bytes=300))[
+                "deleted_count"
+            ],
+        )
+
+    # -- artifact_retention_reviewed
+
+    def test_retention_reviewed_renders_the_pinned_keys(self):
+        self.assertEqual(
+            {
+                "event": "artifact_retention_reviewed",
+                "kind": "superseded",
+                "disposition": "would_delete",
+                "name": self.SUPERSEDED,
+                "order_id": "A1B2C3",
+                "byte_count": 120,
+            },
+            self._success(self._reviewed()),
+        )
+        self.assertEqual(
+            {
+                "event": "artifact_retention_reviewed",
+                "kind": "report",
+                "disposition": "kept_too_recent",
+                "name": self.REPORT,
+                "order_id": "not_applicable",
+                "byte_count": 7,
+            },
+            self._success(
+                self._reviewed(
+                    kind="report",
+                    disposition="kept_too_recent",
+                    name=self.REPORT,
+                    order_id=None,
+                    byte_count=7,
+                )
+            ),
+        )
+
+    def test_retention_reviewed_refuses_bad_values(self):
+        for overrides in (
+            {"kind": "runs"},
+            {"disposition": "vanished"},
+            {"name": "superseded-2026112T041025612568Z"},  # not strict, not an anomaly
+            {"name": self.REPORT},  # a report name under the superseded kind
+            {"name": "../superseded-20261123T041025612568Z"},
+            {"order_id": "A-B"},
+            {"order_id": "a/b"},
+            {"byte_count": -1},
+            {"byte_count": True},
+            {"kind": "report", "name": self.SUPERSEDED, "order_id": None},
+        ):
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(ValueError):
+                    self._reviewed(**overrides)
+
+    def test_an_anomalous_name_goes_through_render_drop_file_name(self):
+        for raw, rendered in (
+            ("superseded-20261123T0410256Z", "superseded-20261123T0410256Z"),
+            ("superseded-2026/../etc", "unrenderable_name"),
+            ("superseded-\n", "unrenderable_name"),
+            ("superseded-\u2026", "unrenderable_name"),
+            ("x" * 65, "unrenderable_name"),
+            ("", "unrenderable_name"),
+        ):
+            with self.subTest(raw=raw):
+                event = self._success(
+                    self._reviewed(disposition="anomaly", name=raw, order_id=None, byte_count=0)
+                )
+                self.assertEqual(rendered, event["name"])
+                self.assertEqual("anomaly", event["disposition"])
+
+    # -- nothing the three new events print can carry a path, URL or identity
+
+    def test_the_three_new_events_carry_no_forbidden_text(self):
+        events = (
+            self._run_finished(),
+            self._run_finished(
+                outcome="failed",
+                exit_code=1,
+                failure_codes=("retention_anomaly", "step_killed"),
+                failed_order_ids=("A1B2C3",),
+                report_directory=self.REPORT,
+            ),
+            self._finished(),
+            self._reviewed(),
+            self._reviewed(kind="report", disposition="deleted", name=self.REPORT, order_id=None),
+            self._reviewed(disposition="anomaly", name="a/b", order_id=None, byte_count=0),
+        )
+        for event in events:
+            rendered = json.dumps(dict(event))
+            with self.subTest(event=dict(event)["event"]):
                 for forbidden in ("/", "http", "graph_message_id", "subject", "url"):
                     self.assertNotIn(forbidden, rendered)
 

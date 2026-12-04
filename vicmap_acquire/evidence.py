@@ -217,6 +217,9 @@ class ReasonCode(str, Enum):
     BATCH_CLEANUP_FAILED = "batch_cleanup_failed"
     # Phase 10 (D-185, D-190): the baseline completion check.
     COMPLETION_REPORT_WRITE_FAILED = "completion_report_write_failed"
+    # Phase 11 (D-210, D-215): artifact retention.
+    RETENTION_ANOMALY = "retention_anomaly"
+    RETENTION_DELETE_FAILED = "retention_delete_failed"
 
 
 _FAILURE_POLICY = MappingProxyType(
@@ -654,6 +657,16 @@ _FAILURE_POLICY = MappingProxyType(
             Stage.BATCH,
             "check_the_reports_directory_is_writable_then_rerun",
         ),
+        # Phase 11, D-215: an entry retention will not judge is reported and
+        # left alone; the operator tidies it and reruns.
+        ReasonCode.RETENTION_ANOMALY: (
+            Stage.BATCH,
+            "review_the_retention_anomalies_then_rerun",
+        ),
+        ReasonCode.RETENTION_DELETE_FAILED: (
+            Stage.BATCH,
+            "check_the_retention_directories_are_writable_then_rerun",
+        ),
     }
 )
 
@@ -828,6 +841,19 @@ _SCHEDULED_CLEAN_OUTCOMES = frozenset(
     }
 )
 _RETENTION_MODES = frozenset({"list", "delete"})
+# 11-05 extends the kinds for runs/ retention (D-214).
+_RETENTION_KINDS = frozenset({"superseded", "report"})
+_RETENTION_DISPOSITIONS = frozenset(
+    {
+        "would_delete",
+        "deleted",
+        "kept_within_keep",
+        "kept_too_recent",
+        "kept_changed",
+        "anomaly",
+    }
+)
+_SUPERSEDED_DIRECTORY_NAME = re.compile(r"superseded-[0-9]{8}T[0-9]{12}Z")
 
 
 # D-57: a non-spatial layer's geometry, SRID, and extent checks are recorded
@@ -2035,6 +2061,46 @@ class SuccessEvent(_SafeEvent):
                 "mode": mode,
                 **policy,
                 **counts,
+            }
+        )
+
+    @classmethod
+    def artifact_retention_reviewed(
+        cls,
+        *,
+        kind: str,
+        disposition: str,
+        name: str,
+        order_id: str | None = None,
+        byte_count: int,
+    ) -> "SuccessEvent":
+        """D-210: one prune_artifacts line per reviewed entry. The name is
+        always a directory name this module validated: a strict superseded
+        or report name, or, for an anomaly only, whatever ``render_drop_file_name``
+        will safely show. Never a path."""
+
+        kind = _require_closed(kind, _RETENTION_KINDS, "kind")
+        disposition = _require_closed(disposition, _RETENTION_DISPOSITIONS, "disposition")
+        if disposition == "anomaly":
+            rendered_name = render_drop_file_name(name)
+        elif kind == "superseded" and (
+            isinstance(name, str) and _SUPERSEDED_DIRECTORY_NAME.fullmatch(name) is not None
+        ):
+            rendered_name = str.__str__(name)
+        elif kind == "report" and (
+            isinstance(name, str) and _REPORT_DIRECTORY_NAME.fullmatch(name) is not None
+        ):
+            rendered_name = str.__str__(name)
+        else:
+            raise ValueError("name is not a retention directory name")
+        return cls(
+            {
+                "event": "artifact_retention_reviewed",
+                "kind": kind,
+                "disposition": disposition,
+                "name": rendered_name,
+                "order_id": NOT_APPLICABLE if order_id is None else _require_order_id(order_id),
+                "byte_count": _require_count(byte_count),
             }
         )
 
