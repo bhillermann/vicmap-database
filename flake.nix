@@ -96,7 +96,99 @@
           doCheck = false;
         };
 
+
+        # PKG-02: the ONE Python environment. devShells.default and every packaged
+        # wrapper below reference this binding, so the service runs exactly the
+        # dependency set the tests exercise. This is the only place a Python environment is assembled.
+        pythonEnv = pkgs.python3.withPackages (ps: [
+          python-o365
+          ps.html5lib
+          # Reviewed supply-chain evidence (02-RESEARCH.md Package Legitimacy
+          # Audit): both flagged [SUS] by the automated PyPI metadata lookup
+          # (unknown-downloads/too-new/no-repository), assessed as lookup
+          # artifacts rather than slopsquat signals, and the operator waived
+          # the checkpoint:human-verify during Phase 2 planning (see
+          # 02-01-PLAN.md's "Package legitimacy - operator waiver" note).
+          ps.pyogrio  # https://github.com/geopandas/pyogrio
+          ps.pyproj   # https://github.com/pyproj4/pyproj
+          # Reviewed supply-chain evidence (03-RESEARCH.md Package Legitimacy
+          # Audit): flagged [SUS] on too-new (most recent point release dated
+          # 2026-09-18) and unknown-downloads; the audit seam also returned the
+          # project homepage https://psycopg.org/ rather than a repository URL.
+          # Source repository: https://github.com/psycopg/psycopg. Unlike the
+          # pyogrio/pyproj pair above, this one was NOT waived at planning time --
+          # the operator cleared it at 03-01-PLAN.md's Task 1 blocking-human gate
+          # (approved 2026-09-21) after confirming the PyPI project, the
+          # psycopg/psycopg source repository, and the nixpkgs-curated 3.3.4
+          # version.
+          ps.psycopg  # https://github.com/psycopg/psycopg
+        ]);
+
+        # PKG-01 / D-212: one `vicmap-<name>` wrapper per repository CLI script
+        # (underscores become hyphens). Scripts import each other by bare name, so
+        # all of them are installed side by side under lib/vicmap-database/ with
+        # vicmap_acquire/ beside them.
+        clis = [
+          "adopt_tables"
+          "check_baseline"
+          "discover_order"
+          "ingest_zip"
+          "prune_artifacts"
+          "prune_staging"
+          "publish_order"
+          "read_mailbox"
+          "run_baseline"
+          "run_scheduled"
+          "show_audit"
+          "stage_order"
+        ];
+
+        # T-11-23: GDAL is prefixed so a planted ogrinfo cannot shadow it; the
+        # last two settings stop an operator's ambient Python from shadowing
+        # packaged modules. No secret, host or path from vicmap.toml appears here.
+        wrapperFlags = lib.concatStringsSep " " [
+          "--prefix PATH : ${lib.makeBinPath [ pkgs.gdal ]}"
+          "--set PROJ_DATA ${projDataDir}"
+          "--set PYTHONDONTWRITEBYTECODE 1"
+          "--set PYTHONNOUSERSITE 1"
+          "--unset PYTHONPATH"
+        ];
+
         in {
+
+        packages.default = pkgs.stdenvNoCC.mkDerivation {
+          pname = "vicmap-database";
+          version = "0.3.0";
+
+          # T-11-24: Python sources only -- no tests/, .planning/, artifacts/,
+          # reports/, runs/ or vicmap.local.toml reaches the world-readable store.
+          src = lib.fileset.toSource {
+            root = ./.;
+            fileset = lib.fileset.unions [
+              (lib.fileset.fileFilter (file: file.hasExt "py") ./vicmap_acquire)
+              (lib.fileset.unions (map (name: ./. + "/${name}.py") clis))
+            ];
+          };
+
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+          dontBuild = true;
+
+          installPhase = ''
+            runHook preInstall
+            mkdir -p "$out/lib/vicmap-database" "$out/bin"
+            cp -r . "$out/lib/vicmap-database/"
+            ${lib.concatMapStringsSep "\n" (name: ''
+              makeWrapper ${pythonEnv}/bin/python "$out/bin/vicmap-${lib.replaceStrings [ "_" ] [ "-" ] name}" \
+                --add-flags "$out/lib/vicmap-database/${name}.py" ${wrapperFlags}
+            '') clis}
+            # The wrapped interpreter itself, for smoke tests and operator debugging.
+            makeWrapper ${pythonEnv}/bin/python "$out/bin/vicmap-python" ${wrapperFlags}
+            runHook postInstall
+          '';
+
+          passthru = { inherit pythonEnv projDataDir; };
+          meta.mainProgram = "vicmap-run-scheduled";
+        };
 
         devShells.default = pkgs.mkShell {
           packages = with pkgs; [
@@ -110,29 +202,7 @@
                         # db/provision_vicmap_loader.sql from inside the dev shell,
                         # so provisioning does not depend on the operator's ambient
                         # profile.
-            (python3.withPackages (ps: [
-              python-o365
-              ps.html5lib
-              # Reviewed supply-chain evidence (02-RESEARCH.md Package Legitimacy
-              # Audit): both flagged [SUS] by the automated PyPI metadata lookup
-              # (unknown-downloads/too-new/no-repository), assessed as lookup
-              # artifacts rather than slopsquat signals, and the operator waived
-              # the checkpoint:human-verify during Phase 2 planning (see
-              # 02-01-PLAN.md's "Package legitimacy - operator waiver" note).
-              ps.pyogrio  # https://github.com/geopandas/pyogrio
-              ps.pyproj   # https://github.com/pyproj4/pyproj
-              # Reviewed supply-chain evidence (03-RESEARCH.md Package Legitimacy
-              # Audit): flagged [SUS] on too-new (most recent point release dated
-              # 2026-09-18) and unknown-downloads; the audit seam also returned the
-              # project homepage https://psycopg.org/ rather than a repository URL.
-              # Source repository: https://github.com/psycopg/psycopg. Unlike the
-              # pyogrio/pyproj pair above, this one was NOT waived at planning time --
-              # the operator cleared it at 03-01-PLAN.md's Task 1 blocking-human gate
-              # (approved 2026-09-21) after confirming the PyPI project, the
-              # psycopg/psycopg source repository, and the nixpkgs-curated 3.3.4
-              # version.
-              ps.psycopg  # https://github.com/psycopg/psycopg
-            ]))
+            pythonEnv  # the one shared interpreter environment, bound above (PKG-02)
           ];
 
         shellHook = ''
