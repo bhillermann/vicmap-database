@@ -1,9 +1,10 @@
-"""Retention planners and guarded deleters for superseded zips and reports.
+"""Retention planners and guarded deleters for superseded zips, reports and runs.
 
 RET-01 keeps the newest N ``artifacts/superseded-<ts>/`` directories per
 order. RET-02 removes ``reports/<ts>/`` directories more than N days old.
-D-210 makes the caller list first and delete only on request; D-215 makes an
-anomaly something to report, never to delete.
+RET-04 removes old run directories under ``runs/``. D-210 makes the caller
+list first and delete only on request; D-215 makes an anomaly something to
+report, never to delete.
 
 Filesystem only, no database. Four rules hold everywhere in this module:
 
@@ -19,12 +20,34 @@ Filesystem only, no database. Four rules hold everywhere in this module:
   only when it holds exactly ``Order_<ID>.zip`` and
   ``Order_<ID>.provenance.json`` as regular files.
 
+The ``runs/`` layout, measured on the real tree, is
+``runs/<ORDER_ID>/<run_ts>/`` (the CONTEXT premise that the top level holds
+timestamps was wrong; research Pitfall 3). Plain files at the top level, such
+as ``runs/.batch.lock``, are not reviewed. A top-level directory that is not
+an order ID, a symlink or any other non-directory is an anomaly. Inside an
+order directory a real directory named ``<run_ts>`` is a run and a real
+directory named ``.tmp-<run_ts>`` is an extraction leftover (kind ``temp``);
+everything else is an anomaly. A run or temp directory is deletable only when
+strictly more than N days old (D-214).
+
+The proof rule (D-216, operator-selected ``option-keep-latest-proof``): a
+published run directory keeps only proof files (``manifest.json``,
+``manifest.json.sha256``, ``summary.json`` and ``db_load_*.stderr``, a local
+copy of ``batch_local``'s keep list, pinned equal by a test) which
+``batch_local.recognise_published`` and ``adopt_tables`` read as evidence.
+Per order, the newest run directory that holds only proof files (at least
+one, each a regular file) is ``kept_latest_proof`` whatever its age; older
+proof-only run directories and old leftovers are deletable. A temp directory
+or an anomaly is never the latest proof.
+
 The deleters re-check the entry right before touching it, so a directory that
 changed between the plan and the delete is left alone (``False``). A superseded
 directory is emptied with two ``unlink`` calls and one ``rmdir`` on directory
 descriptors, never ``rmtree``; a report directory goes to ``shutil.rmtree``,
-which is descriptor-based and symlink-attack resistant on Linux. Any
-``OSError`` becomes ``RetentionDeleteFailed``, which carries no path.
+which is descriptor-based and symlink-attack resistant on Linux, and a run
+directory to ``shutil.rmtree`` on a descriptor re-opened without following
+links. Any ``OSError`` becomes ``RetentionDeleteFailed``, which carries no
+path.
 """
 
 from __future__ import annotations
@@ -50,7 +73,12 @@ ORDER_ID = re.compile(r"[A-Za-z0-9]+")
 PROVENANCE_SUFFIX = ".provenance.json"
 RUN_TS = re.compile(r"[0-9]{8}T[0-9]{6}Z")
 TEMP_PREFIX = ".tmp-"
+# A local copy of batch_local.KEEP_NAMES and its ``db_load_*.stderr`` rule,
+# so this module imports nothing from the batch; a test pins them equal.
 PROOF_NAMES = frozenset({"manifest.json", "manifest.json.sha256", "summary.json"})
+_PROOF_LOG_PREFIX = "db_load_"
+_PROOF_LOG_SUFFIX = ".stderr"
+_RUN_TS_FORMAT = "%Y%m%dT%H%M%SZ"
 
 KIND_SUPERSEDED = "superseded"
 KIND_REPORT = "report"
@@ -450,12 +478,228 @@ def delete_report_directory(report_root: Path, item: RetentionItem) -> bool:
 
 
 def parse_run_timestamp(name: str) -> datetime | None:
-    raise NotImplementedError
+    """The UTC moment a run-directory name encodes, or ``None``.
+
+    Same discipline as ``parse_report_timestamp``: the exact shape, then a
+    real calendar parse, then an exact round trip.
+    """
+
+    if not isinstance(name, str) or RUN_TS.fullmatch(name) is None:
+        return None
+    try:
+        parsed = datetime.strptime(name, _RUN_TS_FORMAT).replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    if parsed.strftime(_RUN_TS_FORMAT) != name:
+        return None
+    return parsed
 
 
-def plan_runs(run_root: Path, *, now: datetime, older_than_days: int) -> tuple[RetentionItem, ...]:
-    raise NotImplementedError
+def _proof_name(name: str) -> bool:
+    return name in PROOF_NAMES or (
+        name.startswith(_PROOF_LOG_PREFIX) and name.endswith(_PROOF_LOG_SUFFIX)
+    )
+
+
+def _holds_only_proof(parent_fd: int, name: str) -> bool:
+    """True for a real directory of one or more regular proof files."""
+
+    try:
+        directory_fd = os.open(name, _O_DIRECTORY_NOFOLLOW, dir_fd=parent_fd)
+    except OSError:
+        return False
+    try:
+        members = os.listdir(directory_fd)
+        if not members:
+            return False
+        for member in members:
+            if not _proof_name(member):
+                return False
+            info = os.stat(member, dir_fd=directory_fd, follow_symlinks=False)
+            if not stat.S_ISREG(info.st_mode):
+                return False
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(directory_fd)
+
+
+def _run_entry(name: str) -> tuple[str, datetime] | None:
+    """``(kind, moment)`` for a strict run or temp directory name, else None."""
+
+    moment = parse_run_timestamp(name)
+    if moment is not None:
+        return KIND_RUN, moment
+    if name.startswith(TEMP_PREFIX):
+        moment = parse_run_timestamp(name[len(TEMP_PREFIX) :])
+        if moment is not None:
+            return KIND_TEMP, moment
+    return None
+
+
+def _plan_order(
+    root: str, order_fd: int, order_id: str, *, now: datetime, limit: timedelta
+) -> list[RetentionItem]:
+    runs = []
+    items = []
+    for name in os.listdir(order_fd):
+        entry = _run_entry(name)
+        if entry is None or not _is_real_directory(order_fd, name):
+            items.append(RetentionItem(KIND_RUN, name, order_id, None, 0, ANOMALY))
+            continue
+        kind, moment = entry
+        proof_only = kind == KIND_RUN and _holds_only_proof(order_fd, name)
+        runs.append((moment, name, kind, proof_only))
+    proofs = [moment for moment, _name, _kind, proof_only in runs if proof_only]
+    latest_proof = max(proofs) if proofs else None
+    for moment, name, kind, proof_only in runs:
+        if proof_only and moment == latest_proof:
+            disposition = KEPT_LATEST_PROOF
+        elif now - moment > limit:
+            disposition = WOULD_DELETE
+        else:
+            disposition = KEPT_TOO_RECENT
+        items.append(
+            RetentionItem(
+                kind,
+                name,
+                order_id,
+                moment,
+                _tree_bytes(os.path.join(root, order_id, name)),
+                disposition,
+            )
+        )
+    return items
+
+
+def plan_runs(
+    run_root: Path, *, now: datetime, older_than_days: int
+) -> tuple[RetentionItem, ...]:
+    """Review every order and run directory under ``run_root`` (RET-04).
+
+    A real directory named like an order ID is descended; a plain file at the
+    top level is ignored (``.batch.lock``), and every other entry (a
+    directory that is not an order ID, a symlink, any non-regular file) is an
+    ``anomaly``. Inside an order directory a real directory named
+    ``<run_ts>`` or ``.tmp-<run_ts>`` with a strict timestamp is a ``run`` or
+    ``temp`` item, ``would_delete`` only when strictly more than
+    ``older_than_days`` old at ``now`` and ``kept_too_recent`` otherwise
+    (exactly that old and future-dated included), except that the newest
+    proof-only run of each order is ``kept_latest_proof`` (D-216). Every other
+    entry is an ``anomaly``. Read-only. A missing directory gives ``()``.
+    """
+
+    if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    older_than_days = _require_count(older_than_days, "older_than_days")
+    limit = timedelta(days=older_than_days)
+    root_fd = _open_root(run_root)
+    if root_fd is None:
+        return ()
+    root = os.fspath(run_root)
+    try:
+        items: list[RetentionItem] = []
+        for name in os.listdir(root_fd):
+            try:
+                mode = os.stat(name, dir_fd=root_fd, follow_symlinks=False).st_mode
+            except OSError:
+                items.append(RetentionItem(KIND_RUN, name, None, None, 0, ANOMALY))
+                continue
+            if stat.S_ISREG(mode):
+                continue
+            if not stat.S_ISDIR(mode) or ORDER_ID.fullmatch(name) is None:
+                items.append(RetentionItem(KIND_RUN, name, None, None, 0, ANOMALY))
+                continue
+            try:
+                order_fd = os.open(name, _O_DIRECTORY_NOFOLLOW, dir_fd=root_fd)
+            except OSError as error:
+                if error.errno not in _CHANGED_ERRNOS:
+                    raise
+                items.append(RetentionItem(KIND_RUN, name, None, None, 0, ANOMALY))
+                continue
+            try:
+                items.extend(_plan_order(root, order_fd, name, now=now, limit=limit))
+            finally:
+                os.close(order_fd)
+    finally:
+        os.close(root_fd)
+    return tuple(sorted(items, key=lambda item: (item.kind, item.order_id or "", item.name)))
+
+
+def _run_candidate(item: RetentionItem) -> None:
+    """Refuse an item that is not a would-delete run or temp directory.
+
+    A caller error (``ValueError``) raised before any filesystem call, so a
+    forged name or order ID such as ``../x`` can never reach a path.
+    """
+
+    if (
+        not isinstance(item, RetentionItem)
+        or not item.candidate
+        or not isinstance(item.name, str)
+        or not isinstance(item.order_id, str)
+        or ORDER_ID.fullmatch(item.order_id) is None
+    ):
+        raise ValueError("not a deletable run directory")
+    if item.kind == KIND_RUN:
+        valid = parse_run_timestamp(item.name) is not None
+    elif item.kind == KIND_TEMP:
+        valid = item.name.startswith(TEMP_PREFIX) and (
+            parse_run_timestamp(item.name[len(TEMP_PREFIX) :]) is not None
+        )
+    else:
+        valid = False
+    if not valid:
+        raise ValueError("not a deletable run directory")
 
 
 def delete_run_directory(run_root: Path, item: RetentionItem) -> bool:
-    raise NotImplementedError
+    """Delete one planned run or temp directory; ``False`` if it changed.
+
+    Re-checks both names and that the order directory and the run directory
+    are still real directories (lstat, never followed), then
+    ``shutil.rmtree`` on the run directory through a descriptor on the
+    re-opened order directory, so a swap after the check cannot redirect it.
+    The (possibly emptied) order directory is left in place. A caller passing
+    anything but a would-delete run or temp item is a ``ValueError``. An
+    ``OSError`` raises ``RetentionDeleteFailed``.
+    """
+
+    _run_candidate(item)
+    try:
+        root_fd = _open_root(run_root)
+    except OSError:
+        raise RetentionDeleteFailed() from None
+    if root_fd is None:
+        return False
+    try:
+        try:
+            if not stat.S_ISDIR(
+                os.stat(item.order_id, dir_fd=root_fd, follow_symlinks=False).st_mode
+            ):
+                return False
+            order_fd = os.open(item.order_id, _O_DIRECTORY_NOFOLLOW, dir_fd=root_fd)
+        except OSError as error:
+            if error.errno in _CHANGED_ERRNOS:
+                return False
+            raise RetentionDeleteFailed() from None
+        try:
+            try:
+                if not stat.S_ISDIR(
+                    os.stat(item.name, dir_fd=order_fd, follow_symlinks=False).st_mode
+                ):
+                    return False
+            except OSError as error:
+                if error.errno in _CHANGED_ERRNOS:
+                    return False
+                raise RetentionDeleteFailed() from None
+            try:
+                shutil.rmtree(item.name, dir_fd=order_fd)
+            except OSError:
+                raise RetentionDeleteFailed() from None
+            return True
+        finally:
+            os.close(order_fd)
+    finally:
+        os.close(root_fd)
