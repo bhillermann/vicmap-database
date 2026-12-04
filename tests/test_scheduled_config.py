@@ -400,11 +400,13 @@ class SymlinkedConfigCycleTest(_ConfigCase):
         self.assertEqual(0, code)
         self.assertTrue((state / "last-run.json").is_file())
         self.assertTrue((state / ".scheduled.lock").is_file())
+        # The standing clock file (D-198) follows the same rule as last-run.json.
+        self.assertTrue((state / "standing.json").is_file())
         self.assertEqual(["vicmap.toml"], sorted(p.name for p in real.iterdir()))
         # The start-up .batch.lock probe lives in the run root, resolved under
         # the config root like every other path (D-213).
         self.assertEqual(
-            [".scheduled.lock", "last-run.json", "runs", "vicmap.toml"],
+            [".scheduled.lock", "last-run.json", "runs", "standing.json", "vicmap.toml"],
             sorted(p.name for p in state.iterdir()),
         )
         self.assertEqual([".batch.lock"], sorted(p.name for p in (state / "runs").iterdir()))
