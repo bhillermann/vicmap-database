@@ -16,10 +16,10 @@ Requirements for this milestone. Each maps to roadmap phases.
 
 ### Scheduled Run
 
-- [ ] **RUN-01**: One scheduled-run entrypoint (`run_scheduled.py`) runs the steps in order: artifact and report retention, then the batch (including the drop folder), then the completion check, then the staging prune. Later steps still run after an earlier step fails
-- [ ] **RUN-02**: The scheduled run exits non-zero when any step hard-fails. Standing operator conditions (an order awaiting an operator zip, or a resolved order) and an overlapping run that finds `batch_lock_held` follow a documented exit contract and do not count as hard failures
-- [ ] **RUN-03**: Each scheduled run writes an atomic `last-run.json` holding the step outcomes and only closed-vocabulary failure codes and validated order IDs, plus a `last_success` timestamp that external monitoring can read for staleness
-- [ ] **RUN-04**: Each scheduled run emits one closed-vocabulary `run_finished` journal event summarising its outcome, with no secrets, hosts, paths, URLs or mail metadata
+- [x] **RUN-01**: One scheduled-run entrypoint (`run_scheduled.py`) runs the steps in order: artifact and report retention, then the batch (including the drop folder), then the completion check, then the staging prune. Later steps still run after an earlier step fails
+- [x] **RUN-02**: The scheduled run exits non-zero when any step hard-fails. Standing operator conditions (an order awaiting an operator zip, or a resolved order) and an overlapping run that finds `batch_lock_held` follow a documented exit contract and do not count as hard failures
+- [x] **RUN-03**: Each scheduled run writes an atomic `last-run.json` holding the step outcomes and only closed-vocabulary failure codes and validated order IDs, plus a `last_success` timestamp that external monitoring can read for staleness
+- [x] **RUN-04**: Each scheduled run emits one closed-vocabulary `run_finished` journal event summarising its outcome, with no secrets, hosts, paths, URLs or mail metadata
 - [ ] **RUN-05**: The operator can run any CLI by hand through a `vicmap-database` wrapper that runs as the service user against the service's state directory and config, sharing the run lock, so hand runs never leave root-owned files
 
 ### NixOS Module
@@ -102,10 +102,10 @@ Which phases cover which requirements. Updated during roadmap creation.
 | PKG-01 | Phase 11 | Pending |
 | PKG-02 | Phase 11 | Pending |
 | PKG-03 | Phase 12 | Pending |
-| RUN-01 | Phase 11 | Pending |
-| RUN-02 | Phase 11 | Pending |
-| RUN-03 | Phase 11 | Pending |
-| RUN-04 | Phase 11 | Pending |
+| RUN-01 | Phase 11 | Complete |
+| RUN-02 | Phase 11 | Complete |
+| RUN-03 | Phase 11 | Complete |
+| RUN-04 | Phase 11 | Complete |
 | RUN-05 | Phase 12 | Pending |
 | MOD-01 | Phase 12 | Pending |
 | MOD-02 | Phase 12 | Pending |

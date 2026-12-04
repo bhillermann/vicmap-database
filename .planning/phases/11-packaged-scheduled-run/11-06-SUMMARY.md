@@ -161,7 +161,7 @@ coverage:
 
 ## Oracle results
 
-Seeded fuzz of 3000 histories (2 to 12 runs; windows 1, 14 and 365 days; boundaries at -1, 0 and +1 microsecond against earlier runs; 15 percent start from a seeded previous state including future clocks) plus 44 enumerated histories.
+Seeded fuzz of 3000 histories (2 to 12 runs; windows 1, 14 and 365 days; boundaries at -1, 0 and +1 microsecond against earlier runs; 15 percent start from a seeded previous state including future clocks) plus 51 enumerated histories.
 
 | Measure | Result |
 |---------|--------|

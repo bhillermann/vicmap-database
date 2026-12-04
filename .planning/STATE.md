@@ -5,16 +5,16 @@ milestone_name: Scheduling
 current_phase: 11
 current_phase_name: Packaged Scheduled Run
 status: executing
-stopped_at: Completed 11-04-PLAN.md
-last_updated: "2026-12-04T03:47:23.570Z"
+stopped_at: Completed 11-06-PLAN.md
+last_updated: "2026-12-04T04:11:15.620Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 11 execution started
-state_head: 619aae05516053f7416ab1f1a2ec9d0533972094
+state_head: 1a74ce5468e670936e6cd898255a48acb53ced6c
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 7
-  completed_plans: 4
+  completed_plans: 5
   percent: 0
 ---
 
@@ -48,7 +48,7 @@ See: .planning/PROJECT.md (updated 2026-11-30)
 ## Current Position
 
 Phase: 11 (Packaged Scheduled Run) — EXECUTING
-Plan: 5 of 7
+Plan: 6 of 7
 Status: Ready to execute
 Last activity: 2026-12-04 — Phase 11 execution started
 
@@ -57,8 +57,8 @@ Progress: [░░░░░░░░░░] 0%
 
 ## Session
 
-**Last session:** 2026-12-04T03:47:23.537Z
-**Stopped at:** Completed 11-04-PLAN.md
+**Last session:** 2026-12-04T04:11:15.543Z
+**Stopped at:** Completed 11-06-PLAN.md
 **Resume file:** None
 
 Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention covers superseded zips, reports and staging, not `runs/`)
@@ -139,6 +139,7 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 | Phase 11 P02 | 14 min | 2 tasks | 5 files |
 | Phase 11 P03 | 19 min | 2 tasks | 8 files |
 | Phase 11 P04 | 19min | 3 tasks | 4 files |
+| Phase 11 P06 | 19 min | 3 tasks | 9 files |
 
 ## Decisions
 
@@ -316,6 +317,10 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 - [Phase 11]: 11-04: a hard step still lists the standing conditions its trusted closing event showed, so a held order beside a waiting order never drops the waiting order's clock
 - [Phase 11]: 11-04: exit 1 is explained only by a failure line or hard record, except a trusted completion check whose own records explain it; anything else is step_output_unrecognised
 - [Phase 11]: 11-04: researcher defaults A1 (lock skip), A2 (not_processed ok), A3 (cleanup failure hard), A5 (unclassified mail needs an in-scope order) remain operator-unconfirmed
+- [Phase 11]: Escalation compares now minus first_seen as a full-precision timedelta, strictly greater than standing_escalation_days; a future first_seen is age zero
+- [Phase 11]: A standing clock is dropped only when a step observing its code completed and did not list it; failed, skipped, killed or not-run observers carry it
+- [Phase 11]: A malformed or unreadable standing.json is standing_state_invalid: steps still run, the file is never rewritten, first_seen is reported null
+- [Phase 11]: A step is killed only when SIGTERM reaches it while it is the active child; later steps are not_run and the cycle exits killed/143 with last_success carried
 
 ### Pending Todos
 
