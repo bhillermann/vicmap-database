@@ -58,10 +58,15 @@
 **Plans**: 7 plans
 
 Plans:
+**Wave 1**
 - [ ] 11-01-PLAN.md — Tracer: run_scheduled end to end (step table, live runner, fail-closed classifier, last-run.json, run_finished), then locks, preflight and last_success carry-forward (wave 1)
+
+**Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 11-02-PLAN.md — Ship the [scheduled] defaults in vicmap.toml, pin the loader contract and the symlinked config root, git-ignore the state files (wave 2)
 - [ ] 11-03-PLAN.md — prune_artifacts: superseded-zip and report retention with an independent oracle, retention vocabulary and reason-code pins (wave 2)
 - [ ] 11-04-PLAN.md — Exit contract: complete classification tables and aggregate, differential oracle with mutants, real-CLI contract tests (wave 2)
+
+**Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 11-05-PLAN.md — runs/ retention (D-214) behind an operator decision on run-directory evidence; record the new requirement (wave 3, checkpoint)
 - [ ] 11-06-PLAN.md — Standing-condition clocks and escalation (standing.json) with an oracle; SIGTERM forwarding and the killed outcome (wave 3)
 - [ ] 11-07-PLAN.md — packages.default: shared pythonEnv, one vicmap- wrapper per CLI, env -i smoke test (wave 3)
