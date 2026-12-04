@@ -4,17 +4,17 @@ milestone: v0.3
 milestone_name: Scheduling
 current_phase: 11
 current_phase_name: Packaged Scheduled Run
-status: planning
-stopped_at: Phase 11 context gathered
-last_updated: "2026-12-04T00:38:38.581Z"
-last_activity: 2026-12-01
-last_activity_desc: v0.3 roadmap created (33/33 requirements mapped to Phases 11-15)
-state_head: 1f3ee3d4366bee0e04c9174c3f084cd52a380c38
+status: executing
+stopped_at: Completed 11-01-PLAN.md
+last_updated: "2026-12-04T02:57:51.319Z"
+last_activity: 2026-12-04
+last_activity_desc: Phase 11 execution started
+state_head: 566e3018d6b3b4deb2bd4b3bea420a6adb032c76
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 7
-  completed_plans: 0
+  completed_plans: 1
   percent: 0
 ---
 
@@ -25,13 +25,13 @@ progress:
 See: .planning/PROJECT.md (updated 2026-11-30)
 
 **Core value:** Vicmap updates must reach the correct PostGIS layers automatically without exposing users to partial, invalid, or duplicate data loads.
-**Current focus:** Phase 11: Packaged Scheduled Run (v0.3 Scheduling; v0.2 shipped 2026-11-30)
+**Current focus:** Phase 11 — Packaged Scheduled Run
 
 ## Position
 
 **Milestone:** v0.3 Scheduling
 **Current phase:** 11
-**Status:** Roadmap created, ready to plan Phase 11
+**Status:** Ready to execute
 
 ## Session Log
 
@@ -47,19 +47,19 @@ See: .planning/PROJECT.md (updated 2026-11-30)
 
 ## Current Position
 
-Phase: 11 (Packaged Scheduled Run) — READY TO EXECUTE
-Plan: — (not yet planned)
+Phase: 11 (Packaged Scheduled Run) — EXECUTING
+Plan: 2 of 7
 Status: Ready to execute
-Last activity: 2026-12-01 — v0.3 roadmap created (33/33 requirements mapped to Phases 11-15)
+Last activity: 2026-12-04 — Phase 11 execution started
 
 Progress: [░░░░░░░░░░] 0%
 
 
 ## Session
 
-**Last session:** 2026-12-03T04:58:12.610Z
-**Stopped at:** Phase 11 context gathered
-**Resume file:** .planning/phases/11-packaged-scheduled-run/11-CONTEXT.md
+**Last session:** 2026-12-04T02:57:51.292Z
+**Stopped at:** Completed 11-01-PLAN.md
+**Resume file:** None
 
 Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention covers superseded zips, reports and staging, not `runs/`)
 
@@ -135,6 +135,7 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 | Phase 10 P03 | 30min | 3 tasks | 3 files |
 | Phase 10 P04 | 35min | 2 tasks | 2 files |
 | Phase 10 P05 | live proof (operator run) | 2 tasks | 1 files |
+| Phase 11 P01 | 12 min | 2 tasks | 8 files |
 
 ## Decisions
 
@@ -303,6 +304,8 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 - [v0.3] Operator decisions (2026-12-01): step order retention, batch (incl. drop folder), completion check, staging prune (14d default, reverses D-168 for scheduled runs); rendered TOML stays in the Nix store behind a tmpfiles `L+` symlink (MOD-03); new app registration scoped to `automations@` by Exchange RBAC (CRED-02); same-host and remote DB disk checks (DISK-01..03); resolutions are report-only (RES-03)
 - [v0.3] CRED-02's formal acceptance (read and send, 403 on another mailbox) lands in Phase 13, which has the send path. Phase 12's first live run reads mail with the new registration, so the Exchange work starts at kickoff
 - [v0.3] Resolved orders (Phase 15) come after email: RUN-02's exit contract in Phase 11 is what keeps standing conditions from failing the unit, and NOTIF-03 de-duplicates repeats. Promote Phase 15 if unattended runs show noise
+- [Phase 11]: 11-01: classification fails closed; child events are believed only when rebuilt through their own constructor and equal to the parsed object
+- [Phase 11]: 11-01: a nonexistent config directory is a preflight failure before any lock, because acquire_run_lock would mkdir a mistyped path
 
 ### Pending Todos
 
