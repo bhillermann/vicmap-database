@@ -39,6 +39,7 @@ from pathlib import Path
 from unittest import mock
 
 import check_baseline
+import prune_artifacts
 import prune_staging
 import read_mailbox
 import run_baseline
@@ -55,6 +56,7 @@ from vicmap_acquire.completion import (
 from vicmap_acquire.config import load_inventory_config
 from vicmap_acquire.evidence import ReasonCode
 from vicmap_acquire.graph import MessageMetadata
+from vicmap_acquire.report import report_directory_name
 
 PROJECT = Path(__file__).resolve().parent.parent
 FIXTURE = PROJECT / "tests" / "fixtures" / "Order_TRACER1.zip"
@@ -760,6 +762,91 @@ class PruneStagingContractTest(unittest.TestCase):
             self.assertEqual("skipped", result.outcome)
             self.assertEqual(("batch_lock_held",), result.skip_codes)
             self.assertEqual((), result.failure_codes)
+
+
+class RetentionContractTest(unittest.TestCase):
+    """The real ``prune_artifacts.main`` against ``classify_step("retention")``.
+
+    The trees carry no ``runs/`` run directories, so the run-directory kind the
+    retention plan adds alongside (11-05) cannot change any outcome here: only
+    superseded directories and the lock are exercised.
+    """
+
+    NOW = datetime(2026, 12, 4, 3, 0, 0, 500000, tzinfo=timezone.utc)
+    T1 = datetime(2026, 11, 20, 1, 2, 3, 111111, tzinfo=timezone.utc)
+    T2 = datetime(2026, 11, 21, 1, 2, 3, 222222, tzinfo=timezone.utc)
+    T3 = datetime(2026, 11, 22, 1, 2, 3, 333333, tzinfo=timezone.utc)
+
+    def setUp(self) -> None:
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.root = Path(holder.name).resolve()
+        self.artifacts = self.root / "artifacts"
+        self.runs = self.root / "runs"
+        for directory in (self.artifacts, self.root / "reports", self.runs):
+            directory.mkdir()
+        self.config = self.root / "vicmap.toml"
+        shutil.copyfile(SHIPPED_CONFIG, self.config)
+
+    def superseded(self, moment: datetime, order: str = "A1B2C3") -> Path:
+        directory = self.artifacts / f"superseded-{report_directory_name(moment)}"
+        directory.mkdir()
+        (directory / f"Order_{order}.zip").write_bytes(b"z" * 10)
+        (directory / f"Order_{order}.provenance.json").write_bytes(b"{}")
+        return directory
+
+    def run_prune(self) -> tuple[int, str, str]:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = prune_artifacts.main(
+                ["--config", str(self.config), "--yes"], clock=lambda: self.NOW
+            )
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_a_clean_tree_with_one_directory_beyond_keep_is_ok(self):
+        oldest = self.superseded(self.T1)
+        newer = [self.superseded(self.T2), self.superseded(self.T3)]
+
+        code, stdout, stderr = self.run_prune()
+
+        self.assertEqual((0, ""), (code, stderr))
+        self.assertFalse(oldest.exists())
+        self.assertTrue(all(path.is_dir() for path in newer))
+        result = scheduled.classify_step("retention", _step_run(code, stdout, stderr))
+        self.assertEqual("ok", result.outcome)
+        self.assertEqual((), result.failure_codes)
+        self.assertEqual((), result.skip_codes)
+        self.assertEqual((), result.standing)
+
+    def test_a_superseded_directory_holding_an_extra_file_is_a_retention_anomaly(self):
+        anomaly = self.superseded(self.T3)
+        (anomaly / "extra.txt").write_bytes(b"x")
+
+        code, stdout, stderr = self.run_prune()
+
+        self.assertEqual(1, code)
+        (failure,) = _lines(stderr)
+        self.assertEqual("retention_anomaly", failure["reason"])
+        self.assertTrue((anomaly / "extra.txt").is_file())
+        result = scheduled.classify_step("retention", _step_run(code, stdout, stderr))
+        self.assertEqual("failed", result.outcome)
+        self.assertEqual(("retention_anomaly",), result.failure_codes)
+
+    def test_a_held_batch_lock_is_skipped(self):
+        holder = _Holder(self.runs)
+        self.addCleanup(holder.kill)
+        survivor = self.superseded(self.T1)
+
+        code, stdout, stderr = self.run_prune()
+
+        self.assertEqual((1, ""), (code, stdout))
+        (failure,) = _lines(stderr)
+        self.assertEqual("batch_lock_held", failure["reason"])
+        self.assertTrue(survivor.is_dir())
+        result = scheduled.classify_step("retention", _step_run(code, stdout, stderr))
+        self.assertEqual("skipped", result.outcome)
+        self.assertEqual(("batch_lock_held",), result.skip_codes)
+        self.assertEqual((), result.failure_codes)
 
 
 if __name__ == "__main__":
