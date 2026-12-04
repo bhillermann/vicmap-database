@@ -162,5 +162,56 @@ class RepositoryIgnoreCoverageTest(unittest.TestCase):
             shutil.rmtree(output_root.parent)
 
 
+class RepositoryScheduledStateIgnoreTest(unittest.TestCase):
+    """Phase 11 scheduled-run state at the config root (D-198, D-201, D-205).
+
+    In the dev checkout the config root is the repository root, so each file
+    run_scheduled.py writes there must be git-ignored. Judged by
+    ``git check-ignore`` against the real ``.gitignore``; nothing here skips.
+    """
+
+    _STATE_FILES = (
+        "last-run.json",
+        "standing.json",
+        ".scheduled.lock",
+        ".last-run.probe.tmp",
+        ".standing.probe.tmp",
+    )
+
+    def _assert_ignored(self, relative_path: Path) -> None:
+        result = _check_ignore(relative_path)
+        self.assertEqual(
+            0,
+            result.returncode,
+            f"{relative_path} must be git-ignored; stderr={result.stderr!r}",
+        )
+
+    def test_each_state_file_at_the_repository_root_is_ignored(self):
+        for name in self._STATE_FILES:
+            with self.subTest(name=name):
+                probe = REPO_ROOT / name
+                created = not probe.exists()
+                if created:
+                    probe.write_bytes(b"probe")
+                try:
+                    self._assert_ignored(probe.relative_to(REPO_ROOT))
+                finally:
+                    # Only a file this test created is ever removed.
+                    if created:
+                        probe.unlink()
+
+    def test_each_state_file_under_a_nested_config_root_is_ignored(self):
+        nested = REPO_ROOT / f"nested-probe-{uuid.uuid4().hex}"
+        nested.mkdir()
+        try:
+            for name in self._STATE_FILES:
+                with self.subTest(name=name):
+                    probe = nested / name
+                    probe.write_bytes(b"probe")
+                    self._assert_ignored(probe.relative_to(REPO_ROOT))
+        finally:
+            shutil.rmtree(nested)
+
+
 if __name__ == "__main__":
     unittest.main()

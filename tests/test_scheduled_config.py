@@ -8,15 +8,20 @@ loader that predates Phase 11.
 
 from __future__ import annotations
 
+import json
 import tempfile
 import tomllib
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import read_mailbox
+import run_scheduled
 from read_mailbox import AcquisitionFailure
 from vicmap_acquire import config as shared_config
+from vicmap_acquire import scheduled
 from vicmap_acquire.config import ScheduledConfig, load_scheduled_config
+from vicmap_acquire.evidence import SuccessEvent
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -239,6 +244,177 @@ class SymlinkedConfigRootTest(_ConfigCase):
             self.assertNotIn(real, loaded.parents)
 
         self.assertEqual(["vicmap.toml"], sorted(p.name for p in real.iterdir()))
+
+
+_FAKE_ENVIRON = {name: f"fake-{name.lower()}-0001" for name in scheduled.REQUIRED_SECRET_ENV_VARS}
+
+
+def _event(event) -> dict:
+    """An event as a child's stdout would carry it: through real JSON."""
+
+    return json.loads(json.dumps(dict(event)))
+
+
+def _healthy_events() -> dict[str, tuple[dict, ...]]:
+    """Per step script, the events of a healthy step, built with the
+    real evidence constructors (no hand-typed event shapes)."""
+
+    return {
+        "prune_artifacts.py": (
+            _event(
+                SuccessEvent.artifact_retention_finished(
+                    mode="delete",
+                    keep_superseded=2,
+                    report_retention_days=90,
+                    run_retention_days=14,
+                    reviewed_count=0,
+                    candidate_count=0,
+                    candidate_bytes=0,
+                    deleted_count=0,
+                    deleted_bytes=0,
+                    anomaly_count=0,
+                )
+            ),
+        ),
+        "run_baseline.py": (
+            _event(
+                SuccessEvent.batch_order_recorded(
+                    order_id="TRC001", planned_action="download", status="published"
+                )
+            ),
+            _event(
+                SuccessEvent.batch_run_finished(
+                    report_directory="20261204T010203000000Z",
+                    result="completed",
+                    order_count=1,
+                    published_count=1,
+                    recognised_count=0,
+                    skipped_published_count=0,
+                    failed_count=0,
+                    skipped_disk_space_count=0,
+                    waiting_for_zip_count=0,
+                    held_for_review_count=0,
+                    not_processed_count=0,
+                )
+            ),
+        ),
+        "check_baseline.py": (
+            _event(
+                SuccessEvent.completion_order_checked(
+                    order_id="TRC001",
+                    scan_status="downloadable",
+                    completion="complete",
+                    reason="complete",
+                    table_count=2,
+                    readable_count=2,
+                    action=None,
+                    notes=(),
+                )
+            ),
+            _event(
+                SuccessEvent.completion_check_finished(
+                    report_directory="20261204T010204000000Z",
+                    result="complete",
+                    order_count=1,
+                    complete_count=1,
+                    incomplete_count=0,
+                    informational_count=0,
+                    untrusted_reference_count=0,
+                    unclassified_mail_count=0,
+                    scan_action=None,
+                )
+            ),
+        ),
+        "prune_staging.py": (
+            _event(
+                SuccessEvent.staging_prune_finished(
+                    mode="drop",
+                    older_than_seconds=14 * 86400,
+                    table_count=0,
+                    candidate_count=0,
+                    candidate_bytes=0,
+                    dropped_count=0,
+                    dropped_bytes=0,
+                )
+            ),
+        ),
+    }
+
+
+class _FakeProcess:
+    def __init__(self, run: scheduled.StepRun):
+        self._run = run
+
+    def terminate(self) -> None:
+        pass
+
+    def wait(self) -> scheduled.StepRun:
+        return self._run
+
+
+class _RecordingRunner:
+    """A runner that never starts a process: it answers each step with a
+    canned healthy ``StepRun`` and records the argv it was given."""
+
+    def __init__(self) -> None:
+        self.argvs: list[list[str]] = []
+        self._events = _healthy_events()
+
+    def __call__(self, argv, env, stdout, stderr) -> _FakeProcess:
+        self.argvs.append(list(argv))
+        script = Path(argv[1]).name
+        return _FakeProcess(
+            scheduled.StepRun(
+                returncode=0,
+                stdout_events=self._events[script],
+                stderr_events=(),
+                overflow=False,
+            )
+        )
+
+
+class SymlinkedConfigCycleTest(_ConfigCase):
+    """D-213 end to end: a whole cycle through a symlinked ``vicmap.toml``."""
+
+    def test_state_is_written_beside_the_symlink_never_beside_its_target(self):
+        real = self.root / "real"
+        state = self.root / "state"
+        real.mkdir()
+        state.mkdir()
+        (real / "vicmap.toml").write_text(SHIPPED, encoding="utf-8")
+        given = state / "vicmap.toml"
+        given.symlink_to(real / "vicmap.toml")
+        runner = _RecordingRunner()
+        ticks = iter(
+            datetime(2026, 12, 4, 1, 2, 3, tzinfo=timezone.utc) + timedelta(seconds=n)
+            for n in range(1000)
+        )
+
+        code = run_scheduled.main(
+            ["--config", str(given)],
+            environ=_FAKE_ENVIRON,
+            clock=lambda: next(ticks),
+            runner=runner,
+        )
+
+        self.assertEqual(0, code)
+        self.assertTrue((state / "last-run.json").is_file())
+        self.assertTrue((state / ".scheduled.lock").is_file())
+        self.assertEqual(["vicmap.toml"], sorted(p.name for p in real.iterdir()))
+        # The start-up .batch.lock probe lives in the run root, resolved under
+        # the config root like every other path (D-213).
+        self.assertEqual(
+            [".scheduled.lock", "last-run.json", "runs", "vicmap.toml"],
+            sorted(p.name for p in state.iterdir()),
+        )
+        self.assertEqual([".batch.lock"], sorted(p.name for p in (state / "runs").iterdir()))
+        self.assertEqual(
+            ["prune_artifacts.py", "run_baseline.py", "check_baseline.py", "prune_staging.py"],
+            [Path(argv[1]).name for argv in runner.argvs],
+        )
+        for argv in runner.argvs:
+            with self.subTest(script=Path(argv[1]).name):
+                self.assertEqual(["--config", str(given)], argv[2:4])
 
 
 if __name__ == "__main__":

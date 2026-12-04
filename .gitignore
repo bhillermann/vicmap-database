@@ -25,3 +25,12 @@ artifacts/
 runs/
 # D-100: timestamped inventory reports are private operator output
 reports/
+
+# Phase 11 scheduled-run state at the config root (D-198, D-201, D-205).
+# In the dev checkout the config root is the repository root; the patterns
+# are unanchored so a nested config root is covered too.
+last-run.json
+standing.json
+.scheduled.lock
+.last-run.*.tmp
+.standing.*.tmp
