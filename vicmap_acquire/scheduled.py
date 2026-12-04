@@ -25,15 +25,63 @@ free text is ever copied into ``run_finished`` or ``last-run.json``: only
 closed codes, regex-validated order IDs, counts, UTC timestamps and the
 report directory name cross over (D-208, D-209).
 
-Exit contract as built (the full table is `_SCHEDULED_OUTCOME_EXIT_CODES` in
-``vicmap_acquire.evidence``)::
+Exit contract (RUN-02, D-194 to D-196; the closed outcome names and their exit
+codes are ``_SCHEDULED_OUTCOME_EXIT_CODES`` in ``vicmap_acquire.evidence``)::
 
-    completed          0   every step ok
-    skipped_lock_held  0   a stand-down: .scheduled.lock or .batch.lock is held
-    failed             1   a step failed, a lock could not be taken, or
-                           last-run.json could not be written
-    preflight_failed   1   a config section did not load or a secret is
-                           missing; no step ran
+    outcome                          exit  last_success  when
+    completed                          0   advances      every step ok
+    completed_with_standing_actions    0   advances      no hard failure; at least
+                                                         one standing condition
+    completed_with_skips               0   unchanged     no hard failure; at least
+                                                         one step skipped because
+                                                         it found .batch.lock held
+    skipped_lock_held                  0   unchanged     a stand-down at start-up:
+                                                         .scheduled.lock or
+                                                         .batch.lock held, no step ran
+    failed                             1   unchanged     any step failed, a lock
+                                                         could not be taken, an
+                                                         escalated or invalid
+                                                         standing state, an
+                                                         internal fault, or
+                                                         last-run.json could not
+                                                         be written
+    preflight_failed                   1   unchanged     a config section did not
+                                                         load or a secret is
+                                                         missing; no step ran
+    killed                           143   unchanged     SIGTERM was forwarded
+
+A standing condition never masks a hard failure: with any hard condition present
+the cycle is ``failed``, though the standing conditions the steps still saw are
+reported so their clocks are not lost. ``last_success`` (D-204) advances only for
+``completed`` and ``completed_with_standing_actions``.
+
+The standing set is exactly two kinds (D-196): an *expired* order awaiting an
+operator zip (``awaiting_operator_zip`` plus the order ID) and allowlisted mail
+the scan could not classify (``unclassified_mail``, a scan-level entry with no
+order ID). The same (code, order ID) seen by both the batch and the completion
+check is one entry. Everything else is hard and stays hard: an order held for
+review, a disk-space skip, a failed order, a kept drop file, any stderr failure
+line even at exit 0 (such as ``batch_cleanup_failed``), an incomplete order for
+any other reason, and every unknown or unparseable line or code. Reclassifying
+unclassified mail as standing happens only here: ``check_baseline`` keeps its own
+verdict and exit code.
+
+Documented choices (research assumptions, each one row of ``classify_step`` or
+``aggregate``; none is operator-confirmed):
+
+* A1 -- a step whose only output is ``batch_lock_held`` failure lines (exit 1,
+  no closing event) is ``skipped``; later steps still run; the cycle is
+  ``completed_with_skips`` and ``last_success`` does not advance.
+* A2 -- a batch order recorded as ``not_processed`` (order issue, no ready
+  notification) is neither standing nor hard.
+* A3 -- a published or recognised order carrying ``batch_cleanup_failed`` is a
+  hard failure of the batch step although ``run_baseline`` exits 0.
+* A5 -- unclassified mail is standing only when the completion check saw at least
+  one in-scope order; zero in-scope orders is the hard ``completion_no_orders``.
+
+A step that died by a signal this process did not send (a negative return code,
+or 143) is a hard failure, ``step_killed``; only the ``terminated`` flag makes a
+step ``killed`` (research Pitfall 6).
 
 The cycle's entry runs in this order (D-200 to D-202): take
 ``<config root>/.scheduled.lock`` (held: stand down; unusable: fail); preflight
@@ -162,7 +210,26 @@ _ORDER_EVENT = {
 _HEALTHY_BATCH_STATUSES = frozenset(
     {"published", "recognised", "skipped_published", "not_processed"}
 )
-_FAILING_BATCH_STATUSES = frozenset({"failed", "skipped_disk_space"})
+# The closing event's per-status count field for each batch order status.
+_BATCH_COUNT_FIELD = {
+    "published": "published_count",
+    "recognised": "recognised_count",
+    "skipped_published": "skipped_published_count",
+    "failed": "failed_count",
+    "skipped_disk_space": "skipped_disk_space_count",
+    "waiting_for_zip": "waiting_for_zip_count",
+    "held_for_review": "held_for_review_count",
+    "not_processed": "not_processed_count",
+}
+# rc 0 pairs with a clean result, rc 1 with the failing one; any other pairing
+# is a disagreement between the child's exit status and its own closing line.
+_BATCH_RESULT_FOR_RETURNCODE = {0: "completed", 1: "completed_with_failures"}
+_COMPLETION_RESULT_FOR_RETURNCODE = {0: "complete", 1: "incomplete"}
+_AWAITING_OPERATOR_ZIP = "awaiting_operator_zip"
+_UNCLASSIFIED_MAIL = "unclassified_mail"
+_BATCH_LOCK_HELD = ReasonCode.BATCH_LOCK_HELD.value
+# 128 + SIGTERM, what the batch's own handler exits with (research Pitfall 6).
+_SIGTERM_EXIT_CODE = 143
 
 
 # ----------------------------------------------------------- subprocesses
@@ -343,9 +410,11 @@ class StandingKey:
 
 @dataclass(frozen=True)
 class StepResult:
-    """One step's verdict. ``observed`` is the set of closed event names the
-    step printed and the classifier believed; ``skip_codes`` and ``standing``
-    are filled by the refined tables of later plans."""
+    """One step's verdict. ``standing`` holds the standing conditions a trusted
+    closing event listed (also for a hard step), ``skip_codes`` the closed codes
+    of a skipped step, and ``observed`` the standing codes the step could see
+    and did, so a later plan resets a standing clock only on a completed
+    observation (research Pitfall 4)."""
 
     step: str
     outcome: str
@@ -468,37 +537,181 @@ def _believed(parsed: dict, *, stream: str) -> Mapping[str, object]:
     return rebuilt
 
 
-def _hard_failure(step: str) -> StepResult:
+def _result(
+    step: str,
+    outcome: str,
+    *,
+    codes: Sequence[str] = (),
+    order_ids: Sequence[str] = (),
+    standing: Sequence[StandingKey] = (),
+    skip_codes: Sequence[str] = (),
+    observed: frozenset[str] = frozenset(),
+    report_directory: str | None = None,
+) -> StepResult:
     return StepResult(
         step=step,
-        outcome="failed",
-        failure_codes=(_STEP_UNRECOGNISED,),
-        failed_order_ids=(),
-        standing=(),
-        skip_codes=(),
-        observed=frozenset(),
-        report_directory=None,
+        outcome=outcome,
+        failure_codes=tuple(sorted(set(codes))),
+        failed_order_ids=tuple(sorted(set(order_ids))),
+        standing=_sorted_standing(standing),
+        skip_codes=tuple(sorted(set(skip_codes))),
+        observed=observed,
+        report_directory=report_directory,
     )
+
+
+def _sorted_standing(keys: Sequence[StandingKey]) -> tuple[StandingKey, ...]:
+    return tuple(sorted(set(keys), key=lambda key: (key.code, key.order_id or "")))
+
+
+def _hard_failure(step: str) -> StepResult:
+    return _result(step, "failed", codes=(_STEP_UNRECOGNISED,))
+
+
+def _count_by(records: Sequence[Mapping[str, object]], field: str) -> dict[object, int]:
+    counts: dict[object, int] = {}
+    for record in records:
+        counts[record[field]] = counts.get(record[field], 0) + 1
+    return counts
+
+
+def _output_is_inconsistent(
+    step: str,
+    returncode: int,
+    closings: Sequence[Mapping[str, object]],
+    orders: Sequence[Mapping[str, object]],
+) -> bool:
+    """Whether what the step printed contradicts itself or its return code.
+
+    The child's own invariants (the evidence constructors already enforce the
+    per-status counts adding up) are re-checked against what was actually
+    retained, so a closing line cannot vouch for records that were not printed.
+    """
+
+    if len(closings) > 1 or returncode not in (0, 1):
+        return True
+    if not closings:
+        return returncode == 0
+    closing = closings[0]
+    if step in _ORDER_EVENT and len(orders) != closing["order_count"]:
+        return True
+    if step == "batch":
+        expected = _BATCH_RESULT_FOR_RETURNCODE[returncode]
+        if closing["result"] != expected:
+            return True
+        counted = _count_by(orders, "status")
+        if any(
+            closing[field] != counted.get(status, 0)
+            for status, field in _BATCH_COUNT_FIELD.items()
+        ):
+            return True
+    if step == "completion":
+        if closing["result"] != _COMPLETION_RESULT_FOR_RETURNCODE[returncode]:
+            return True
+        counted = _count_by(orders, "completion")
+        if (
+            closing["complete_count"] != counted.get("complete", 0)
+            or closing["incomplete_count"] != counted.get("incomplete", 0)
+        ):
+            return True
+    if step == "staging_prune" and returncode != 0:
+        return True
+    return False
+
+
+@dataclass
+class _Findings:
+    """What the believed records of a trusted closing event add up to."""
+
+    codes: set[str]
+    order_ids: set[str]
+    standing: set[StandingKey]
+    hard: bool = False
+
+
+def _batch_findings(
+    orders: Sequence[Mapping[str, object]], findings: _Findings
+) -> None:
+    for record in orders:
+        status, reason, order_id = record["status"], record.get("reason"), record["order_id"]
+        if status in _HEALTHY_BATCH_STATUSES:
+            # A3: a published order whose cleanup failed carries a ReasonCode.
+            if reason in evidence._REASON_CODE_VALUES:
+                findings.hard = True
+                findings.codes.add(reason)
+                findings.order_ids.add(order_id)
+        elif status == "waiting_for_zip":
+            if reason == _AWAITING_OPERATOR_ZIP:
+                findings.standing.add(StandingKey(_AWAITING_OPERATOR_ZIP, order_id))
+            else:
+                findings.hard = True
+                findings.codes.add(_STEP_UNRECOGNISED)
+                findings.order_ids.add(order_id)
+        elif status == "held_for_review":
+            findings.hard = True
+            findings.codes.add("held_for_review")
+            findings.order_ids.add(order_id)
+        else:  # failed, skipped_disk_space
+            findings.hard = True
+            findings.order_ids.add(order_id)
+            if reason in evidence._REASON_CODE_VALUES:
+                findings.codes.add(reason)
+
+
+def _completion_findings(
+    closing: Mapping[str, object],
+    orders: Sequence[Mapping[str, object]],
+    findings: _Findings,
+) -> None:
+    if closing["order_count"] == 0:
+        # A5: a scan that saw no order is blind, not a standing condition.
+        findings.hard = True
+        findings.codes.add("completion_no_orders")
+        return
+    for record in orders:
+        if record["completion"] != "incomplete":
+            continue
+        if (
+            record["reason"] == "waiting_for_zip"
+            and record["action"] == "supply_zip"
+            and record["scan_status"] == "expired"
+        ):
+            findings.standing.add(StandingKey(_AWAITING_OPERATOR_ZIP, record["order_id"]))
+        else:
+            findings.hard = True
+            findings.codes.add("completion_incomplete")
+            findings.order_ids.add(record["order_id"])
+    if closing["unclassified_mail_count"] > 0:
+        findings.standing.add(StandingKey(_UNCLASSIFIED_MAIL, None))
 
 
 def classify_step(step: str, run: StepRun, *, terminated: bool = False) -> StepResult:
     """Classify one finished step from its re-validated events and return code.
 
-    Healthy (Task 1 rows): ``retention`` ok when rc 0, no failure events and
-    the finished event reports no anomaly; ``batch`` ok when rc 0, result
-    ``completed``, every record is published, recognised, skipped_published
-    or not_processed and none carries a failure reason; ``completion`` ok when
-    rc 0 and result ``complete``; ``staging_prune`` ok when rc 0 with its
-    finished event. Every other observation is ``failed`` and carries each
-    believed stderr failure reason (and order ID) and, for batch records that
-    failed or were skipped for disk space, the record's reason and order ID;
-    with no such code it carries ``step_output_unrecognised``.
+    Precedence (D-195, research F2): the ``terminated`` flag (``killed``); a
+    return code that is negative or 143 without the flag (``failed``,
+    ``step_killed``); overflow or any retained line that does not rebuild
+    through its own constructor into exactly the parsed object, or that belongs
+    to another step (``failed``, ``step_output_unrecognised``); the lock-skip
+    rule (``skipped``); then the per-step rows. Every stderr failure line is
+    hard on every step whatever the return code, and a closing event that
+    disagrees with the return code, the records printed or the per-status
+    counts makes the output untrustworthy: ``step_output_unrecognised`` joins
+    whatever else is known and no record is read.
+
+    ``standing`` and ``observed`` are filled only from a trusted closing event,
+    also when the step is hard, so a hard failure elsewhere in the same step
+    never hides a still-standing order. ``observed`` names the standing codes
+    the step can see (research Pitfall 4: a clock may be reset only by a
+    completed observation).
     """
 
     if step not in _CLOSING_EVENT:
         raise ValueError("unknown step")
     if terminated:
-        return StepResult(step, "killed", ("step_killed",), (), (), (), frozenset(), None)
+        return _result(step, "killed", codes=("step_killed",))
+    if run.returncode < 0 or run.returncode == _SIGTERM_EXIT_CODE:
+        return _result(step, "failed", codes=("step_killed",))
     if run.overflow:
         return _hard_failure(step)
 
@@ -513,84 +726,74 @@ def classify_step(step: str, run: StepRun, *, terminated: bool = False) -> StepR
     except Exception:
         return _hard_failure(step)
 
+    returncode = run.returncode
+    # A1: only batch_lock_held, nothing else, at exit 1 -- a mid-cycle overlap.
+    if (
+        returncode == 1
+        and not stdout_events
+        and failures
+        and all(failure["reason"] == _BATCH_LOCK_HELD for failure in failures)
+    ):
+        return _result(step, "skipped", skip_codes=(_BATCH_LOCK_HELD,))
+
     closings = [e for e in stdout_events if e["event"] == _CLOSING_EVENT[step]]
     orders = [e for e in stdout_events if e["event"] == _ORDER_EVENT.get(step)]
+    inconsistent = _output_is_inconsistent(step, returncode, closings, orders)
     closing = closings[0] if len(closings) == 1 else None
-    returncode = run.returncode
-
-    # Facts that make the output untrustworthy: they add the unrecognised
-    # code alongside whatever else is known.
-    inconsistent = len(closings) > 1 or (returncode == 0 and not closings)
-    if closing is not None:
-        if step in _ORDER_EVENT and len(orders) != closing["order_count"]:
-            inconsistent = True
-        if step == "batch" and (returncode == 0) != (closing["result"] == "completed"):
-            inconsistent = True
-        if step == "completion" and (returncode == 0) != (closing["result"] == "complete"):
-            inconsistent = True
-        if step == "staging_prune" and returncode != 0:
-            inconsistent = True
-
-    failing_records = [
-        record
-        for record in orders
-        if step == "batch" and record["status"] in _FAILING_BATCH_STATUSES
-    ]
-    codes: list[str] = [failure["reason"] for failure in failures]
-    order_ids: list[str] = [
-        failure["order_id"] for failure in failures if "order_id" in failure
-    ]
-    for record in failing_records:
-        reason = record.get("reason")
-        if reason in evidence._REASON_CODE_VALUES:
-            codes.append(reason)
-        order_ids.append(record["order_id"])
-
     report_directory = (
         closing["report_directory"]
         if closing is not None and "report_directory" in closing
         else None
     )
-    observed = frozenset(event["event"] for event in stdout_events)
 
-    healthy = (
-        returncode == 0
-        and not failures
-        and not inconsistent
-        and closing is not None
-        and _step_is_healthy(step, closing, orders)
+    findings = _Findings(
+        codes={failure["reason"] for failure in failures},
+        order_ids={failure["order_id"] for failure in failures if "order_id" in failure},
+        standing=set(),
     )
-    if healthy:
-        return StepResult(step, "ok", (), (), (), (), observed, report_directory)
+    observed: frozenset[str] = frozenset()
+    trusted = closing is not None and not inconsistent
+    if trusted:
+        if step == "batch":
+            observed = frozenset({_AWAITING_OPERATOR_ZIP})
+            _batch_findings(orders, findings)
+        elif step == "completion":
+            observed = frozenset({_AWAITING_OPERATOR_ZIP, _UNCLASSIFIED_MAIL})
+            _completion_findings(closing, orders, findings)
+        elif step == "retention" and closing["anomaly_count"] > 0:
+            findings.hard = True
 
-    if inconsistent or not codes:
-        codes.append(_STEP_UNRECOGNISED)
-    return StepResult(
-        step=step,
-        outcome="failed",
-        failure_codes=tuple(sorted(set(codes))),
-        failed_order_ids=tuple(sorted(set(order_ids))),
-        standing=(),
-        skip_codes=(),
+    # Exit 1 is explained, not hard in itself, only for a trusted completion
+    # check: its records account for every reason it can exit 1 (an incomplete
+    # order, standing or hard; unclassified mail; no orders). Any other
+    # non-zero exit needs a failure line or a hard record to explain it.
+    unexplained_exit = returncode != 0 and not (step == "completion" and trusted)
+    hard = (
+        bool(failures)
+        or inconsistent
+        or closing is None
+        or unexplained_exit
+        or findings.hard
+    )
+    if not hard:
+        return _result(
+            step,
+            "standing" if findings.standing else "ok",
+            standing=tuple(findings.standing),
+            observed=observed,
+            report_directory=report_directory,
+        )
+    if inconsistent or not findings.codes:
+        findings.codes.add(_STEP_UNRECOGNISED)
+    return _result(
+        step,
+        "failed",
+        codes=findings.codes,
+        order_ids=findings.order_ids,
+        standing=tuple(findings.standing),
         observed=observed,
         report_directory=report_directory,
     )
-
-
-def _step_is_healthy(
-    step: str, closing: Mapping[str, object], orders: Sequence[Mapping[str, object]]
-) -> bool:
-    if step == "retention":
-        return closing["anomaly_count"] == 0
-    if step == "batch":
-        return closing["result"] == "completed" and all(
-            record["status"] in _HEALTHY_BATCH_STATUSES
-            and record.get("reason") not in evidence._REASON_CODE_VALUES
-            for record in orders
-        )
-    if step == "completion":
-        return closing["result"] == "complete"
-    return True
 
 
 # ------------------------------------------------------------- the verdict
@@ -603,35 +806,86 @@ class CycleVerdict:
     advance_last_success: bool
     failure_codes: tuple[str, ...]
     failed_order_ids: tuple[str, ...]
+    standing: tuple[StandingKey, ...] = ()
+
+
+_STEP_OUTCOMES_THAT_FAIL = frozenset({"failed", "killed"})
+_STEP_OUTCOMES_THAT_PASS = frozenset({"ok", "standing", "skipped"})
 
 
 def aggregate(
-    results: Sequence[StepResult], *, state_write_failed: bool = False
+    results: Sequence[StepResult],
+    *,
+    standing_invalid: bool = False,
+    escalated: Sequence[StandingKey] = (),
+    state_write_failed: bool = False,
+    terminated: bool = False,
+    internal_failure: bool = False,
 ) -> CycleVerdict:
-    """All steps ok gives ``completed`` and advances ``last_success``;
-    anything else gives ``failed``, exit 1, and does not."""
+    """The cycle's verdict from the step results (the table in the module
+    docstring). ``terminated`` gives ``killed``/143; any failed step, escalated
+    standing key, invalid standing state, state-write failure or internal
+    failure gives ``failed``/1; otherwise a skipped step gives
+    ``completed_with_skips``/0 without advancing ``last_success``, a standing
+    condition ``completed_with_standing_actions``/0 advancing it, and all ok
+    ``completed``/0 advancing it. Code and order ID tuples are sorted and
+    de-duplicated, and ``standing`` is the union across steps de-duplicated by
+    (code, order ID): the same waiting order seen by two steps is one entry.
+    """
 
     if not results:
         raise ValueError("a verdict needs at least one step result")
     codes: set[str] = set()
     order_ids: set[str] = set()
+    standing: set[StandingKey] = set()
+    failed = False
+    skipped = False
     for result in results:
-        if result.outcome != "ok":
+        standing.update(result.standing)
+        if result.outcome in _STEP_OUTCOMES_THAT_FAIL:
+            failed = True
             codes.update(result.failure_codes)
             order_ids.update(result.failed_order_ids)
-    if state_write_failed:
-        codes.add("state_write_failed")
-    if not codes and all(result.outcome == "ok" for result in results):
-        return CycleVerdict("completed", 0, True, (), ())
-    if not codes:
-        codes.add(_INTERNAL_FAILURE)
-    return CycleVerdict(
-        outcome="failed",
-        exit_code=1,
-        advance_last_success=False,
-        failure_codes=tuple(sorted(codes)),
-        failed_order_ids=tuple(sorted(order_ids)),
-    )
+        elif result.outcome == "skipped":
+            skipped = True
+        elif result.outcome not in _STEP_OUTCOMES_THAT_PASS:
+            # not_run or an unknown word has no business in a finished cycle.
+            failed = True
+            codes.add(_INTERNAL_FAILURE)
+    for key in escalated:
+        failed = True
+        codes.add("standing_action_escalated")
+        if key.order_id is not None:
+            order_ids.add(key.order_id)
+    for flag, code in (
+        (standing_invalid, "standing_state_invalid"),
+        (state_write_failed, "state_write_failed"),
+        (internal_failure, _INTERNAL_FAILURE),
+    ):
+        if flag:
+            failed = True
+            codes.add(code)
+    ordered_standing = _sorted_standing(tuple(standing))
+    if terminated:
+        codes.add("step_killed")
+        return CycleVerdict(
+            "killed", 143, False, tuple(sorted(codes)), tuple(sorted(order_ids)),
+            ordered_standing,
+        )
+    if failed:
+        if not codes:
+            codes.add(_INTERNAL_FAILURE)
+        return CycleVerdict(
+            "failed", 1, False, tuple(sorted(codes)), tuple(sorted(order_ids)),
+            ordered_standing,
+        )
+    if skipped:
+        return CycleVerdict("completed_with_skips", 0, False, (), (), ordered_standing)
+    if standing:
+        return CycleVerdict(
+            "completed_with_standing_actions", 0, True, (), (), ordered_standing
+        )
+    return CycleVerdict("completed", 0, True, (), ())
 
 
 # --------------------------------------------------------------- the cycle
@@ -912,7 +1166,16 @@ def _conclude(
             steps=[_step_entry(name, result) for name, result in zip(step_names, ordered)],
             failure_codes=current.failure_codes,
             failed_order_ids=current.failed_order_ids,
-            standing_actions=(),
+            # 11-06 fills first_seen and the escalation flag from standing.json.
+            standing_actions=[
+                {
+                    "code": key.code,
+                    "order_id": key.order_id,
+                    "first_seen": None,
+                    "escalated": False,
+                }
+                for key in current.standing
+            ],
         )
         scheduled_state.write_last_run(config_root, payload)
 
@@ -932,10 +1195,12 @@ def _conclude(
             for name, result in zip(step_names, ordered)
         ),
         failure_codes=verdict.failure_codes,
-        standing_codes=(),
+        standing_codes=tuple(key.code for key in verdict.standing),
         failed_order_ids=verdict.failed_order_ids,
-        standing_order_ids=(),
-        standing_action_count=0,
+        standing_order_ids=tuple(
+            key.order_id for key in verdict.standing if key.order_id is not None
+        ),
+        standing_action_count=len(verdict.standing),
         report_directory=report_directory,
     )
     return verdict.exit_code
@@ -952,4 +1217,5 @@ def _with_state_write_failed(
         False,
         tuple(sorted({*verdict.failure_codes, "state_write_failed"})),
         verdict.failed_order_ids,
+        verdict.standing,
     )
