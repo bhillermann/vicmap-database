@@ -184,7 +184,7 @@ None. The only new surface is the wrapper scripts, covered by T-11-23 to T-11-26
 
 ## Next Phase Readiness
 
-Phase 12 can import the flake and dispatch to the thirteen `vicmap-*` binaries (names are the D-212 contract) and read `passthru.pythonEnv` and `passthru.projDataDir`. PKG-03's `nix flake check` can reuse the smoke assertions. Phase 11 has no remaining plans after this one if 11-04/11-06 are already complete.
+Phase 12 can import the flake and dispatch to the thirteen `vicmap-*` binaries (names are the D-212 contract) and read `passthru.pythonEnv` and `passthru.projDataDir`. PKG-03's `nix flake check` can reuse the smoke assertions. All seven Phase 11 plans now have summaries; the phase is ready for verification.
 
 ## Self-Check: PASSED
 

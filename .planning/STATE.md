@@ -4,17 +4,17 @@ milestone: v0.3
 milestone_name: Scheduling
 current_phase: 11
 current_phase_name: Packaged Scheduled Run
-status: executing
-stopped_at: Completed 11-05-PLAN.md
-last_updated: "2026-12-04T04:28:09.504Z"
+status: verifying
+stopped_at: Completed 11-07-PLAN.md
+last_updated: "2026-12-04T04:36:20.971Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 11 execution started
-state_head: eda0461eb2a543172195a9e556ca1aa679821819
+state_head: 1f93c2c3f21f8c47f6ab3e15e6277aa8fe2a8cf9
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 7
-  completed_plans: 6
+  completed_plans: 7
   percent: 0
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-11-30)
 
 **Milestone:** v0.3 Scheduling
 **Current phase:** 11
-**Status:** Ready to execute
+**Status:** Phase complete — ready for verification
 
 ## Session Log
 
@@ -49,7 +49,7 @@ See: .planning/PROJECT.md (updated 2026-11-30)
 
 Phase: 11 (Packaged Scheduled Run) — EXECUTING
 Plan: 7 of 7
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-12-04 — Phase 11 execution started
 
 Progress: [░░░░░░░░░░] 0%
@@ -57,8 +57,8 @@ Progress: [░░░░░░░░░░] 0%
 
 ## Session
 
-**Last session:** 2026-12-04T04:28:09.469Z
-**Stopped at:** Completed 11-05-PLAN.md
+**Last session:** 2026-12-04T04:36:20.936Z
+**Stopped at:** Completed 11-07-PLAN.md
 **Resume file:** None
 
 Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention now also covers `runs/` under RET-04 and D-216, so they become would_delete once 14 days old)
@@ -141,6 +141,7 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 | Phase 11 P04 | 19min | 3 tasks | 4 files |
 | Phase 11 P06 | 19 min | 3 tasks | 9 files |
 | Phase 11 P05 | 12 min | 3 tasks | 10 files |
+| Phase 11 P07 | 20 min | 2 tasks | 2 files |
 
 ## Decisions
 
@@ -325,6 +326,8 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 - [Phase 11]: D-216 (operator-selected 2026-12-04): option-keep-latest-proof. runs/ retention keeps the newest proof-only run directory per order whatever its age (KEPT_LATEST_PROOF); older proof-only run directories and old leftovers are would_delete
 - [Phase 11]: 11-05: proof-only means one or more regular files with proof names, so an empty directory or a link named like a proof file is a leftover; a non-regular top-level entry under runs/ is an anomaly
 - [Phase 11]: 11-05: mutant R4 (no round trip on the run timestamp) is equivalent, measured over 6,572 dates, 86,400 times and one million random names; delete_run_directory rmtrees on a re-opened O_NOFOLLOW descriptor
+- [Phase 11]: 11-07: pythonEnv is the single shared python3.withPackages binding; devShell and packages.default (13 vicmap-* wrappers incl. vicmap-python) both reference it — PKG-02: tests exercise exactly the dependency set the service runs; proven by nix eval of devShell nativeBuildInputs
+- [Phase 11]: 11-07: wrappers prefix packaged GDAL on PATH, set PROJ_DATA to the merged ICSM grid dir, set PYTHONNOUSERSITE and unset PYTHONPATH — T-11-23: ambient PATH or PYTHONPATH cannot shadow packaged code; both enforced by mutation-checked env -i tests
 
 ### Pending Todos
 

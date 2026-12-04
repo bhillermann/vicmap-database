@@ -10,8 +10,8 @@ Requirements for this milestone. Each maps to roadmap phases.
 
 ### Packaging
 
-- [ ] **PKG-01**: The operator can add this repo as a flake input and get a `packages.default` that runs every CLI (`run_baseline`, `check_baseline`, `ingest_zip`, `prune_staging`, `show_audit` and the new ones) outside the dev shell, from any working directory, with GDAL on PATH and `PROJ_DATA` including the vendored ICSM grid
-- [ ] **PKG-02**: The dev shell and the package share one Python environment, so tests in the dev shell exercise the same dependency set the service runs
+- [x] **PKG-01**: The operator can add this repo as a flake input and get a `packages.default` that runs every CLI (`run_baseline`, `check_baseline`, `ingest_zip`, `prune_staging`, `show_audit` and the new ones) outside the dev shell, from any working directory, with GDAL on PATH and `PROJ_DATA` including the vendored ICSM grid
+- [x] **PKG-02**: The dev shell and the package share one Python environment, so tests in the dev shell exercise the same dependency set the service runs
 - [ ] **PKG-03**: `nix flake check` runs offline checks: module evaluation, the rendered TOML validated by the real config loaders, `systemd-analyze calendar` on the schedule, a planted-secret grep over the closure and rendered config, and an `env -i` smoke run of a packaged CLI from a non-repo directory
 
 ### Scheduled Run
@@ -100,8 +100,8 @@ Which phases cover which requirements. Updated during roadmap creation.
 
 | Requirement | Phase | Status |
 |-------------|-------|--------|
-| PKG-01 | Phase 11 | Pending |
-| PKG-02 | Phase 11 | Pending |
+| PKG-01 | Phase 11 | Complete |
+| PKG-02 | Phase 11 | Complete |
 | PKG-03 | Phase 12 | Pending |
 | RUN-01 | Phase 11 | Complete |
 | RUN-02 | Phase 11 | Complete |
