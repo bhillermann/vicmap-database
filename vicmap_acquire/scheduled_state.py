@@ -17,6 +17,10 @@ the same directory, flushed, fsynced, renamed over the target, then the
 directory fsynced. A failed write raises :class:`StateWriteFailed`, a closed
 fault carrying no path text, and leaves no temp file behind.
 
+Reading never raises for content: a file that is absent, unreadable, not the
+schema-version-1 shape or carrying a malformed timestamp reads as "no
+``last_success``", the stale direction (research Open Question 5).
+
 This module imports only the standard library and
 ``vicmap_acquire.evidence``, so importing it starts no connection, process or
 filesystem work.
@@ -28,7 +32,7 @@ import json
 import os
 import tempfile
 from collections.abc import Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from vicmap_acquire import evidence
@@ -55,6 +59,9 @@ LAST_RUN_KEYS = frozenset(
 )
 STEP_ENTRY_KEYS = frozenset({"step", "outcome", "codes", "order_ids", "report_directory"})
 STANDING_ACTION_KEYS = frozenset({"code", "order_id", "first_seen", "escalated"})
+
+# A last-run.json is a few kilobytes; anything near this is not one.
+_MAX_READ_BYTES = 1 << 20
 
 
 class StateWriteFailed(RuntimeError):
@@ -277,3 +284,39 @@ def write_last_run(config_root: Path, payload: Mapping[str, object]) -> None:
         Path(config_root), LAST_RUN_FILE_NAME, payload, mode=LAST_RUN_MODE
     )
 
+
+
+def read_last_success(config_root: Path) -> datetime | None:
+    """The previous run's ``last_success``, or ``None``.
+
+    ``None`` when the file is absent, unreadable, not valid UTF-8 JSON, not an
+    object whose key set equals ``LAST_RUN_KEYS``, carries a
+    ``schema_version`` other than 1, or its ``last_success`` is neither null
+    nor a timezone-aware UTC ISO timestamp. It never raises for content: a
+    corrupt file reads as stale, the safe direction (research Open Question 5).
+    """
+
+    path = Path(config_root) / LAST_RUN_FILE_NAME
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(_MAX_READ_BYTES + 1)
+        if len(raw) > _MAX_READ_BYTES:
+            return None
+        document = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeError, ValueError, RecursionError):
+        return None
+    if not isinstance(document, dict) or set(document) != LAST_RUN_KEYS:
+        return None
+    version = document["schema_version"]
+    if isinstance(version, bool) or version != LAST_RUN_SCHEMA_VERSION:
+        return None
+    value = document["last_success"]
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        return None
+    return parsed.astimezone(timezone.utc)

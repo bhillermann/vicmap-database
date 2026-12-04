@@ -29,8 +29,27 @@ Exit contract as built (the full table is `_SCHEDULED_OUTCOME_EXIT_CODES` in
 ``vicmap_acquire.evidence``)::
 
     completed          0   every step ok
-    failed             1   a step failed, or last-run.json could not be written
-    preflight_failed   1   the config did not load; no step ran
+    skipped_lock_held  0   a stand-down: .scheduled.lock or .batch.lock is held
+    failed             1   a step failed, a lock could not be taken, or
+                           last-run.json could not be written
+    preflight_failed   1   a config section did not load or a secret is
+                           missing; no step ran
+
+The cycle's entry runs in this order (D-200 to D-202): take
+``<config root>/.scheduled.lock`` (held: stand down; unusable: fail); preflight
+(every config section loads, five secret env vars present, never a value read
+into any output); probe ``<run root>/.batch.lock`` and release it at once (held:
+stand down; unusable: fail); then the steps. The scheduled lock is held until
+``last-run.json`` is written and ``run_finished`` is emitted. A stand-down
+carries the previous ``last_success`` forward and runs nothing. Every
+stand-down or early failure writes ``last-run.json`` with all four steps
+``not_run``. Research Pitfall 10: a stand-down caused by the scheduled lock
+writes ``last-run.json`` without holding it, so the running holder's later
+write wins, which is correct: the holder's result is the latest run.
+
+``last_success`` (D-204) advances to this run's ``finished_at`` only when the
+run is healthy; otherwise the previous file's value is carried forward
+unchanged, and a missing or malformed previous file reads as null.
 
 Every invocation that gets past argument parsing writes ``last-run.json``
 (schema version 1, atomically) and emits exactly one ``run_finished`` line,
@@ -52,10 +71,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import IO, Protocol, TextIO
 
-from vicmap_acquire import evidence, scheduled_state
+from vicmap_acquire import evidence, runlock, scheduled_state
 from vicmap_acquire.config import (
     AcquisitionFailure,
     ScheduledConfig,
+    load_batch_config,
+    load_config,
+    load_inventory_config,
+    load_operator_zip_config,
     load_scheduled_config,
 )
 from vicmap_acquire.evidence import ReasonCode, SafeFailure, SuccessEvent
@@ -81,6 +104,21 @@ _FAILURE_EVENT = "failure"
 
 _STEP_UNRECOGNISED = "step_output_unrecognised"
 _INTERNAL_FAILURE = ReasonCode.INTERNAL_FAILURE.value
+
+# D-201: the cycle's own lock, at the config root beside last-run.json.
+SCHEDULED_LOCK_FILE_NAME = ".scheduled.lock"
+
+# D-202: the five secrets the steps read, checked for presence only. They are
+# literals so this module never imports the staging or publish modules; a test
+# pins them against staging.PASSWORD_ENV_VAR, publish.READER_PASSWORD_ENV_VAR
+# and read_mailbox's three names.
+REQUIRED_SECRET_ENV_VARS = (
+    "O365_AUTH_ID",
+    "O365_AUTH_SECRET",
+    "TENANT_ID",
+    "VICMAP_DB_PASSWORD",
+    "VICMAP_READER_PASSWORD",
+)
 
 
 # ------------------------------------------------------------- step table
@@ -687,6 +725,99 @@ def _emit_run_finished(stdout: TextIO, **fields: object) -> None:
         pass
 
 
+@dataclass(frozen=True)
+class Preflight:
+    scheduled: ScheduledConfig
+    run_root: Path
+
+
+class PreflightFailed(RuntimeError):
+    """A closed preflight fault: ``code`` is ``config_invalid`` or
+    ``secrets_missing`` and nothing else, so no value can ride along."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def preflight(config_path: Path, environ: Mapping[str, str]) -> Preflight:
+    """Load every config section, then check the secrets are present (D-202).
+
+    The sections are the ones the steps themselves load: the shared config,
+    ``[inventory]``, the discovery and database sections, ``[batch]``, the
+    optional ``[operator_zips]`` (a missing table is tolerated exactly as the
+    batch tolerates it: no drop folder) and ``[scheduled]``. Any fault is
+    ``config_invalid``. Each secret must be a non-blank string in ``environ``
+    or this raises ``secrets_missing``; a value is never read into a message,
+    event or file.
+    """
+
+    # read_mailbox is a top-level script module; importing it here, at call
+    # time, keeps this module's own import light (run_baseline does the same).
+    import read_mailbox
+
+    config_path = Path(config_path)
+    try:
+        load_config(config_path)
+        inventory_config = load_inventory_config(config_path)
+        discovery_config = read_mailbox.load_discovery_config(config_path)
+        database_config = read_mailbox.load_database_config(config_path)
+        load_batch_config(config_path)
+        try:
+            load_operator_zip_config(
+                config_path,
+                artifacts_dir=discovery_config.artifacts_dir,
+                run_root=database_config.run_root,
+                report_root=inventory_config.report_root,
+            )
+        except AcquisitionFailure as failure:
+            if failure.failure.reason is not ReasonCode.ZIP_DROP_DIR_NOT_CONFIGURED:
+                raise
+        scheduled_config = load_scheduled_config(config_path)
+    except AcquisitionFailure:
+        raise PreflightFailed("config_invalid") from None
+    for name in REQUIRED_SECRET_ENV_VARS:
+        value = environ.get(name)
+        if not isinstance(value, str) or not value.strip():
+            raise PreflightFailed("secrets_missing")
+    return Preflight(scheduled=scheduled_config, run_root=database_config.run_root)
+
+
+_STOOD_DOWN = CycleVerdict("skipped_lock_held", 0, False, (), ())
+
+
+def _execute(
+    config_path: Path,
+    environ: Mapping[str, str],
+    runner: Runner,
+    steps: Sequence[Step],
+    script_dir: Path,
+    stdout: TextIO,
+    stderr: TextIO,
+    results: dict[str, StepResult],
+) -> CycleVerdict:
+    """Preflight, the ``.batch.lock`` probe (D-200), then the steps."""
+
+    try:
+        checked = preflight(config_path, environ)
+    except PreflightFailed as failed:
+        return CycleVerdict("preflight_failed", 1, False, (failed.code,), ())
+    try:
+        probe = runlock.acquire_run_lock(checked.run_root)
+    except runlock.RunLockHeld:
+        return _STOOD_DOWN
+    except runlock.RunLockUnavailable:
+        return CycleVerdict("failed", 1, False, (runlock.RunLockUnavailable.code,), ())
+    # Released at once: the batch takes the same lock itself and must find it
+    # free. This only asks "is a run in progress?" before spending any effort.
+    probe.close()
+    for step in steps:
+        results[step.name] = _run_step(
+            step, checked.scheduled, config_path, environ, runner, script_dir, stdout, stderr
+        )
+    return aggregate([results[step.name] for step in steps])
+
+
 def run_cycle(
     config_path: Path,
     *,
@@ -708,37 +839,44 @@ def run_cycle(
     step_names = tuple(step.name for step in steps)
 
     results: dict[str, StepResult] = {}
-    cfg: ScheduledConfig | None = None
-    early_codes: tuple[str, ...] = ()
+    lock: runlock.RunLock | None = None
     try:
-        cfg = load_scheduled_config(config_path)
-    except AcquisitionFailure as failure:
-        early_codes = (failure.code,)
-
-    verdict: CycleVerdict | None = None
-    if cfg is not None:
-        try:
-            for step in steps:
-                results[step.name] = _run_step(
-                    step, cfg, config_path, environ, runner, script_dir, out, err
+        verdict: CycleVerdict | None = None
+        if not config_root.is_dir():
+            # Taking the lock would create the directory; a mistyped path must
+            # not do that. Nothing can be written there either, so the state
+            # write below fails and says so.
+            verdict = CycleVerdict("preflight_failed", 1, False, ("config_invalid",), ())
+        else:
+            try:
+                lock = runlock.acquire_run_lock(
+                    config_root, lock_file_name=SCHEDULED_LOCK_FILE_NAME
                 )
-            verdict = aggregate([results[name] for name in step_names])
-        except Exception:
-            verdict = CycleVerdict(
-                "failed", 1, False, (_INTERNAL_FAILURE,), ()
-            )
-    else:
-        verdict = CycleVerdict("preflight_failed", 1, False, early_codes, ())
-
-    return _conclude(
-        config_root,
-        out,
-        started_at=started_at,
-        clock=clock,
-        verdict=verdict,
-        step_names=step_names,
-        results=results,
-    )
+            except runlock.RunLockHeld:
+                verdict = _STOOD_DOWN
+            except runlock.RunLockUnavailable:
+                verdict = CycleVerdict(
+                    "failed", 1, False, ("scheduled_lock_unavailable",), ()
+                )
+        if verdict is None:
+            try:
+                verdict = _execute(
+                    config_path, environ, runner, steps, script_dir, out, err, results
+                )
+            except Exception:
+                verdict = CycleVerdict("failed", 1, False, (_INTERNAL_FAILURE,), ())
+        return _conclude(
+            config_root,
+            out,
+            started_at=started_at,
+            clock=clock,
+            verdict=verdict,
+            step_names=step_names,
+            results=results,
+        )
+    finally:
+        if lock is not None:
+            lock.close()
 
 
 def _conclude(
@@ -757,7 +895,9 @@ def _conclude(
     ran = [r for r in ordered if r is not None]
     report_directory = _cycle_report_directory(ran)
     finished_at = clock()
-    last_success = finished_at if verdict.advance_last_success else None
+    # D-204: only a healthy run advances last_success; every other run carries
+    # the previous file's value forward, and an unreadable file reads as null.
+    previous_success = scheduled_state.read_last_success(config_root)
 
     def write(current: CycleVerdict) -> None:
         payload = scheduled_state.build_last_run(
@@ -765,7 +905,9 @@ def _conclude(
             exit_code=current.exit_code,
             started_at=started_at,
             finished_at=finished_at,
-            last_success=last_success if current.advance_last_success else None,
+            last_success=(
+                finished_at if current.advance_last_success else previous_success
+            ),
             report_directory=report_directory,
             steps=[_step_entry(name, result) for name, result in zip(step_names, ordered)],
             failure_codes=current.failure_codes,

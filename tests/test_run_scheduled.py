@@ -369,7 +369,7 @@ class TracerEndToEndTest(_CycleCase):
         self.run_main()
 
         self.assertEqual(
-            ["last-run.json", "vicmap.toml"],
+            [".scheduled.lock", "last-run.json", "vicmap.toml"],
             sorted(path.name for path in self.root.iterdir() if path.is_file()),
         )
 
@@ -1089,6 +1089,8 @@ class PreflightTest(_CycleCase):
                     self._assert_preflight_failed(code, stdout, "secrets_missing")
                     document_text = (self.root / "last-run.json").read_text(encoding="utf-8")
                     for other, value in environ.items():
+                        if other == name:
+                            continue  # the blank value is not a secret
                         self.assertNotIn(value, stdout)
                         self.assertNotIn(value, stderr)
                         self.assertNotIn(value, document_text)
