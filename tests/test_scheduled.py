@@ -22,13 +22,15 @@ from __future__ import annotations
 import io
 import json
 import re
+import stat
 import tempfile
 import tomllib
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
-from vicmap_acquire import scheduled
+from vicmap_acquire import runlock, scheduled, scheduled_state
 from vicmap_acquire.evidence import ReasonCode, SafeFailure, SuccessEvent
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -477,7 +479,7 @@ class StandingExitTest(_CycleCase):
                 {
                     "code": "awaiting_operator_zip",
                     "order_id": "EXP001",
-                    "first_seen": None,
+                    "first_seen": "2026-12-04T01:02:04.000000+00:00",
                     "escalated": False,
                 }
             ],
@@ -532,7 +534,7 @@ class UnclassifiedMailStandingTest(_CycleCase):
                 {
                     "code": "unclassified_mail",
                     "order_id": None,
-                    "first_seen": None,
+                    "first_seen": "2026-12-04T01:02:04.000000+00:00",
                     "escalated": False,
                 }
             ],
@@ -1071,6 +1073,642 @@ class AggregateContractTest(unittest.TestCase):
         )
 
         self.assertEqual((abc, zed, mail), verdict.standing)
+
+
+# ------------------------------------------------------- the standing clock
+
+
+def _canonical(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).isoformat(timespec="microseconds")
+
+
+def sighting(order_id: str = "EXP001") -> dict[str, scheduled.StepRun]:
+    """A cycle in which an expired order awaits a zip: the batch and the
+    completion check both see it and both finish with their closing event."""
+
+    return {
+        "batch": batch_run(record(order_id, "waiting_for_zip", "awaiting_operator_zip")),
+        "completion": completion_run(waiting_order(order_id)),
+    }
+
+
+def unobserved() -> dict[str, scheduled.StepRun]:
+    """A cycle whose batch and completion check both failed without a closing
+    event: neither could see a standing condition (research Pitfall 4)."""
+
+    return {
+        "batch": _run(1, stderr=[failure(ReasonCode.DB_CONNECTION_FAILED)]),
+        "completion": _run(1, stderr=[failure(ReasonCode.GRAPH_AUTH_FAILED)]),
+    }
+
+
+class _StandingCase(_CycleCase):
+    T0 = datetime(2026, 12, 4, 1, 2, 3, 456789, tzinfo=timezone.utc)
+
+    def cycle_at(self, start: datetime, **overrides: scheduled.StepRun):
+        """One cycle whose ``started_at`` is exactly ``start``."""
+
+        self.now = start - timedelta(seconds=1)
+        self._ticks = 0
+        return self.cycle(**overrides)
+
+    @property
+    def standing_path(self) -> Path:
+        return self.root / "standing.json"
+
+    def standing_file(self) -> dict:
+        return json.loads(self.standing_path.read_text(encoding="utf-8"))
+
+    def clocks(self) -> dict[tuple[str, str], str]:
+        return {
+            (item["code"], item["key"]): item["first_seen"]
+            for item in self.standing_file()["conditions"]
+        }
+
+
+class StandingClockTest(_StandingCase):
+    def test_the_first_sighting_writes_its_first_seen_time_with_mode_0600(self):
+        code, finished, document, _ = self.cycle_at(self.T0, **sighting())
+
+        self.assertEqual(0, code)
+        self.assertEqual("completed_with_standing_actions", finished["outcome"])
+        self.assertEqual(
+            {
+                "schema_version": 1,
+                "conditions": [
+                    {
+                        "code": "awaiting_operator_zip",
+                        "key": "EXP001",
+                        "first_seen": _canonical(self.T0),
+                    }
+                ],
+            },
+            self.standing_file(),
+        )
+        self.assertEqual(0o600, stat.S_IMODE(self.standing_path.stat().st_mode))
+        self.assertEqual(
+            [
+                {
+                    "code": "awaiting_operator_zip",
+                    "order_id": "EXP001",
+                    "first_seen": _canonical(self.T0),
+                    "escalated": False,
+                }
+            ],
+            document["standing_actions"],
+        )
+
+    def test_exactly_the_escalation_window_later_is_not_escalated(self):
+        self.cycle_at(self.T0, **sighting())
+
+        code, finished, document, _ = self.cycle_at(
+            self.T0 + timedelta(days=7), **sighting()
+        )
+
+        self.assertEqual(0, code)
+        self.assertEqual("completed_with_standing_actions", finished["outcome"])
+        self.assertEqual([], finished["failure_codes"])
+        self.assertFalse(document["standing_actions"][0]["escalated"])
+        self.assertEqual(_canonical(self.T0), document["standing_actions"][0]["first_seen"])
+        self.assertEqual(
+            {("awaiting_operator_zip", "EXP001"): _canonical(self.T0)}, self.clocks()
+        )
+
+    def test_one_microsecond_past_the_window_escalates_with_the_order_id(self):
+        self.cycle_at(self.T0, **sighting())
+        previous_success = self.last_run()["last_success"]
+
+        late = self.T0 + timedelta(days=7, microseconds=1)
+        code, finished, document, _ = self.cycle_at(late, **sighting())
+
+        self.assertEqual(1, code)
+        self.assertEqual("failed", finished["outcome"])
+        self.assertEqual(1, finished["exit_code"])
+        self.assertIn("standing_action_escalated", finished["failure_codes"])
+        self.assertEqual(["EXP001"], finished["failed_order_ids"])
+        self.assertEqual(["awaiting_operator_zip"], finished["standing_codes"])
+        self.assertEqual(["EXP001"], finished["standing_order_ids"])
+        self.assertEqual("failed", document["outcome"])
+        self.assertIn("standing_action_escalated", document["failure_codes"])
+        self.assertEqual(["EXP001"], document["failed_order_ids"])
+        self.assertEqual(
+            [
+                {
+                    "code": "awaiting_operator_zip",
+                    "order_id": "EXP001",
+                    "first_seen": _canonical(self.T0),
+                    "escalated": True,
+                }
+            ],
+            document["standing_actions"],
+        )
+        # A failed run never advances last_success (D-204).
+        self.assertEqual(previous_success, document["last_success"])
+        self.assertEqual({("awaiting_operator_zip", "EXP001"): _canonical(self.T0)}, self.clocks())
+
+    def test_an_escalated_condition_keeps_failing_until_it_is_resolved(self):
+        self.cycle_at(self.T0, **sighting())
+        for days in (8, 9, 40):
+            with self.subTest(days=days):
+                code, finished, document, _ = self.cycle_at(
+                    self.T0 + timedelta(days=days), **sighting()
+                )
+                self.assertEqual(1, code)
+                self.assertIn("standing_action_escalated", finished["failure_codes"])
+                self.assertEqual(_canonical(self.T0), document["standing_actions"][0]["first_seen"])
+
+        code, finished, _document, _ = self.cycle_at(self.T0 + timedelta(days=41))
+        self.assertEqual(0, code)
+        self.assertEqual("completed", finished["outcome"])
+
+    def test_the_configured_window_is_the_one_used(self):
+        self.config = _write_config(self.root, standing_escalation_days=1)
+        self.cycle_at(self.T0, **sighting())
+
+        code, *_ = self.cycle_at(self.T0 + timedelta(days=1), **sighting())
+        self.assertEqual(0, code)
+        code, finished, *_ = self.cycle_at(
+            self.T0 + timedelta(days=1, microseconds=1), **sighting()
+        )
+        self.assertEqual(1, code)
+        self.assertIn("standing_action_escalated", finished["failure_codes"])
+
+    def test_the_age_is_not_rounded_to_whole_days(self):
+        self.config = _write_config(self.root, standing_escalation_days=1)
+        self.cycle_at(self.T0, **sighting())
+
+        # Thirty hours is one day and a quarter: more than one day.
+        code, finished, *_ = self.cycle_at(self.T0 + timedelta(hours=30), **sighting())
+
+        self.assertEqual(1, code)
+        self.assertIn("standing_action_escalated", finished["failure_codes"])
+
+    def test_a_first_seen_time_in_the_future_is_an_age_of_zero(self):
+        future = self.T0 + timedelta(days=100)
+        scheduled_state.write_standing(
+            self.root, {("awaiting_operator_zip", "EXP001"): future}
+        )
+
+        code, finished, document, _ = self.cycle_at(self.T0, **sighting())
+
+        self.assertEqual(0, code)
+        self.assertEqual("completed_with_standing_actions", finished["outcome"])
+        self.assertEqual(_canonical(future), document["standing_actions"][0]["first_seen"])
+        self.assertFalse(document["standing_actions"][0]["escalated"])
+
+    def test_only_the_aged_order_is_named_and_flagged(self):
+        scheduled_state.write_standing(
+            self.root,
+            {("awaiting_operator_zip", "OLD001"): self.T0 - timedelta(days=30)},
+        )
+        runs = {
+            "batch": batch_run(
+                record("OLD001", "waiting_for_zip", "awaiting_operator_zip"),
+                record("NEW002", "waiting_for_zip", "awaiting_operator_zip"),
+            ),
+            "completion": completion_run(waiting_order("OLD001"), waiting_order("NEW002")),
+        }
+
+        code, finished, document, _ = self.cycle_at(self.T0, **runs)
+
+        self.assertEqual(1, code)
+        self.assertEqual(["OLD001"], finished["failed_order_ids"])
+        self.assertEqual(["NEW002", "OLD001"], finished["standing_order_ids"])
+        flags = {a["order_id"]: a["escalated"] for a in document["standing_actions"]}
+        self.assertEqual({"OLD001": True, "NEW002": False}, flags)
+        self.assertEqual(2, finished["standing_action_count"])
+
+    def test_the_clock_is_written_before_last_run_json(self):
+        order = []
+        real_standing = scheduled_state.write_standing
+        real_last_run = scheduled_state.write_last_run
+
+        def standing(*args, **kwargs):
+            order.append("standing")
+            return real_standing(*args, **kwargs)
+
+        def last_run(*args, **kwargs):
+            order.append("last_run")
+            return real_last_run(*args, **kwargs)
+
+        with mock.patch.object(scheduled_state, "write_standing", standing), mock.patch.object(
+            scheduled_state, "write_last_run", last_run
+        ):
+            self.cycle_at(self.T0, **sighting())
+
+        self.assertEqual(["standing", "last_run"], order)
+
+    def test_a_failure_to_write_the_clock_file_is_state_write_failed(self):
+        with mock.patch.object(
+            scheduled_state, "write_standing", side_effect=scheduled_state.StateWriteFailed()
+        ):
+            code, finished, document, _ = self.cycle_at(self.T0, **sighting())
+
+        self.assertEqual(1, code)
+        self.assertIn("state_write_failed", finished["failure_codes"])
+        self.assertEqual("failed", document["outcome"])
+        # The clocks were computed in memory, so the report still carries them.
+        self.assertEqual(_canonical(self.T0), document["standing_actions"][0]["first_seen"])
+
+    def test_an_unexpected_fault_in_the_clock_is_an_internal_failure(self):
+        with mock.patch.object(scheduled, "advance_standing", side_effect=RuntimeError("x")):
+            code, finished, document, runner = self.cycle_at(self.T0, **sighting())
+
+        self.assertEqual(1, code)
+        self.assertIn("internal_failure", finished["failure_codes"])
+        self.assertEqual(4, len(runner.argv))
+        self.assertIsNone(document["standing_actions"][0]["first_seen"])
+
+
+class ResetAndReappearTest(_StandingCase):
+    def test_a_completed_batch_and_completion_without_the_order_drop_its_clock(self):
+        self.cycle_at(self.T0, **sighting())
+
+        code, finished, document, _ = self.cycle_at(self.T0 + timedelta(days=3))
+
+        self.assertEqual(0, code)
+        self.assertEqual("completed", finished["outcome"])
+        self.assertEqual([], document["standing_actions"])
+        self.assertEqual({}, self.clocks())
+        self.assertTrue(self.standing_path.is_file())
+
+    def test_either_observer_alone_completing_is_enough_to_drop_it(self):
+        failing_batch = {"batch": _run(1, stderr=[failure(ReasonCode.DB_CONNECTION_FAILED)])}
+        failing_completion = {
+            "completion": _run(1, stderr=[failure(ReasonCode.GRAPH_AUTH_FAILED)])
+        }
+        for name, overrides in (
+            ("completion completed", failing_batch),
+            ("batch completed", failing_completion),
+        ):
+            with self.subTest(name):
+                self.standing_path.unlink(missing_ok=True)
+                self.cycle_at(self.T0, **sighting())
+                self.assertEqual(1, len(self.clocks()))
+
+                self.cycle_at(self.T0 + timedelta(days=3), **overrides)
+
+                self.assertEqual({}, self.clocks())
+
+    def test_a_reappearing_condition_restarts_at_the_time_of_that_run(self):
+        self.cycle_at(self.T0, **sighting())
+        self.cycle_at(self.T0 + timedelta(days=3))
+        restart = self.T0 + timedelta(days=5)
+
+        self.cycle_at(restart, **sighting())
+        self.assertEqual({("awaiting_operator_zip", "EXP001"): _canonical(restart)}, self.clocks())
+
+        # Eleven days after the first sighting but only six after the restart.
+        code, *_ = self.cycle_at(self.T0 + timedelta(days=11), **sighting())
+        self.assertEqual(0, code)
+        # Exactly seven days after the restart is still not escalated; one
+        # microsecond more is.
+        code, *_ = self.cycle_at(restart + timedelta(days=7), **sighting())
+        self.assertEqual(0, code)
+        code, finished, *_ = self.cycle_at(
+            restart + timedelta(days=7, microseconds=1), **sighting()
+        )
+        self.assertEqual(1, code)
+        self.assertIn("standing_action_escalated", finished["failure_codes"])
+
+    def test_one_order_resolving_does_not_touch_another_orders_clock(self):
+        both = {
+            "batch": batch_run(
+                record("AAA001", "waiting_for_zip", "awaiting_operator_zip"),
+                record("BBB002", "waiting_for_zip", "awaiting_operator_zip"),
+            ),
+            "completion": completion_run(waiting_order("AAA001"), waiting_order("BBB002")),
+        }
+        self.cycle_at(self.T0, **both)
+        later = self.T0 + timedelta(days=2)
+
+        self.cycle_at(later, **sighting("BBB002"))
+
+        self.assertEqual(
+            {("awaiting_operator_zip", "BBB002"): _canonical(self.T0)}, self.clocks()
+        )
+
+
+class MissedObservationTest(_StandingCase):
+    """Research Pitfall 4: a step that did not finish observes nothing."""
+
+    def test_failed_observers_carry_the_clock_and_a_later_sighting_escalates(self):
+        self.cycle_at(self.T0, **sighting())
+
+        for days in (15, 16, 17):
+            with self.subTest(days=days):
+                code, finished, document, _ = self.cycle_at(
+                    self.T0 + timedelta(days=days), **unobserved()
+                )
+                self.assertEqual(1, code)
+                self.assertNotIn("standing_action_escalated", finished["failure_codes"])
+                self.assertEqual(
+                    {("awaiting_operator_zip", "EXP001"): _canonical(self.T0)}, self.clocks()
+                )
+                self.assertEqual([], document["standing_actions"])
+
+        code, finished, document, _ = self.cycle_at(
+            self.T0 + timedelta(days=18), **sighting()
+        )
+
+        self.assertEqual(1, code)
+        self.assertIn("standing_action_escalated", finished["failure_codes"])
+        self.assertEqual(["EXP001"], finished["failed_order_ids"])
+        self.assertEqual(_canonical(self.T0), document["standing_actions"][0]["first_seen"])
+        self.assertTrue(document["standing_actions"][0]["escalated"])
+
+    def test_a_skipped_batch_and_a_failed_completion_observe_nothing(self):
+        self.cycle_at(self.T0, **sighting())
+
+        self.cycle_at(
+            self.T0 + timedelta(days=20),
+            batch=_run(1, stderr=[failure(ReasonCode.BATCH_LOCK_HELD)]),
+            completion=_run(1, stderr=[failure(ReasonCode.GRAPH_AUTH_FAILED)]),
+        )
+
+        self.assertEqual(
+            {("awaiting_operator_zip", "EXP001"): _canonical(self.T0)}, self.clocks()
+        )
+
+    def test_a_killed_or_unrecognised_observer_observes_nothing(self):
+        self.cycle_at(self.T0, **sighting())
+
+        self.cycle_at(
+            self.T0 + timedelta(days=20),
+            batch=_run(-15),
+            completion=_run(0),
+        )
+
+        self.assertEqual(
+            {("awaiting_operator_zip", "EXP001"): _canonical(self.T0)}, self.clocks()
+        )
+
+    def test_the_retention_and_staging_steps_never_reset_a_clock(self):
+        self.cycle_at(self.T0, **sighting())
+
+        self.cycle_at(self.T0 + timedelta(days=20), **unobserved())
+
+        self.assertEqual(1, len(self.clocks()))
+
+
+class ScanKeyTest(_StandingCase):
+    KEY = ("unclassified_mail", "scan")
+
+    def mail(self) -> dict[str, scheduled.StepRun]:
+        return {"completion": completion_run(complete_order("TRC001"), unclassified=2)}
+
+    def test_unclassified_mail_has_a_scan_level_clock(self):
+        code, finished, document, _ = self.cycle_at(self.T0, **self.mail())
+
+        self.assertEqual(0, code)
+        self.assertEqual({self.KEY: _canonical(self.T0)}, self.clocks())
+        self.assertEqual(
+            [
+                {
+                    "code": "unclassified_mail",
+                    "order_id": None,
+                    "first_seen": _canonical(self.T0),
+                    "escalated": False,
+                }
+            ],
+            document["standing_actions"],
+        )
+
+    def test_it_escalates_with_no_order_id(self):
+        self.cycle_at(self.T0, **self.mail())
+
+        code, finished, document, _ = self.cycle_at(
+            self.T0 + timedelta(days=7, microseconds=1), **self.mail()
+        )
+
+        self.assertEqual(1, code)
+        self.assertIn("standing_action_escalated", finished["failure_codes"])
+        self.assertEqual([], finished["failed_order_ids"])
+        self.assertTrue(document["standing_actions"][0]["escalated"])
+        self.assertIsNone(document["standing_actions"][0]["order_id"])
+
+    def test_only_a_completed_completion_check_resets_it(self):
+        self.cycle_at(self.T0, **self.mail())
+
+        # The batch completed and listed nothing, but it cannot see mail; the
+        # completion check failed without a closing event.
+        self.cycle_at(
+            self.T0 + timedelta(days=1),
+            completion=_run(1, stderr=[failure(ReasonCode.GRAPH_AUTH_FAILED)]),
+        )
+        self.assertEqual({self.KEY: _canonical(self.T0)}, self.clocks())
+
+        # A completion check that finished and found no unclassified mail.
+        self.cycle_at(self.T0 + timedelta(days=2))
+        self.assertEqual({}, self.clocks())
+
+    def test_the_mail_clock_and_an_order_clock_are_independent(self):
+        runs = {
+            "batch": batch_run(record("EXP001", "waiting_for_zip", "awaiting_operator_zip")),
+            "completion": completion_run(
+                complete_order("TRC001"), waiting_order("EXP001"), unclassified=1
+            ),
+        }
+        self.cycle_at(self.T0, **runs)
+        self.assertEqual(2, len(self.clocks()))
+
+        self.cycle_at(self.T0 + timedelta(days=1), **sighting())
+
+        self.assertEqual(
+            {("awaiting_operator_zip", "EXP001"): _canonical(self.T0)}, self.clocks()
+        )
+
+
+class InvalidStandingFileTest(_StandingCase):
+    MALFORMED = (
+        b"{not json",
+        b"",
+        b"[]",
+        b'{"schema_version":2,"conditions":[]}',
+        b'{"schema_version":1}',
+        b'{"schema_version":1,"conditions":[{"code":"awaiting_operator_zip","key":"scan",'
+        b'"first_seen":"2026-12-01T00:00:00.000000+00:00"}]}',
+        b'{"schema_version":1,"conditions":[{"code":"held_for_review","key":"EXP001",'
+        b'"first_seen":"2026-12-01T00:00:00.000000+00:00"}]}',
+        b'{"schema_version":1,"conditions":[{"code":"awaiting_operator_zip","key":"EXP001",'
+        b'"first_seen":"2026-12-01T00:00:00"}]}',
+    )
+
+    def test_a_malformed_file_fails_the_run_but_every_step_still_runs(self):
+        for payload in self.MALFORMED:
+            with self.subTest(payload=payload):
+                self.standing_path.write_bytes(payload)
+                before = self.standing_path.read_bytes()
+                stat_before = self.standing_path.stat().st_mtime_ns
+
+                code, finished, document, runner = self.cycle_at(self.T0, **sighting())
+
+                self.assertEqual(1, code)
+                self.assertEqual("failed", finished["outcome"])
+                self.assertEqual(
+                    ["prune_artifacts.py", "run_baseline.py", "check_baseline.py", "prune_staging.py"],
+                    runner.scripts,
+                )
+                self.assertIn("standing_state_invalid", finished["failure_codes"])
+                self.assertIn("standing_state_invalid", document["failure_codes"])
+                # The file is left exactly as found for the operator.
+                self.assertEqual(before, self.standing_path.read_bytes())
+                self.assertEqual(stat_before, self.standing_path.stat().st_mtime_ns)
+                self.assertEqual(
+                    [], [p.name for p in self.root.iterdir() if p.name.endswith(".tmp")]
+                )
+                # The standing action is still reported, with no clock.
+                self.assertEqual(
+                    [
+                        {
+                            "code": "awaiting_operator_zip",
+                            "order_id": "EXP001",
+                            "first_seen": None,
+                            "escalated": False,
+                        }
+                    ],
+                    document["standing_actions"],
+                )
+                self.assertEqual(["awaiting_operator_zip"], finished["standing_codes"])
+                self.assertEqual(
+                    ["ok", "standing", "standing", "ok"],
+                    [entry["outcome"] for entry in finished["steps"]],
+                )
+                self.assertIsNone(document["last_success"])
+
+    def test_an_otherwise_healthy_run_with_a_malformed_file_still_fails(self):
+        self.standing_path.write_bytes(b"{not json")
+
+        code, finished, document, runner = self.cycle_at(self.T0)
+
+        self.assertEqual(1, code)
+        self.assertEqual(4, len(runner.argv))
+        self.assertEqual(["standing_state_invalid"], finished["failure_codes"])
+        self.assertEqual([], finished["failed_order_ids"])
+        self.assertEqual(b"{not json", self.standing_path.read_bytes())
+
+    def test_a_hard_failure_beside_a_malformed_file_keeps_both_codes(self):
+        self.standing_path.write_bytes(b"{not json")
+
+        code, finished, *_ = self.cycle_at(
+            self.T0, batch=_run(1, stderr=[failure(ReasonCode.DB_CONNECTION_FAILED)])
+        )
+
+        self.assertEqual(1, code)
+        self.assertEqual(
+            ["db_connection_failed", "standing_state_invalid"], finished["failure_codes"]
+        )
+
+    def test_a_standing_condition_cannot_escape_escalation_by_corrupting_the_file(self):
+        self.cycle_at(self.T0, **sighting())
+        self.standing_path.write_bytes(self.standing_path.read_bytes()[:20])
+
+        code, finished, *_ = self.cycle_at(self.T0 + timedelta(days=30), **sighting())
+
+        self.assertEqual(1, code)
+        self.assertIn("standing_state_invalid", finished["failure_codes"])
+        # Repairing the file by deleting it is the operator's decision (D-198).
+
+    def test_a_file_that_cannot_be_read_is_invalid_not_empty(self):
+        self.standing_path.mkdir()
+
+        code, finished, *_ = self.cycle_at(self.T0)
+
+        self.assertEqual(1, code)
+        self.assertIn("standing_state_invalid", finished["failure_codes"])
+        self.assertTrue(self.standing_path.is_dir())
+
+
+class DeletedStandingFileTest(_StandingCase):
+    def test_deleting_the_file_only_restarts_the_clocks(self):
+        self.cycle_at(self.T0, **sighting())
+        self.standing_path.unlink()
+        later = self.T0 + timedelta(days=30)
+
+        code, finished, document, _ = self.cycle_at(later, **sighting())
+
+        self.assertEqual(0, code)
+        self.assertEqual("completed_with_standing_actions", finished["outcome"])
+        self.assertEqual({("awaiting_operator_zip", "EXP001"): _canonical(later)}, self.clocks())
+        self.assertFalse(document["standing_actions"][0]["escalated"])
+
+
+class NoStandingTouchOnStandDownTest(_StandingCase):
+    SEEDED = {("awaiting_operator_zip", "EXP001"): datetime(2026, 11, 1, tzinfo=timezone.utc)}
+
+    def assertUntouched(self, seed) -> None:
+        if seed == "absent":
+            self.assertFalse(self.standing_path.exists())
+        else:
+            self.assertEqual(seed, self.standing_path.read_bytes())
+        self.assertEqual([], [p.name for p in self.root.iterdir() if p.name.endswith(".tmp")])
+
+    def seeds(self):
+        scheduled_state.write_standing(self.root, self.SEEDED)
+        valid = self.standing_path.read_bytes()
+        yield "absent"
+        yield valid
+        yield b"{not json"
+
+    def prepare(self, seed) -> None:
+        self.standing_path.unlink(missing_ok=True)
+        if seed != "absent":
+            self.standing_path.write_bytes(seed)
+
+    def test_a_scheduled_lock_stand_down_leaves_the_file_alone(self):
+        for seed in list(self.seeds()):
+            with self.subTest(seed=seed):
+                self.prepare(seed)
+                held = runlock.acquire_run_lock(
+                    self.root, lock_file_name=scheduled.SCHEDULED_LOCK_FILE_NAME
+                )
+                try:
+                    code, finished, document, runner = self.cycle_at(self.T0, **sighting())
+                finally:
+                    held.close()
+
+                self.assertEqual(0, code)
+                self.assertEqual("skipped_lock_held", finished["outcome"])
+                self.assertEqual([], runner.argv)
+                self.assertEqual([], document["standing_actions"])
+                self.assertUntouched(seed)
+
+    def test_a_batch_lock_stand_down_leaves_the_file_alone(self):
+        for seed in list(self.seeds()):
+            with self.subTest(seed=seed):
+                self.prepare(seed)
+                held = runlock.acquire_run_lock(self.root / "runs")
+                try:
+                    code, finished, _document, runner = self.cycle_at(self.T0, **sighting())
+                finally:
+                    held.close()
+
+                self.assertEqual(0, code)
+                self.assertEqual("skipped_lock_held", finished["outcome"])
+                self.assertEqual([], runner.argv)
+                self.assertUntouched(seed)
+
+    def test_a_preflight_failure_leaves_the_file_alone(self):
+        for seed in list(self.seeds()):
+            with self.subTest(seed=seed):
+                self.prepare(seed)
+                stdout = io.StringIO()
+                environ = {k: v for k, v in FAKE_ENVIRON.items() if k != "TENANT_ID"}
+
+                code = scheduled.run_cycle(
+                    self.config,
+                    environ=environ,
+                    clock=self.clock,
+                    runner=self.runner(**sighting()),
+                    script_dir=Path("/scripts-never-run"),
+                    stdout=stdout,
+                    stderr=io.StringIO(),
+                )
+
+                self.assertEqual(1, code)
+                self.assertEqual("preflight_failed", self.last_run()["outcome"])
+                self.assertNotIn("standing_state_invalid", stdout.getvalue())
+                self.assertUntouched(seed)
 
 
 class LeakageCanaryTest(unittest.TestCase):

@@ -368,8 +368,10 @@ class TracerEndToEndTest(_CycleCase):
         self.run_main()
         self.run_main()
 
+        # standing.json (D-198) is the clock file, not a history: one file,
+        # replaced in place, holding no per-run record.
         self.assertEqual(
-            [".scheduled.lock", "last-run.json", "vicmap.toml"],
+            [".scheduled.lock", "last-run.json", "standing.json", "vicmap.toml"],
             sorted(path.name for path in self.root.iterdir() if path.is_file()),
         )
 

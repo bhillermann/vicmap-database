@@ -39,12 +39,18 @@ codes are ``_SCHEDULED_OUTCOME_EXIT_CODES`` in ``vicmap_acquire.evidence``)::
                                                          .scheduled.lock or
                                                          .batch.lock held, no step ran
     failed                             1   unchanged     any step failed, a lock
-                                                         could not be taken, an
-                                                         escalated or invalid
-                                                         standing state, an
-                                                         internal fault, or
-                                                         last-run.json could not
-                                                         be written
+                                                         could not be taken, a
+                                                         standing condition aged
+                                                         past the escalation
+                                                         window
+                                                         (standing_action_escalated
+                                                         with the order ID),
+                                                         standing.json is
+                                                         malformed
+                                                         (standing_state_invalid),
+                                                         a state file could not
+                                                         be written, or an
+                                                         internal fault
     preflight_failed                   1   unchanged     a config section did not
                                                          load or a secret is
                                                          missing; no step ran
@@ -65,6 +71,24 @@ line even at exit 0 (such as ``batch_cleanup_failed``), an incomplete order for
 any other reason, and every unknown or unparseable line or code. Reclassifying
 unclassified mail as standing happens only here: ``check_baseline`` keeps its own
 verdict and exit code.
+
+Standing conditions do not nag forever and are not forgotten (D-197 to D-199).
+``<config root>/standing.json`` keeps, per (condition code, order ID or the
+scan-level key), the UTC time the run FIRST saw the condition; the file is read
+after the ``.batch.lock`` probe and written after the steps, both before
+``last-run.json``, and deleting it only restarts the clocks. A condition seen
+for MORE than ``standing_escalation_days`` is a hard failure: the run exits 1
+with ``standing_action_escalated`` and the order ID, and ``last-run.json`` marks
+that standing action escalated. The comparison is a full-precision UTC
+timedelta (see :func:`advance_standing`). A clock is dropped only when a step
+that observes that condition finished with its closing event and did not list
+it; a step that failed without its closing event, was skipped, killed or not
+run observes nothing, so a flaky step can never reset a clock (research Pitfall
+4). A malformed ``standing.json`` is a hard failure, ``standing_state_invalid``:
+the steps still run (research A4), the file is left byte for byte as found for
+the operator, and the standing actions are reported with ``first_seen`` null,
+because silently resetting would let a standing condition escape escalation by
+corrupting or truncating its own state.
 
 Documented choices (research assumptions, each one row of ``classify_step`` or
 ``aggregate``; none is operator-confirmed):
@@ -114,7 +138,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import IO, Protocol, TextIO
@@ -1102,17 +1126,72 @@ def preflight(config_path: Path, environ: Mapping[str, str]) -> Preflight:
 _STOOD_DOWN = CycleVerdict("skipped_lock_held", 0, False, (), ())
 
 
+@dataclass
+class _CycleRecord:
+    """What one cycle learned, shared between the steps and the conclusion.
+
+    ``first_seen`` is ``None`` when the standing clocks are unknown (invalid
+    file, or no standing work was done), so a standing action is then reported
+    with ``first_seen`` null; ``escalated`` holds the keys that aged out.
+    ``flags()`` is every input to :func:`aggregate` that is not a step result,
+    so a verdict recomputed after a state-write failure keeps them all."""
+
+    results: dict[str, StepResult] = field(default_factory=dict)
+    first_seen: dict[tuple[str, str | None], datetime] | None = None
+    escalated: tuple[StandingKey, ...] = ()
+    standing_invalid: bool = False
+    state_write_failed: bool = False
+    internal_failure: bool = False
+
+    def flags(self) -> dict[str, object]:
+        return {
+            "standing_invalid": self.standing_invalid,
+            "escalated": self.escalated,
+            "state_write_failed": self.state_write_failed,
+            "internal_failure": self.internal_failure,
+        }
+
+
+def _advance_standing_files(
+    config_root: Path,
+    previous: Mapping[tuple[str, str | None], datetime],
+    ordered: Sequence[StepResult],
+    *,
+    now: datetime,
+    escalation_days: int,
+    record: _CycleRecord,
+) -> None:
+    """Advance the clocks and persist them (before ``last-run.json``)."""
+
+    try:
+        advance = advance_standing(
+            previous, ordered, now=now, escalation_days=escalation_days
+        )
+        record.first_seen = advance.first_seen
+        record.escalated = advance.escalated
+        scheduled_state.write_standing(config_root, advance.state)
+    except scheduled_state.StateWriteFailed:
+        record.state_write_failed = True
+    except Exception:
+        record.first_seen = None
+        record.escalated = ()
+        record.internal_failure = True
+
+
 def _execute(
     config_path: Path,
+    config_root: Path,
     environ: Mapping[str, str],
     runner: Runner,
     steps: Sequence[Step],
     script_dir: Path,
     stdout: TextIO,
     stderr: TextIO,
-    results: dict[str, StepResult],
+    started_at: datetime,
+    record: _CycleRecord,
 ) -> CycleVerdict:
-    """Preflight, the ``.batch.lock`` probe (D-200), then the steps."""
+    """Preflight, the ``.batch.lock`` probe (D-200), the standing clocks, then
+    the steps."""
 
     try:
         checked = preflight(config_path, environ)
@@ -1127,11 +1206,28 @@ def _execute(
     # Released at once: the batch takes the same lock itself and must find it
     # free. This only asks "is a run in progress?" before spending any effort.
     probe.close()
+    previous: dict[tuple[str, str | None], datetime] | None
+    try:
+        previous = scheduled_state.read_standing(config_root)
+    except scheduled_state.StandingStateInvalid:
+        # Research A4: the steps still run; the file is never written this run.
+        previous = None
+        record.standing_invalid = True
     for step in steps:
-        results[step.name] = _run_step(
+        record.results[step.name] = _run_step(
             step, checked.scheduled, config_path, environ, runner, script_dir, stdout, stderr
         )
-    return aggregate([results[step.name] for step in steps])
+    ordered = [record.results[step.name] for step in steps]
+    if previous is not None:
+        _advance_standing_files(
+            config_root,
+            previous,
+            ordered,
+            now=started_at,
+            escalation_days=checked.scheduled.standing_escalation_days,
+            record=record,
+        )
+    return aggregate(ordered, **record.flags())
 
 
 def run_cycle(
@@ -1154,7 +1250,7 @@ def run_cycle(
     config_root = config_path.parent.resolve()
     step_names = tuple(step.name for step in steps)
 
-    results: dict[str, StepResult] = {}
+    record = _CycleRecord()
     lock: runlock.RunLock | None = None
     try:
         verdict: CycleVerdict | None = None
@@ -1177,7 +1273,16 @@ def run_cycle(
         if verdict is None:
             try:
                 verdict = _execute(
-                    config_path, environ, runner, steps, script_dir, out, err, results
+                    config_path,
+                    config_root,
+                    environ,
+                    runner,
+                    steps,
+                    script_dir,
+                    out,
+                    err,
+                    started_at,
+                    record,
                 )
             except Exception:
                 verdict = CycleVerdict("failed", 1, False, (_INTERNAL_FAILURE,), ())
@@ -1188,11 +1293,25 @@ def run_cycle(
             clock=clock,
             verdict=verdict,
             step_names=step_names,
-            results=results,
+            record=record,
         )
     finally:
         if lock is not None:
             lock.close()
+
+
+def _standing_action(
+    key: StandingKey, record: _CycleRecord
+) -> dict[str, object]:
+    first_seen = None
+    if record.first_seen is not None:
+        first_seen = record.first_seen.get((key.code, key.order_id))
+    return {
+        "code": key.code,
+        "order_id": key.order_id,
+        "first_seen": first_seen,
+        "escalated": key in record.escalated,
+    }
 
 
 def _conclude(
@@ -1203,10 +1322,11 @@ def _conclude(
     clock: Callable[[], datetime],
     verdict: CycleVerdict,
     step_names: Sequence[str],
-    results: Mapping[str, StepResult],
+    record: _CycleRecord,
 ) -> int:
     """Write ``last-run.json`` and emit the one ``run_finished`` line."""
 
+    results = record.results
     ordered = [results.get(name) for name in step_names]
     ran = [r for r in ordered if r is not None]
     report_directory = _cycle_report_directory(ran)
@@ -1228,23 +1348,14 @@ def _conclude(
             steps=[_step_entry(name, result) for name, result in zip(step_names, ordered)],
             failure_codes=current.failure_codes,
             failed_order_ids=current.failed_order_ids,
-            # 11-06 fills first_seen and the escalation flag from standing.json.
-            standing_actions=[
-                {
-                    "code": key.code,
-                    "order_id": key.order_id,
-                    "first_seen": None,
-                    "escalated": False,
-                }
-                for key in current.standing
-            ],
+            standing_actions=[_standing_action(key, record) for key in current.standing],
         )
         scheduled_state.write_last_run(config_root, payload)
 
     try:
         write(verdict)
     except scheduled_state.StateWriteFailed:
-        verdict = _with_state_write_failed(verdict, ran)
+        verdict = _with_state_write_failed(verdict, ran, record)
     except Exception:
         verdict = CycleVerdict("failed", 1, False, (_INTERNAL_FAILURE,), ())
 
@@ -1269,10 +1380,10 @@ def _conclude(
 
 
 def _with_state_write_failed(
-    verdict: CycleVerdict, ran: Sequence[StepResult]
+    verdict: CycleVerdict, ran: Sequence[StepResult], record: _CycleRecord
 ) -> CycleVerdict:
     if ran:
-        return aggregate(ran, state_write_failed=True)
+        return aggregate(ran, **{**record.flags(), "state_write_failed": True})
     return CycleVerdict(
         "failed",
         1,
