@@ -47,7 +47,7 @@
 
 **Goal**: The operator can run one packaged command that performs a complete unattended cycle (artifact and report retention, batch, completion check, staging prune) from any directory outside the dev shell, and gets a correct exit status and a machine-readable outcome.
 **Depends on**: Nothing (first phase of v0.3; builds on the shipped v0.2 CLIs)
-**Requirements**: PKG-01, PKG-02, RUN-01, RUN-02, RUN-03, RUN-04, RET-01, RET-02, RET-03
+**Requirements**: PKG-01, PKG-02, RUN-01, RUN-02, RUN-03, RUN-04, RET-01, RET-02, RET-03, RET-04
 **Success Criteria** (what must be TRUE):
   1. From a non-repo directory under `env -i`, every packaged CLI (`run_baseline`, `check_baseline`, `ingest_zip`, `prune_staging`, `show_audit`, `run_scheduled` and the new retention tool) starts with GDAL on PATH and `PROJ_DATA` including the vendored ICSM grid. The dev shell and the package share one Python environment, so the tests exercise the dependency set the service runs
   2. `run_scheduled` runs retention, then the batch (including the drop folder), then the completion check, then the staging prune, in that order. When a step hard-fails, the later steps still run and the command exits non-zero

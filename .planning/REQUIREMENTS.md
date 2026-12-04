@@ -49,6 +49,7 @@ Requirements for this milestone. Each maps to roadmap phases.
 - [x] **RET-01**: The scheduled run keeps the last N superseded zips per order (default 2, configurable), deleting only strictly-named `superseded-<ts>` directories holding exactly the expected zip and sidecar, ordered by the parsed timestamp. It holds the run lock, follows no symlinks, never touches a live `Order_*.zip` and offers a dry run
 - [x] **RET-02**: The scheduled run deletes report directories older than N days (default 90, configurable)
 - [x] **RET-03**: The scheduled run prunes staging older than N days (default 14, configurable in the service settings). This is an operator-approved reversal of D-168 for scheduled runs only
+- [ ] **RET-04**: The scheduled run removes run directories `runs/<ORDER_ID>/<run_ts>/` and extraction leftovers `runs/<ORDER_ID>/.tmp-<run_ts>/` older than N days (default 14, configurable), only real directories with strict, round-tripping timestamp names, under the run lock, following no symlinks, with a dry run. The newest run directory of each order that holds only proof files is kept whatever its age (D-216, `option-keep-latest-proof`), so the latest publish of every order stays recognisable and adoptable. Anything else under `runs/` that is not a plain file at the top level is an anomaly that fails the step and is never deleted. Operator-approved scope addition D-214
 
 ### Database Disk
 
@@ -123,6 +124,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | RET-01 | Phase 11 | Complete |
 | RET-02 | Phase 11 | Complete |
 | RET-03 | Phase 11 | Complete |
+| RET-04 | Phase 11 | Pending |
 | DISK-01 | Phase 14 | Pending |
 | DISK-02 | Phase 14 | Pending |
 | DISK-03 | Phase 14 | Pending |
@@ -134,10 +136,10 @@ Which phases cover which requirements. Updated during roadmap creation.
 | RES-03 | Phase 15 | Pending |
 
 **Coverage:**
-- v0.3 requirements: 33 total
-- Mapped to phases: 33 (Phase 11: 9, Phase 12: 9, Phase 13: 6, Phase 14: 6, Phase 15: 3)
+- v0.3 requirements: 34 total
+- Mapped to phases: 34 (Phase 11: 10, Phase 12: 9, Phase 13: 6, Phase 14: 6, Phase 15: 3)
 - Unmapped: 0 ✓
 
 ---
 *Requirements defined: 2026-12-01*
-*Last updated: 2026-12-01 after roadmap creation (traceability mapped to Phases 11-15)*
+*Last updated: 2026-12-04 after adding RET-04 (runs/ retention, D-214, decision D-216)*
