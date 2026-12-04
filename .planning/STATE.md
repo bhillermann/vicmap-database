@@ -5,16 +5,16 @@ milestone_name: Scheduling
 current_phase: 11
 current_phase_name: Packaged Scheduled Run
 status: executing
-stopped_at: Completed 11-06-PLAN.md
-last_updated: "2026-12-04T04:11:15.620Z"
+stopped_at: Completed 11-05-PLAN.md
+last_updated: "2026-12-04T04:28:09.504Z"
 last_activity: 2026-12-04
 last_activity_desc: Phase 11 execution started
-state_head: 1a74ce5468e670936e6cd898255a48acb53ced6c
+state_head: eda0461eb2a543172195a9e556ca1aa679821819
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 7
-  completed_plans: 5
+  completed_plans: 6
   percent: 0
 ---
 
@@ -48,7 +48,7 @@ See: .planning/PROJECT.md (updated 2026-11-30)
 ## Current Position
 
 Phase: 11 (Packaged Scheduled Run) — EXECUTING
-Plan: 6 of 7
+Plan: 7 of 7
 Status: Ready to execute
 Last activity: 2026-12-04 — Phase 11 execution started
 
@@ -57,11 +57,11 @@ Progress: [░░░░░░░░░░] 0%
 
 ## Session
 
-**Last session:** 2026-12-04T04:11:15.543Z
-**Stopped at:** Completed 11-06-PLAN.md
+**Last session:** 2026-12-04T04:28:09.469Z
+**Stopped at:** Completed 11-05-PLAN.md
 **Resume file:** None
 
-Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention covers superseded zips, reports and staging, not `runs/`)
+Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention now also covers `runs/` under RET-04 and D-216, so they become would_delete once 14 days old)
 
 ## Performance Metrics
 
@@ -140,6 +140,7 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 | Phase 11 P03 | 19 min | 2 tasks | 8 files |
 | Phase 11 P04 | 19min | 3 tasks | 4 files |
 | Phase 11 P06 | 19 min | 3 tasks | 9 files |
+| Phase 11 P05 | 12 min | 3 tasks | 10 files |
 
 ## Decisions
 
@@ -321,6 +322,9 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 - [Phase 11]: A standing clock is dropped only when a step observing its code completed and did not list it; failed, skipped, killed or not-run observers carry it
 - [Phase 11]: A malformed or unreadable standing.json is standing_state_invalid: steps still run, the file is never rewritten, first_seen is reported null
 - [Phase 11]: A step is killed only when SIGTERM reaches it while it is the active child; later steps are not_run and the cycle exits killed/143 with last_success carried
+- [Phase 11]: D-216 (operator-selected 2026-12-04): option-keep-latest-proof. runs/ retention keeps the newest proof-only run directory per order whatever its age (KEPT_LATEST_PROOF); older proof-only run directories and old leftovers are would_delete
+- [Phase 11]: 11-05: proof-only means one or more regular files with proof names, so an empty directory or a link named like a proof file is a leftover; a non-regular top-level entry under runs/ is an anomaly
+- [Phase 11]: 11-05: mutant R4 (no round trip on the run timestamp) is equivalent, measured over 6,572 dates, 86,400 times and one million random names; delete_run_directory rmtrees on a re-opened O_NOFOLLOW descriptor
 
 ### Pending Todos
 
