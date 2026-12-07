@@ -35,7 +35,7 @@
 
 **Milestone Goal:** The repo can be added as a flake input on the server, where `services.vicmap-database` options produce a hardened systemd timer. The timer runs retention, the batch, the completion check and the staging prune unattended, and failures arrive by email.
 
-- [ ] **Phase 11: Packaged Scheduled Run** - One packaged `run_scheduled` command runs retention, the batch, the completion check and the staging prune outside the dev shell, with a documented exit contract, `last-run.json` and a `run_finished` event
+- [x] **Phase 11: Packaged Scheduled Run** - One packaged `run_scheduled` command runs retention, the batch, the completion check and the staging prune outside the dev shell, with a documented exit contract, `last-run.json` and a `run_finished` event (completed 2026-12-07)
 - [ ] **Phase 12: NixOS Module** - `services.vicmap-database` produces a hardened timer and oneshot service under a static user, with TOML settings, secrets kept out of the store, an operator wrapper, offline flake checks and a VM test
 - [ ] **Phase 13: Scoped Credential and Failure Email** - A project-owned app registration scoped to `automations@` by Exchange RBAC sends exactly one safe, closed-vocabulary failure email per failed run
 - [ ] **Phase 14: Database Server Readiness** - The batch refuses to load into a database whose disk cannot hold the order (same-host or remote), and a fresh server can be provisioned idempotently
@@ -55,7 +55,7 @@
   4. Every run that holds the scheduled lock leaves an atomic `last-run.json` (a run standing down on that lock leaves the holder's file untouched) with per-step outcomes, only closed-vocabulary failure codes and validated order IDs, and a `last_success` timestamp that external monitoring can read for staleness. The journal gets exactly one closed-vocabulary `run_finished` event carrying no secrets, hosts, paths, URLs or mail metadata
   5. The run keeps only the last N superseded zips per order (default 2). It deletes only strictly-named `superseded-<ts>` directories holding exactly the expected zip and sidecar, never a live `Order_*.zip`, never through a symlink, under the run lock, with a dry run available. It deletes report directories older than N days (default 90) and prunes staging older than N days (default 14, an operator-approved reversal of D-168 for scheduled runs only)
 
-**Plans**: 10/10 plans executed
+**Plans**: 10/10 plans complete
 
 Plans:
 **Wave 1**
@@ -147,7 +147,7 @@ Phases execute in numeric order: 11 → 12 → 13 → 14 → 15
 
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
-| 11. Packaged Scheduled Run | v0.3 | 10/10 | In Progress | - |
+| 11. Packaged Scheduled Run | v0.3 | 10/10 | Complete    | 2026-12-07 |
 | 12. NixOS Module | v0.3 | 0/TBD | Not started | - |
 | 13. Scoped Credential and Failure Email | v0.3 | 0/TBD | Not started | - |
 | 14. Database Server Readiness | v0.3 | 0/TBD | Not started | - |

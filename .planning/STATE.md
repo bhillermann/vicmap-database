@@ -2,20 +2,20 @@
 gsd_state_version: "1.0"
 milestone: v0.3
 milestone_name: Scheduling
-current_phase: 11
-current_phase_name: Packaged Scheduled Run
-status: verifying
-stopped_at: Completed 11-10-PLAN.md
-last_updated: "2026-12-07T05:11:33.868Z"
+current_phase: 12 — NixOS Module
+current_phase_name: NixOS Module
+status: planning
+stopped_at: Phase 11 complete, ready to plan Phase 12
+last_updated: "2026-12-07T05:23:49.302Z"
 last_activity: 2026-12-07
-last_activity_desc: Phase 11 execution started
-state_head: 03226b45e55daacf90a4d2a3f64b0dbc4468a73a
+last_activity_desc: Phase 11 complete, transitioned to Phase 12
+state_head: dd41ed19426357e6af29724e7c696f89ac26415e
 progress:
   total_phases: 5
-  completed_phases: 0
+  completed_phases: 1
   total_plans: 10
   completed_plans: 10
-  percent: 0
+  percent: 20
 ---
 
 # Session State
@@ -30,8 +30,8 @@ See: .planning/PROJECT.md (updated 2026-11-30)
 ## Position
 
 **Milestone:** v0.3 Scheduling
-**Current phase:** 11
-**Status:** Phase complete — ready for verification
+**Current phase:** 12 — NixOS Module
+**Status:** Ready to plan
 
 ## Session Log
 
@@ -48,17 +48,17 @@ See: .planning/PROJECT.md (updated 2026-11-30)
 ## Current Position
 
 Phase: 11 (Packaged Scheduled Run) — EXECUTING
-Plan: 10 of 10
+Plan: Not started
 Status: Phase complete — ready for verification
-Last activity: 2026-12-07 — Phase 11 execution started
+Last activity: 2026-12-07 — Phase 11 complete, transitioned to Phase 12
 
-Progress: [░░░░░░░░░░] 0%
+Progress: [██░░░░░░░░] 20%
 
 
 ## Session
 
 **Last session:** 2026-12-07T05:11:33.793Z
-**Stopped at:** Completed 11-10-PLAN.md
+**Stopped at:** Phase 11 complete, ready to plan Phase 12
 **Resume file:** None
 
 Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention now also covers `runs/` under RET-04 and D-216, so they become would_delete once 14 days old)
