@@ -22,10 +22,10 @@ progress:
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-11-30)
+See: .planning/PROJECT.md (updated 2026-12-07)
 
 **Core value:** Vicmap updates must reach the correct PostGIS layers automatically without exposing users to partial, invalid, or duplicate data loads.
-**Current focus:** Phase 11 — Packaged Scheduled Run
+**Current focus:** Phase 12 — NixOS Module
 
 ## Position
 
@@ -47,9 +47,9 @@ See: .planning/PROJECT.md (updated 2026-11-30)
 
 ## Current Position
 
-Phase: 11 (Packaged Scheduled Run) — EXECUTING
+Phase: 12 (NixOS Module) — not started
 Plan: Not started
-Status: Phase complete — ready for verification
+Status: Ready to plan
 Last activity: 2026-12-07 — Phase 11 complete, transitioned to Phase 12
 
 Progress: [██░░░░░░░░] 20%
@@ -349,7 +349,8 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 - [Phase 6] IN-01: the `newer_unauthenticated_message` note is sender-influenceable. In Phase 9 it must mean "needs operator review", never a permanent download refusal; any hold must clear on operator acknowledgement or a newer authenticated delivery.
 - [Phase 8] Review IN-06: the "kept drop file is a run failure" rule (`zip_drop_file_not_removed`, exit 1) lives only in ingest_zip.py's renderer; Phase 9's batch must apply it when it calls `process_drop_folder`, and give a re-saved-file case a hint that does not say "remove by hand".
 - [v0.3] Exchange RBAC for Applications on the new app registration needs an Exchange admin and 30 min to 2 h to propagate. Phase 12's first live run (Mail.Read) and Phase 13's acceptance test depend on it; start at kickoff
-- [v0.3] RUN-02 versus RES-03: `check_baseline` exits 1 for any incomplete order, including an expired order awaiting a zip. Phase 11 must separate standing conditions from hard failures from the closed-vocabulary output (exit 0, or a code mapped to success), or Phase 15 has nothing to remove
+- [Phase 11] Review WR-01 (re-review 2026-12-07, advisory): on `RunLockUnavailable` the cycle still reads and writes `last-run.json` without holding `.scheduled.lock`, and can advance `last_success`. Narrow trigger (non-EAGAIN flock errno while another cycle holds the lock); untested. Triage before Phase 13 relies on `last-run.json`
+- [Phase 11] `.batch.lock` start-up stand-down can still mask a prior failure in `last-run.json` (T-11-29 accepted, todo 2026-12-07-batch-lock-standdown-can-mask-a-prior-failure)
 - [v0.3] Failure-only email cannot detect a timer that never fired; `last_success` (RUN-03) is the hook for external monitoring. Accepted gap
 
 ## Accumulated Context
