@@ -1,9 +1,9 @@
 ---
-status: complete
+status: diagnosed
 phase: 11-packaged-scheduled-run
 source: [11-VERIFICATION.md, 11-01-SUMMARY.md, 11-02-SUMMARY.md, 11-03-SUMMARY.md, 11-04-SUMMARY.md, 11-05-SUMMARY.md, 11-06-SUMMARY.md, 11-07-SUMMARY.md]
 started: 2026-12-04T05:10:00Z
-updated: 2026-12-07T04:27:06.796Z
+updated: 2026-12-07T03:40:00Z
 ---
 
 ## Current Test
@@ -72,13 +72,43 @@ blocked: 0
   reason: "User reported: fix both. Review warning WR-01: a stood-down second invocation overwrites the holder's last-run.json without the lock, masking a prior failure (reproduced) and racing the holder's final write"
   severity: major
   test: 2
-  artifacts: [vicmap_acquire/scheduled.py]
-  missing: ["skip the state-file write in _conclude when the scheduled lock was held", "test: prior failed last-run.json survives a lock stand-down"]
+  root_cause: "run_cycle (scheduled.py:1383-1384) turns RunLockHeld on .scheduled.lock into verdict _STOOD_DOWN with lock None and calls the shared _conclude (1406), which unconditionally reads last_success (1453) and atomically replaces last-run.json (1473) without knowing whether the caller owns the lock. Accepted by design (D-200, Pitfall 10: 'the holder's later write wins'), which holds for only one interleaving. Reproduced: prior failure masked; holder's final failed record lost when the stand-down lands between the holder's write and lock release; last_success regressed by a stale read-modify-write. standing.json is already never written on a stand-down (NoStandingTouchOnStandDownTest pins it)."
+  artifacts:
+    - path: "vicmap_acquire/scheduled.py"
+      issue: "run_cycle 1383-1406 and _conclude 1453/1473 write last-run.json from a process that does not hold .scheduled.lock; docstring 38-40 and 125-130 describe the old behaviour"
+    - path: "run_scheduled.py"
+      issue: "line 16 says every invocation past argument parsing writes last-run.json"
+    - path: "tests/test_run_scheduled.py"
+      issue: "LockStandDownTest._assert_stood_down (shared by both locks) and test_a_stand_down_with_no_previous_file_has_a_null_last_success pin the buggy write"
+    - path: "tests/test_scheduled.py"
+      issue: "NoStandingTouchOnStandDownTest.test_a_scheduled_lock_stand_down_leaves_the_file_alone reads last_run() and will raise once nothing is written"
+    - path: ".planning/phases/11-packaged-scheduled-run/11-CONTEXT.md / 11-RESEARCH.md / REQUIREMENTS.md RUN-03 / ROADMAP.md SC4 / 11-REVIEW-DISPOSITION.md"
+      issue: "D-200 and Pitfall 10 document the race as accepted; RUN-03 and SC4 say every run writes last-run.json; WR-01 still open"
+  missing:
+    - "write_state flag in run_cycle, False only in except runlock.RunLockHeld for .scheduled.lock (not keyed on lock is None); RunLockUnavailable and config-root-not-a-directory keep writing their failed records"
+    - "_conclude skips read_last_success and write when write_state is False, still emitting the single run_finished (four not_run steps, skipped_lock_held, exit 0)"
+    - ".batch.lock start-up stand-down and the A1 batch_lock_held skip path unchanged"
+    - "tests: prior failed last-run.json survives byte-identical; absent file stays absent with no .tmp; write_last_run/read_last_success never called; deterministic interleaving (stand-down inside holder's _emit_run_finished) keeps holder's failed record; regression guards for .batch.lock stand-down write, A1 completed_with_skips, RunLockUnavailable failed record"
+    - "amend docstring, run_scheduled.py line 16, D-200/Pitfall 10 notes, RUN-03/SC4 wording; mark WR-01 fixed in 11-REVIEW-DISPOSITION.md"
+  debug_session: .planning/debug/standdown-overwrites-last-run.md
 - gap_id: G-11-2b
   truth: "The classifier rejects a retention or staging_prune closing event whose mode or policy values disagree with what the cycle requested (WR-02)"
   status: failed
   reason: "User reported: fix both. Review warning WR-02: retention closing line with mode list or wrong keep/day values, or staging_prune_finished with mode list or wrong older_than_seconds, is classified ok and advances last_success"
   severity: major
   test: 2
-  artifacts: [vicmap_acquire/scheduled.py]
-  missing: ["retention requires mode delete and keep_superseded/report_retention_days/run_retention_days equal to [scheduled]", "staging_prune requires mode drop and older_than_seconds == staging_retention_days*86400", "tests for each mismatch classifying as hard failure"]
+  root_cause: "classify_step(step, run, *, terminated=False) (scheduled.py:729) is never told what the cycle requested: _believed (568-578) only proves the event rebuilds through its constructor, _output_is_inconsistent (619-660) has no retention row and only rc != 0 for staging_prune, and the evidence constructors legitimately accept list mode and any positive older_than_seconds. Spec gap carried into code (11-RESEARCH.md:317) and into the differential oracle written from the same text. Reproduced: retention mode list / keep 99 / days 1 or 3650 and staging mode list / 3600s classify ok; a cycle with both in list mode exits 0 completed and advances last_success."
+  artifacts:
+    - path: "vicmap_acquire/scheduled.py"
+      issue: "Step/STEPS 211-233 carry argv but no expected closing values; _output_is_inconsistent 619-660 lacks mode/policy cross-check; classify_step 729-837 takes no expectation; _run_step call at 1096 has cfg but does not pass it; docstring 19-26"
+    - path: "tests/test_scheduled_classify_differential.py"
+      issue: "independent oracle hard-codes delete/drop and fixed policy in _closing_event (404-462) and models only staging rc != 0, so it shares the blind spot"
+    - path: "tests/test_scheduled.py / tests/test_scheduled_contract.py / tests/test_run_scheduled.py"
+      issue: "no wrong-mode or wrong-policy cases; staging_run fixture uses a canned 14d closing under a 30d config"
+  missing:
+    - "Step gains a closing-expectation callable beside args (retention: mode delete + keep_superseded/report_retention_days/run_retention_days from cfg; staging_prune: mode drop + older_than_seconds = staging_retention_days*86400; batch/completion: nothing)"
+    - "classify_step takes the expectation keyword-only, required (or ValueError) for retention and staging_prune; _run_step passes step.closing(cfg)"
+    - "_output_is_inconsistent returns True when any expected field differs, mapping to the existing step_output_unrecognised (no new reason code)"
+    - "differential oracle: wrong_mode / wrong_policy flags rendered through real constructors, oracle marks them hard step_output_unrecognised, expectation built from oracle literals, HarnessSensitivity mutant and Anchor cases; respect ImportIndependenceTest"
+    - "cycle-level UnrecognisedTest cases for each mismatch (last_success None, later steps still run); real prune_artifacts without --yes classifies failed in the contract test; prune_staging N d == N*86400 across bounds; one stub end-to-end case exit 1; zero-candidate and anomaly guards unchanged"
+  debug_session: .planning/debug/classifier-ignores-closing-mode-policy.md
