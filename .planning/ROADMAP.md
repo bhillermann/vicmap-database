@@ -55,7 +55,7 @@
   4. Every run that holds the scheduled lock leaves an atomic `last-run.json` (a run standing down on that lock leaves the holder's file untouched) with per-step outcomes, only closed-vocabulary failure codes and validated order IDs, and a `last_success` timestamp that external monitoring can read for staleness. The journal gets exactly one closed-vocabulary `run_finished` event carrying no secrets, hosts, paths, URLs or mail metadata
   5. The run keeps only the last N superseded zips per order (default 2). It deletes only strictly-named `superseded-<ts>` directories holding exactly the expected zip and sidecar, never a live `Order_*.zip`, never through a symlink, under the run lock, with a dry run available. It deletes report directories older than N days (default 90) and prunes staging older than N days (default 14, an operator-approved reversal of D-168 for scheduled runs only)
 
-**Plans**: 9/10 plans executed
+**Plans**: 10/10 plans executed
 
 Plans:
 **Wave 1**
@@ -78,7 +78,7 @@ Plans:
 - [x] 11-09-PLAN.md — Classifier checks retention and staging closing mode and policy against the STEPS row (Step.closing, expected_closing); cycle, stub and real-CLI tests (wave 5)
 
 **Wave 6** *(blocked on Wave 5 completion; G-11-2b / review WR-02)*
-- [ ] 11-10-PLAN.md — Differential oracle gains wrong-request scenarios, an echo-back mutant and anchors; F2 row amended, WR-02 fixed (wave 6)
+- [x] 11-10-PLAN.md — Differential oracle gains wrong-request scenarios, an echo-back mutant and anchors; F2 row amended, WR-02 fixed (wave 6)
 **Research flag**: No. Copy-and-wrap packaging and an injected-seam Python CLI are established; prove them with the `env -i` smoke test. Settle in discuss-phase: the standing-condition exit contract (does an awaiting-zip order exit 0, or a distinct code mapped to success, so Phase 15's resolved orders have something to remove), the step list as data, and the `last-run.json` schema (versioned, because Phase 13 reads it).
 
 ### Phase 12: NixOS Module
@@ -147,7 +147,7 @@ Phases execute in numeric order: 11 → 12 → 13 → 14 → 15
 
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
-| 11. Packaged Scheduled Run | v0.3 | 9/10 | In Progress | - |
+| 11. Packaged Scheduled Run | v0.3 | 10/10 | In Progress | - |
 | 12. NixOS Module | v0.3 | 0/TBD | Not started | - |
 | 13. Scoped Credential and Failure Email | v0.3 | 0/TBD | Not started | - |
 | 14. Database Server Readiness | v0.3 | 0/TBD | Not started | - |
