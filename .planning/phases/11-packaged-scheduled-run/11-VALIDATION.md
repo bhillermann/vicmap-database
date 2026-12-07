@@ -76,6 +76,13 @@ Filled in by the planner and executor from the PLAN.md `<automated>` blocks. Req
 | 11-06-03 | 06 | 3 | RUN-01, RUN-04 | T-11-22 | SIGTERM forwarded, no orphan, state written | unit + real driver process | `python -m unittest tests.test_run_scheduled` | ✅ | ✅ green |
 | 11-07-01 | 07 | 3 | PKG-01, PKG-02 | T-11-23, T-11-24, T-11-25, T-11-26 | *.py-only fileset; no secret in wrappers; ambient Python paths unset | build | `nix build .#default --no-link --print-out-paths` | n/a | ✅ green |
 | 11-07-02 | 07 | 3 | PKG-01, PKG-02 | T-11-23, T-11-24 | env -i from a non-repo cwd; shared pythonEnv by nix eval | integration | `python -m unittest tests.test_packaged_smoke` | ✅ | ✅ green |
+| 11-08-01 | 08 | 4 | RUN-03 | T-11-27, T-11-28 | A .scheduled.lock stand-down leaves a prior failed last-run.json byte-identical (real holder process) | tracer (real subprocess) | `python -m unittest tests.test_run_scheduled.LockStandDownTest tests.test_scheduled.NoStandingTouchOnStandDownTest` | ✅ | ✅ green |
+| 11-08-02 | 08 | 4 | RUN-03 | T-11-27 | Stand-down reads and writes no state file; holder's failed record and advanced last_success survive a stand-down inside the holder's final emit | unit (deterministic interleaving) | `python -m unittest tests.test_scheduled.ScheduledLockStandDownStateTest tests.test_scheduled.MidCycleLockTest tests.test_run_scheduled.LockFaultTest` | ✅ | ✅ green |
+| 11-08-03 | 08 | 4 | RUN-03 | T-11-29 (accepted) | D-200, Pitfall 10, RUN-03, SC-4 amended; WR-01 fixed | doc greps | Task 3 `<automated>` grep block in 11-08-PLAN.md | n/a | ✅ green |
+| 11-09-01 | 09 | 5 | RUN-02, RET-01..04 | T-11-30, T-11-32 | Closing that does not echo the requested mode/policy is failed + step_output_unrecognised; expectation key set enforced with ValueError | tracer + unit | `python -m unittest tests.test_scheduled.RequestedClosingTest tests.test_scheduled.ExpectedClosingGuardTest` | ✅ | ✅ green |
+| 11-09-02 | 09 | 5 | RUN-02, RET-01..04 | T-11-31 | Real prune_artifacts without --yes classifies failed; list-mode stub exits 1; staging age units pinned | contract (real mains) + stub e2e | `python -m unittest tests.test_scheduled_contract.RetentionContractTest tests.test_scheduled_contract.PruneStagingContractTest tests.test_run_scheduled.UnrecognisedOutputTest tests.test_run_scheduled.StepTableTest` | ✅ | ✅ green |
+| 11-10-01 | 10 | 6 | RUN-02 | T-11-33 | Oracle marks wrong-request closings hard from its own literals; echo-back mutant caught | differential oracle + mutant | `python -m unittest tests.test_scheduled_classify_differential` | ✅ | ✅ green |
+| 11-10-02 | 10 | 6 | RUN-02 | — | Research F2 amended; WR-02 fixed, open 9 | doc greps | Task 2 `<automated>` grep block in 11-10-PLAN.md | n/a | ✅ green |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
 
@@ -109,6 +116,8 @@ All phase behaviors have automated verification.
 - [x] `nyquist_compliant: true` set in frontmatter
 
 **Approval:** approved 2026-12-04 (validate-phase audit: 765 mapped tests green in 63 s, `nix build .#default` OK)
+
+**Re-audit 2026-12-07** (after gap-closure plans 11-08..11-10): 7 new tasks mapped, all COVERED; 777 mapped tests green in 45 s; 18 targeted WR-01/WR-02 tests green. No packaging change, so `tests.test_packaged_smoke` not re-run.
 
 ## Validation Audit 2026-12-04
 
