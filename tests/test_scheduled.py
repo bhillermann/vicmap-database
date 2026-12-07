@@ -1659,18 +1659,31 @@ class NoStandingTouchOnStandDownTest(_StandingCase):
         for seed in list(self.seeds()):
             with self.subTest(seed=seed):
                 self.prepare(seed)
+                stdout = io.StringIO()
+                runner = self.runner(**sighting())
                 held = runlock.acquire_run_lock(
                     self.root, lock_file_name=scheduled.SCHEDULED_LOCK_FILE_NAME
                 )
                 try:
-                    code, finished, document, runner = self.cycle_at(self.T0, **sighting())
+                    code = scheduled.run_cycle(
+                        self.config,
+                        environ=FAKE_ENVIRON,
+                        clock=self.clock,
+                        runner=runner,
+                        script_dir=Path("/scripts-never-run"),
+                        stdout=stdout,
+                        stderr=io.StringIO(),
+                    )
                 finally:
                     held.close()
 
                 self.assertEqual(0, code)
+                finished = json.loads(stdout.getvalue().splitlines()[-1])
+                self.assertEqual("run_finished", finished["event"])
                 self.assertEqual("skipped_lock_held", finished["outcome"])
                 self.assertEqual([], runner.argv)
-                self.assertEqual([], document["standing_actions"])
+                # The holder owns last-run.json: a stand-down writes nothing.
+                self.assertFalse((self.root / "last-run.json").exists())
                 self.assertUntouched(seed)
 
     def test_a_batch_lock_stand_down_leaves_the_file_alone(self):

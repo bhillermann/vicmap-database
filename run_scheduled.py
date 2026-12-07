@@ -13,9 +13,11 @@ every later step still runs, and the cycle exits 1.
 the file it runs, and a bare run in some other working directory must not
 silently pick up a different ``vicmap.toml``.
 
-Every invocation that gets past argument parsing writes ``last-run.json``
-beside the config file (schema version 1, atomically) and prints exactly one
-``run_finished`` line, the last on stdout. Output is closed-vocabulary only:
+Every invocation that gets past argument parsing prints exactly one
+``run_finished`` line, the last on stdout, and writes ``last-run.json`` beside
+the config file (schema version 1, atomically) unless it stood down because
+another run holds ``.scheduled.lock``: only the lock holder writes it, so the
+holder's record is never replaced. Output is closed-vocabulary only:
 no host, path, URL, sender, subject, message ID or secret is ever printed
 (D-208, D-209). The exit status is the outcome's: 0 for a completed cycle or a
 stand-down, 1 for a failure or a failed preflight (``vicmap_acquire.scheduled``

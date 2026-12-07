@@ -37,7 +37,9 @@ codes are ``_SCHEDULED_OUTCOME_EXIT_CODES`` in ``vicmap_acquire.evidence``)::
                                                          it found .batch.lock held
     skipped_lock_held                  0   unchanged     a stand-down at start-up:
                                                          .scheduled.lock or
-                                                         .batch.lock held, no step ran
+                                                         .batch.lock held, no step ran;
+                                                         a .scheduled.lock stand-down
+                                                         writes no state file
     failed                             1   unchanged     any step failed, a lock
                                                          could not be taken, a
                                                          standing condition aged
@@ -122,20 +124,25 @@ The cycle's entry runs in this order (D-200 to D-202): take
 (every config section loads, five secret env vars present, never a value read
 into any output); probe ``<run root>/.batch.lock`` and release it at once (held:
 stand down; unusable: fail); then the steps. The scheduled lock is held until
-``last-run.json`` is written and ``run_finished`` is emitted. A stand-down
-carries the previous ``last_success`` forward and runs nothing. Every
-stand-down or early failure writes ``last-run.json`` with all four steps
-``not_run``. Research Pitfall 10: a stand-down caused by the scheduled lock
-writes ``last-run.json`` without holding it, so the running holder's later
-write wins, which is correct: the holder's result is the latest run.
+``last-run.json`` is written and ``run_finished`` is emitted. A stand-down on
+a held ``.scheduled.lock`` runs nothing and writes neither ``last-run.json`` nor
+``standing.json``; it only prints its ``run_finished`` line, because only the
+lock holder may write those files. A prior failure therefore stays visible for
+the whole of a long holder run, and the holder's final record and its
+``last_success`` can never be replaced by a stale copy (G-11-2a, review WR-01,
+superseding research Pitfall 10). The ``.batch.lock`` stand-down at start-up
+and every early failure (preflight, an unusable lock) still write
+``last-run.json`` with all four steps ``not_run`` and ``last_success`` carried
+forward.
 
 ``last_success`` (D-204) advances to this run's ``finished_at`` only when the
 run is healthy; otherwise the previous file's value is carried forward
 unchanged, and a missing or malformed previous file reads as null.
 
-Every invocation that gets past argument parsing writes ``last-run.json``
-(schema version 1, atomically) and emits exactly one ``run_finished`` line,
-the last line on stdout (D-205, D-194).
+Every invocation that gets past argument parsing emits exactly one
+``run_finished`` line, the last line on stdout (D-205, D-194), and writes
+``last-run.json`` (schema version 1, atomically) unless it stood down on the
+held ``.scheduled.lock``.
 
 This module imports no database driver and neither the staging nor the
 publish module.
@@ -1368,6 +1375,7 @@ def run_cycle(
 
     record = _CycleRecord()
     lock: runlock.RunLock | None = None
+    write_state = True
     try:
         verdict: CycleVerdict | None = None
         if not config_root.is_dir():
@@ -1381,7 +1389,10 @@ def run_cycle(
                     config_root, lock_file_name=SCHEDULED_LOCK_FILE_NAME
                 )
             except runlock.RunLockHeld:
+                # The holder owns last-run.json: a loser touches no state file
+                # (G-11-2a, review WR-01).
                 verdict = _STOOD_DOWN
+                write_state = False
             except runlock.RunLockUnavailable:
                 verdict = CycleVerdict(
                     "failed", 1, False, ("scheduled_lock_unavailable",), ()
@@ -1411,6 +1422,7 @@ def run_cycle(
             verdict=verdict,
             step_names=step_names,
             record=record,
+            write_state=write_state,
         )
     finally:
         if lock is not None:
@@ -1440,19 +1452,22 @@ def _conclude(
     verdict: CycleVerdict,
     step_names: Sequence[str],
     record: _CycleRecord,
+    write_state: bool,
 ) -> int:
-    """Write ``last-run.json`` and emit the one ``run_finished`` line."""
+    """Write ``last-run.json`` and emit the one ``run_finished`` line.
+
+    ``last-run.json`` is written only by the holder of ``.scheduled.lock``:
+    with ``write_state`` False (a stand-down on that lock) nothing is read or
+    written and only the ``run_finished`` line is emitted.
+    """
 
     results = record.results
     ordered = [results.get(name) for name in step_names]
     ran = [r for r in ordered if r is not None]
     report_directory = _cycle_report_directory(ran)
     finished_at = clock()
-    # D-204: only a healthy run advances last_success; every other run carries
-    # the previous file's value forward, and an unreadable file reads as null.
-    previous_success = scheduled_state.read_last_success(config_root)
 
-    def write(current: CycleVerdict) -> None:
+    def write(current: CycleVerdict, previous_success: datetime | None) -> None:
         payload = scheduled_state.build_last_run(
             outcome=current.outcome,
             exit_code=current.exit_code,
@@ -1469,12 +1484,16 @@ def _conclude(
         )
         scheduled_state.write_last_run(config_root, payload)
 
-    try:
-        write(verdict)
-    except scheduled_state.StateWriteFailed:
-        verdict = _with_state_write_failed(verdict, ran, record)
-    except Exception:
-        verdict = CycleVerdict("failed", 1, False, (_INTERNAL_FAILURE,), ())
+    if write_state:
+        try:
+            # D-204: only a healthy run advances last_success; every other run
+            # carries the previous file's value forward, and an unreadable
+            # file reads as null.
+            write(verdict, scheduled_state.read_last_success(config_root))
+        except scheduled_state.StateWriteFailed:
+            verdict = _with_state_write_failed(verdict, ran, record)
+        except Exception:
+            verdict = CycleVerdict("failed", 1, False, (_INTERNAL_FAILURE,), ())
 
     _emit_run_finished(
         stdout,

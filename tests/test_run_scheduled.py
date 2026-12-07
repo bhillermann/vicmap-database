@@ -956,7 +956,9 @@ class LockStandDownTest(_CycleCase):
         (self.stub_dir / ARGV_LOG).unlink()
         return last_success
 
-    def _assert_stood_down(self, last_success: str) -> None:
+    def _assert_stood_down_output(self) -> None:
+        """Run the cycle once and check what a stand-down prints and runs."""
+
         code, stdout, _stderr = self.run_main()
 
         self.assertEqual(0, code)
@@ -968,6 +970,53 @@ class LockStandDownTest(_CycleCase):
         self.assertEqual([], finished["failure_codes"])
         self.assertEqual([], finished["standing_codes"])
         self.assertEqual("not_applicable", finished["report_directory"])
+
+    def _tmp_names(self) -> list[str]:
+        return [path.name for path in self.root.rglob("*") if path.name.endswith(".tmp")]
+
+    def test_a_held_scheduled_lock_stands_the_cycle_down(self):
+        self._seed_success()
+        before = (self.root / "last-run.json").read_bytes()
+        holder = _Holder(self.root, ".scheduled.lock")
+        self.addCleanup(holder.kill)
+
+        self._assert_stood_down_output()
+
+        # Only the lock holder writes last-run.json (G-11-2a, review WR-01).
+        self.assertEqual(before, (self.root / "last-run.json").read_bytes())
+        self.assertEqual([], self._tmp_names())
+
+    def test_a_scheduled_lock_stand_down_keeps_a_prior_failed_record(self):
+        _write_stub(self.stub_dir, "prune_artifacts.py", stdout=_retention_lines())
+        _write_stub(
+            self.stub_dir,
+            "run_baseline.py",
+            stderr=[_line(SafeFailure(ReasonCode.DB_CONNECTION_FAILED))],
+            code=1,
+        )
+        _write_stub(self.stub_dir, "check_baseline.py", stdout=_completion_lines())
+        _write_stub(self.stub_dir, "prune_staging.py", stdout=_staging_prune_lines())
+        code, _stdout, _stderr = self.run_main()
+        self.assertEqual(1, code)
+        failed = (self.root / "last-run.json").read_bytes()
+        self.assertEqual("failed", self.last_run()["outcome"])
+        self.assertEqual(1, self.last_run()["exit_code"])
+        (self.stub_dir / ARGV_LOG).unlink()
+        holder = _Holder(self.root, ".scheduled.lock")
+        self.addCleanup(holder.kill)
+
+        self._assert_stood_down_output()
+
+        self.assertEqual(failed, (self.root / "last-run.json").read_bytes())
+        self.assertEqual([], self._tmp_names())
+
+    def test_a_held_batch_lock_at_start_up_stands_the_cycle_down(self):
+        last_success = self._seed_success()
+        holder = _Holder(self.root / "runs")
+        self.addCleanup(holder.kill)
+
+        self._assert_stood_down_output()
+
         document = self.last_run()
         self.assertEqual("skipped_lock_held", document["outcome"])
         self.assertEqual(0, document["exit_code"])
@@ -976,23 +1025,21 @@ class LockStandDownTest(_CycleCase):
             ["not_run"] * 4, [entry["outcome"] for entry in document["steps"]]
         )
 
-    def test_a_held_scheduled_lock_stands_the_cycle_down(self):
-        last_success = self._seed_success()
-        holder = _Holder(self.root, ".scheduled.lock")
-        self.addCleanup(holder.kill)
-
-        self._assert_stood_down(last_success)
-
-    def test_a_held_batch_lock_at_start_up_stands_the_cycle_down(self):
-        last_success = self._seed_success()
-        holder = _Holder(self.root / "runs")
-        self.addCleanup(holder.kill)
-
-        self._assert_stood_down(last_success)
-
-    def test_a_stand_down_with_no_previous_file_has_a_null_last_success(self):
+    def test_a_scheduled_lock_stand_down_with_no_previous_file_writes_nothing(self):
         self.healthy_stubs()
         holder = _Holder(self.root, ".scheduled.lock")
+        self.addCleanup(holder.kill)
+
+        code, stdout, _stderr = self.run_main()
+
+        self.assertEqual(0, code)
+        self.assertEqual("skipped_lock_held", self.run_finished(stdout)["outcome"])
+        self.assertFalse((self.root / "last-run.json").exists())
+        self.assertEqual([], self._tmp_names())
+
+    def test_a_batch_lock_stand_down_with_no_previous_file_has_a_null_last_success(self):
+        self.healthy_stubs()
+        holder = _Holder(self.root / "runs")
         self.addCleanup(holder.kill)
 
         code, stdout, _stderr = self.run_main()
