@@ -15,6 +15,13 @@ OWN literal string tables:
   (even at exit 0) and every other code stay hard.
 * D-204: ``last_success`` advances only for a healthy exit 0.
 * G-11-2b: the closing line must echo the mode and policy the cycle asked for.
+  The ``wrong_*`` request flags render a retention closing in list mode or with
+  another keep_superseded, report or run retention, and a staging closing in
+  list mode or with another age, each through the real constructors; the
+  oracle's own rule makes every one of them hard with
+  ``step_output_unrecognised``. A harness mutant that echoes the child's values
+  back as the expectation must produce disagreements, so a zero on the real
+  classifier is agreement and not a blind comparison (review WR-02).
 * Research F2/F3 and A1, A2, A3, A5: the per-step tables, a step that finds
   only ``batch_lock_held`` is skipped (the cycle exits 0 without advancing),
   ``not_processed`` is neither standing nor hard, a published order with a
@@ -146,6 +153,14 @@ MODE_FLAGS = (
     "lock_plus_failure",
     "lock_with_records",
 )
+# Closing events that report another mode or policy than the cycle asked for.
+REQUEST_FLAGS = (
+    "wrong_mode",
+    "wrong_keep_superseded",
+    "wrong_report_days",
+    "wrong_run_days",
+    "wrong_age",
+)
 SHAPE_FLAGS = (
     "kept_drop_file",
     "silent_rc1",
@@ -157,6 +172,7 @@ SHAPE_FLAGS = (
     "swap_record",
     "anomaly",
     "anomaly_silent",
+    *REQUEST_FLAGS,
 )
 ALL_FLAGS = MODE_FLAGS + SHAPE_FLAGS
 
@@ -308,6 +324,13 @@ def _valid(sc: Scenario) -> bool:
         return False
     if "kept_drop_file" in flags and sc.step != "batch":
         return False
+    if "wrong_mode" in flags and sc.step not in ("retention", "staging_prune"):
+        return False
+    if flags & {"wrong_keep_superseded", "wrong_report_days", "wrong_run_days"}:
+        if sc.step != "retention":
+            return False
+    if "wrong_age" in flags and sc.step != "staging_prune":
+        return False
     if "silent_rc1" in flags and sc.step == "completion":
         return False
     if flags & {"drop_record", "swap_record", "lock_with_records"}:
@@ -435,25 +458,28 @@ def _closing_event(sc: Scenario, world: _World) -> dict:
                 scan_action="review_unclassified_mail" if sc.unclassified else None,
             )
         )
+    flags = sc.flags
     if sc.step == "retention":
+        # list mode forbids deletions, so the wrong-mode closing deletes nothing
+        listing = "wrong_mode" in flags
         return _wire(
             SuccessEvent.artifact_retention_finished(
-                mode="delete",
-                keep_superseded=2,
-                report_retention_days=90,
-                run_retention_days=30,
+                mode="list" if listing else "delete",
+                keep_superseded=3 if "wrong_keep_superseded" in flags else 2,
+                report_retention_days=91 if "wrong_report_days" in flags else 90,
+                run_retention_days=31 if "wrong_run_days" in flags else 30,
                 reviewed_count=3,
                 candidate_count=1,
                 candidate_bytes=10,
-                deleted_count=1,
-                deleted_bytes=10,
+                deleted_count=0 if listing else 1,
+                deleted_bytes=0 if listing else 10,
                 anomaly_count=world.anomaly_count,
             )
         )
     return _wire(
         SuccessEvent.staging_prune_finished(
-            mode="drop",
-            older_than_seconds=14 * 86400,
+            mode="list" if "wrong_mode" in flags else "drop",
+            older_than_seconds=3600 if "wrong_age" in flags else 14 * 86400,
             table_count=0,
             candidate_count=0,
             candidate_bytes=0,
@@ -579,6 +605,13 @@ def _oracle_step(sc: Scenario, terminated_flag: bool = False) -> Expect:
         if sc.step in ORDER_STEPS and (w.printed != w.truth or w.rc != w.natural_rc):
             contradiction = True
         if sc.step == "staging_prune" and w.rc != 0:
+            contradiction = True
+        if flags & set(REQUEST_FLAGS):
+            # The closing line must echo the mode and policy the cycle asked
+            # for (G-11-2b, WR-02). A closing that reports another mode or
+            # policy contradicts the request, so the step is hard with
+            # step_output_unrecognised and nothing it reports is read (an
+            # anomaly line on stderr still contributes its own code).
             contradiction = True
     trusted = w.closing_count == 1 and not contradiction
 
@@ -1194,6 +1227,39 @@ class AnchorTest(unittest.TestCase):
         self.assertEqual(("skipped", ("batch_lock_held",)), (got.outcome, got.skip_codes))
         self.assertEqual("skipped", expect.outcome)
 
+    def test_wr02_a_retention_list_mode_closing_is_hard(self):
+        sc = Scenario("retention", flags=frozenset({"wrong_mode"}))
+        run, _ = render(sc)
+        self.assertEqual(0, run.returncode)
+        self.assertEqual("list", run.stdout_events[-1]["mode"])
+        got, expect = self.both(sc)
+        self.assertEqual(("failed", (_UNRECOGNISED,)), (got.outcome, got.failure_codes))
+        self.assertEqual(("failed", frozenset({_UNRECOGNISED})), (expect.outcome, expect.codes))
+
+    def test_wr02_a_staging_closing_with_another_age_is_hard(self):
+        sc = Scenario("staging_prune", flags=frozenset({"wrong_age"}))
+        run, _ = render(sc)
+        self.assertNotEqual(14 * 86400, run.stdout_events[-1]["older_than_seconds"])
+        got, expect = self.both(sc)
+        self.assertEqual(("failed", (_UNRECOGNISED,)), (got.outcome, got.failure_codes))
+        self.assertEqual(("failed", frozenset({_UNRECOGNISED})), (expect.outcome, expect.codes))
+
+    def test_wr02_each_retention_policy_field_is_checked(self):
+        for flag in ("wrong_keep_superseded", "wrong_report_days", "wrong_run_days"):
+            with self.subTest(flag=flag):
+                got, expect = self.both(Scenario("retention", flags=frozenset({flag})))
+                self.assertEqual(("failed", (_UNRECOGNISED,)), (got.outcome, got.failure_codes))
+                self.assertEqual(
+                    ("failed", frozenset({_UNRECOGNISED})), (expect.outcome, expect.codes)
+                )
+
+    def test_wr02_a_lock_stand_down_is_still_skipped(self):
+        for step in ("retention", "staging_prune"):
+            with self.subTest(step=step):
+                got, expect = self.both(Scenario(step, flags=frozenset({"lock_only"})))
+                self.assertEqual(("skipped", (_LOCK,)), (got.outcome, got.skip_codes))
+                self.assertEqual(("skipped", frozenset({_LOCK})), (expect.outcome, expect.skip))
+
     def test_a2_not_processed_is_neither_standing_nor_hard(self):
         got, expect = self.both(
             Scenario("batch", (("AAA001", "not_processed_order_issue"),))
@@ -1249,6 +1315,19 @@ class HarnessSensitivityTest(unittest.TestCase):
             if result.outcome == "skipped":
                 return dataclasses.replace(result, outcome="ok", skip_codes=())
             return result
+
+        counts = _disagreement_counts(weakened, aggregate)
+        self.assertGreater(counts["classify"], 0)
+
+    def test_a_classifier_that_ignores_the_requested_mode_and_policy_is_caught(self):
+        def weakened(step, run, *, terminated=False, expected_closing=None):
+            echoed = dict(expected_closing or {})
+            for key in echoed:
+                for event in run.stdout_events:
+                    if key in event:
+                        echoed[key] = event[key]
+                        break
+            return classify_step(step, run, terminated=terminated, expected_closing=echoed)
 
         counts = _disagreement_counts(weakened, aggregate)
         self.assertGreater(counts["classify"], 0)
