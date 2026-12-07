@@ -5,7 +5,7 @@ titles: json
 findings:
   - id: WR-01
     severity: warning
-    disposition: open
+    disposition: fixed
     title: "A stood-down second invocation overwrites the running holder's `last-run.json` without holding the lock"
   - id: WR-02
     severity: warning
@@ -47,7 +47,7 @@ findings:
     severity: info
     disposition: open
     title: "A non-`StateWriteFailed` error while building `last-run.json` leaves the previous file in place"
-open: 11
+open: 10
 total: 11
 recorded: 2026-12-04T04:51:19.851Z
 ---
@@ -56,7 +56,7 @@ recorded: 2026-12-04T04:51:19.851Z
 
 | Finding | Severity | Disposition | Source |
 |---------|----------|-------------|--------|
-| WR-01 | warning | open | - |
+| WR-01 | warning | fixed | 11-08 (G-11-2a) |
 | WR-02 | warning | open | - |
 | WR-03 | warning | open | - |
 | WR-04 | warning | open | - |

@@ -400,6 +400,8 @@ Child lines may be huge or non-JSON (a Python traceback if a module import fails
 ### Pitfall 10: Two writers racing on `last-run.json`
 A cycle that stands down because `.scheduled.lock` is held writes `skipped_lock_held` while the holder is mid-run; the holder writes later and wins. The reverse (loser writes after the holder finishes) cannot happen because the loser's write happens right after its failed lock attempt. Accept it, and note it in the code comment. The loser must read the prior `last_success` and carry it forward.
 
+Superseded 2026-12-07 (G-11-2a, review WR-01): the acceptance covered only the interleaving where the loser writes first. The reverse happens: the holder may have written and not yet released the lock, and during a long holder run (no per-step timeout, D-203) the loser's exit-0 record hides a prior failure; the loser's stale `last_success` read can also roll back the holder's. Resolution: a process that fails to take `.scheduled.lock` reads and writes no state file.
+
 ## Code Examples
 
 ### Strict timestamp parse (inverts `report_directory_name`)
