@@ -63,6 +63,13 @@ created: "2026-12-04"
 | T-11-25 | Denial of service | flake references | medium | mitigate | Git flake `.#default` only, never `path:` (`tests/test_packaged_smoke.py:16`; project memory prohibition) | closed |
 | T-11-26 | Tampering | Python dependency set | medium | mitigate | pythonEnv packages identical to the 7d78f49 dev shell set; `ps.requests` not added (only the existing python-o365 dependency) | closed |
 | T-11-SC | Tampering | npm/pip/cargo installs | high | mitigate | No new package installed in any plan (RESEARCH Package Legitimacy Audit) | closed |
+| T-11-27 | Tampering | run_cycle / _conclude (last-run.json) | high | mitigate | `write_state = False` only in the `RunLockHeld` branch (`vicmap_acquire/scheduled.py:1446-1450`); `_conclude` skips `read_last_success` and the write when False (`scheduled.py:1542`); `ScheduledLockStandDownStateTest` holder-final-emit interleavings (`tests/test_scheduled.py:1880`) | closed |
+| T-11-28 | Repudiation | stand-down masking a prior failure | high | mitigate | Same gate; real-holder end-to-end test keeps a prior failed record byte-identical (`tests/test_run_scheduled.py:1039`); `run_finished` still emitted | closed |
+| T-11-29 | Repudiation | .batch.lock start-up stand-down | low | accept | Accepted (see Accepted Risks Log); todo `.planning/todos/pending/2026-12-07-batch-lock-standdown-can-mask-a-prior-failure.md` | closed |
+| T-11-30 | Spoofing | classify_step (retention, staging_prune closing events) | high | mitigate | Field-by-field cross-check against `expected_closing` in `_output_is_inconsistent` (`scheduled.py:679`), failed + `step_output_unrecognised`; `RequestedClosingTest` (`tests/test_scheduled.py:957`) | closed |
+| T-11-31 | Denial of service | retention/staging prune silently not pruning | high | mitigate | Real `prune_artifacts.main` without `--yes` classifies failed (`tests/test_scheduled_contract.py:849`); staging age echo pinned (`tests/test_scheduled_contract.py:746`); list-mode stub exits 1 (`tests/test_run_scheduled.py:544`) | closed |
+| T-11-32 | Tampering | callers of classify_step omitting the expectation | medium | mitigate | `ValueError` unless key set equals `_EXPECTED_CLOSING_FIELDS[step]` (`scheduled.py:267,805-807`); `ExpectedClosingGuardTest` (`tests/test_scheduled.py:1038`) | closed |
+| T-11-33 | Repudiation | classify differential oracle | medium | mitigate | `REQUEST_FLAGS` through real constructors (`tests/test_scheduled_classify_differential.py:157`); echo-back mutant test (`:1322`); `ImportIndependenceTest` | closed |
 
 *Status: open · closed · open — below high threshold (non-blocking)*
 *Severity: critical > high > medium > low — only open threats at or above workflow.security_block_on count toward threats_open*
@@ -72,7 +79,9 @@ created: "2026-12-04"
 
 ## Accepted Risks Log
 
-No accepted risks.
+| Threat ID | Risk | Rationale | Accepted |
+|-----------|------|-----------|----------|
+| T-11-29 | A `.batch.lock` start-up stand-down (hand-started ingest holding `.batch.lock`) can still replace a prior failed `last-run.json` | Taken by the `.scheduled.lock` holder, so it cannot race another cycle; out of scope by the 11-UAT decision (G-11-2a covers only `.scheduled.lock`); tracked as a pending todo for a later decision | 2026-12-07 (11-08 plan threat register) |
 
 *Accepted risks do not resurface in future audit runs.*
 
@@ -83,8 +92,9 @@ No accepted risks.
 | Audit Date | Threats Total | Closed | Open | Run By |
 |------------|---------------|--------|------|--------|
 | 2026-12-04 | 27 | 27 | 0 | gsd-secure-phase (L1 grep-depth, register authored at plan time; auditor skipped per short-circuit rule) |
+| 2026-12-07 | 34 | 34 | 0 | gsd-secure-phase re-audit after gap-closure plans 11-08..11-10 (7 new threats T-11-27..33; L1 grep-depth; auditor skipped per short-circuit rule; T-11-29 accepted low) |
 
-Summary threat flags (11-01 to 11-07): none. Every summary states its new surface is covered by the plan register.
+Summary threat flags (11-01 to 11-10): none. Every summary states its new surface is covered by the plan register.
 
 ---
 
@@ -95,4 +105,12 @@ Summary threat flags (11-01 to 11-07): none. Every summary states its new surfac
 - [x] `threats_open: 0` confirmed
 - [x] `status: verified` set in frontmatter
 
-**Approval:** verified 2026-12-04
+**Approval:** verified 2026-12-04; re-verified 2026-12-07
+
+## Security Audit 2026-12-07
+
+| Metric | Count |
+|---|---|
+| Threats found | 34 |
+| Closed | 34 |
+| Open | 0 |
