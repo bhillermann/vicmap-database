@@ -19,6 +19,7 @@ F3 and assumptions A1, A2, A3 and A5).
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import re
@@ -1722,6 +1723,143 @@ class NoStandingTouchOnStandDownTest(_StandingCase):
                 self.assertEqual("preflight_failed", self.last_run()["outcome"])
                 self.assertNotIn("standing_state_invalid", stdout.getvalue())
                 self.assertUntouched(seed)
+
+
+class ScheduledLockStandDownStateTest(_CycleCase):
+    """A stand-down on the held .scheduled.lock touches no state file
+    (G-11-2a, review WR-01): only the lock holder writes last-run.json."""
+
+    def _run_nested(self, captured: dict):
+        """Wrap ``_emit_run_finished`` so a second cycle fires inside the
+        holder's final emit: the holder has written last-run.json and still
+        holds .scheduled.lock (run_cycle releases it after _conclude)."""
+
+        original = scheduled._emit_run_finished
+        state = {"fired": False}
+
+        def wrapper(stdout, **fields):
+            if not state["fired"]:
+                state["fired"] = True
+                captured["bytes"] = (self.root / "last-run.json").read_bytes()
+                captured["runner"] = self.runner()
+                captured["stdout"] = io.StringIO()
+                captured["code"] = scheduled.run_cycle(
+                    self.config,
+                    environ=FAKE_ENVIRON,
+                    clock=self.clock,
+                    runner=captured["runner"],
+                    script_dir=Path("/scripts-never-run"),
+                    stdout=captured["stdout"],
+                    stderr=io.StringIO(),
+                )
+            return original(stdout, **fields)
+
+        return mock.patch.object(scheduled, "_emit_run_finished", wrapper)
+
+    def _assert_nested_stood_down(self, captured: dict) -> None:
+        self.assertEqual(0, captured["code"])
+        lines = captured["stdout"].getvalue().splitlines()
+        finished = [json.loads(line) for line in lines if '"event":"run_finished"' in line]
+        self.assertEqual(1, len(finished))
+        self.assertEqual(finished[0], json.loads(lines[-1]))
+        self.assertEqual("skipped_lock_held", finished[0]["outcome"])
+        self.assertEqual([], captured["runner"].argv)
+
+    def test_a_stand_down_reads_and_writes_no_state_file(self):
+        stdout = io.StringIO()
+        runner = self.runner()
+        held = runlock.acquire_run_lock(
+            self.root, lock_file_name=scheduled.SCHEDULED_LOCK_FILE_NAME
+        )
+        try:
+            with contextlib.ExitStack() as stack:
+                mocks = [
+                    stack.enter_context(
+                        mock.patch.object(
+                            scheduled_state, name, wraps=getattr(scheduled_state, name)
+                        )
+                    )
+                    for name in (
+                        "read_last_success",
+                        "write_last_run",
+                        "read_standing",
+                        "write_standing",
+                    )
+                ]
+                code = scheduled.run_cycle(
+                    self.config,
+                    environ=FAKE_ENVIRON,
+                    clock=self.clock,
+                    runner=runner,
+                    script_dir=Path("/scripts-never-run"),
+                    stdout=stdout,
+                    stderr=io.StringIO(),
+                )
+        finally:
+            held.close()
+
+        self.assertEqual(0, code)
+        for patched in mocks:
+            patched.assert_not_called()
+        lines = stdout.getvalue().splitlines()
+        finished = [json.loads(line) for line in lines if '"event":"run_finished"' in line]
+        self.assertEqual(1, len(finished))
+        self.assertEqual(finished[0], json.loads(lines[-1]))
+        self.assertEqual("skipped_lock_held", finished[0]["outcome"])
+        self.assertEqual([], runner.argv)
+        self.assertFalse((self.root / "last-run.json").exists())
+        self.assertFalse((self.root / "standing.json").exists())
+        self.assertEqual([], [p.name for p in self.root.iterdir() if p.name.endswith(".tmp")])
+
+    def test_a_stand_down_inside_the_holders_final_emit_keeps_the_holders_failed_record(self):
+        captured: dict = {}
+        with self._run_nested(captured):
+            code, _finished, document, _runner = self.cycle_with(
+                self.runner(batch=_run(1, stderr=[failure(ReasonCode.DB_CONNECTION_FAILED)]))
+            )
+
+        self.assertEqual(1, code)
+        self._assert_nested_stood_down(captured)
+        self.assertEqual(captured["bytes"], (self.root / "last-run.json").read_bytes())
+        self.assertEqual("failed", document["outcome"])
+        self.assertEqual(1, document["exit_code"])
+        self.assertIn("db_connection_failed", document["failure_codes"])
+
+    def test_a_stand_down_inside_a_healthy_holders_emit_keeps_the_advanced_last_success(self):
+        _code, _finished, seeded, _runner = self.cycle()
+        self.assertIsNotNone(seeded["last_success"])
+
+        captured: dict = {}
+        with self._run_nested(captured):
+            code, _finished, document, _runner = self.cycle()
+
+        self.assertEqual(0, code)
+        self._assert_nested_stood_down(captured)
+        self.assertEqual(captured["bytes"], (self.root / "last-run.json").read_bytes())
+        self.assertEqual(document["finished_at"], document["last_success"])
+        self.assertGreater(document["last_success"], seeded["last_success"])
+
+    def test_a_missing_config_directory_still_attempts_its_record(self):
+        stdout = io.StringIO()
+        runner = self.runner()
+        absent = self.root.parent / "absent"
+
+        code = scheduled.run_cycle(
+            absent / "vicmap.toml",
+            environ=FAKE_ENVIRON,
+            clock=self.clock,
+            runner=runner,
+            script_dir=Path("/scripts-never-run"),
+            stdout=stdout,
+            stderr=io.StringIO(),
+        )
+
+        self.assertEqual(1, code)
+        finished = json.loads(stdout.getvalue().splitlines()[-1])
+        self.assertEqual("failed", finished["outcome"])
+        self.assertEqual(["config_invalid", "state_write_failed"], finished["failure_codes"])
+        self.assertEqual([], runner.argv)
+        self.assertFalse(absent.exists())
 
 
 # ------------------------------------------------------------- termination
