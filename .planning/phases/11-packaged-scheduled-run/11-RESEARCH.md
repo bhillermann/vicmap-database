@@ -314,7 +314,7 @@ Not a rename/refactor phase. Omitted. (One adjacent note: `runs/<ORDER_ID>/<run_
 | rc 1 with only `batch_lock_held` and no `fin` | `skipped` | as batch |
 | anything unrecognised | `failed` | `step_output_unrecognised` |
 
-**retention / staging_prune**: rc 0 + closing event (`artifact_retention_finished` / `staging_prune_finished`) and no failure event -> `ok`; a `failure` event -> `failed` with its code; `batch_lock_held` only -> `skipped`; unrecognised -> `failed`.
+**retention / staging_prune**: rc 0 + closing event (`artifact_retention_finished` / `staging_prune_finished`) and no failure event -> `ok`; a `failure` event -> `failed` with its code; `batch_lock_held` only -> `skipped`; unrecognised -> `failed`. Amended 2026-12-07 (G-11-2b, review WR-02): the closing event must also carry the mode and policy the cycle requested: retention mode `delete` with `keep_superseded`, `report_retention_days` and `run_retention_days` equal to the loaded `[scheduled]` values; staging_prune mode `drop` with `older_than_seconds` equal to `staging_retention_days` times 86400. Any other value is `failed` with `step_output_unrecognised` (no new reason code); the values are declared beside the argv in the `STEPS` row (`Step.closing`) and `classify_step` refuses to classify these two steps without them.
 
 The same (condition, order_id) seen by both batch and completion is **one** standing entry.
 

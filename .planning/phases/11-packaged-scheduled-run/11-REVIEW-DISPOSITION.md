@@ -9,7 +9,7 @@ findings:
     title: "A stood-down second invocation overwrites the running holder's `last-run.json` without holding the lock"
   - id: WR-02
     severity: warning
-    disposition: open
+    disposition: fixed
     title: "The classifier trusts a retention/staging closing event whatever its `mode` and policy values"
   - id: WR-03
     severity: warning
@@ -47,7 +47,7 @@ findings:
     severity: info
     disposition: open
     title: "A non-`StateWriteFailed` error while building `last-run.json` leaves the previous file in place"
-open: 10
+open: 9
 total: 11
 recorded: 2026-12-04T04:51:19.851Z
 ---
@@ -57,7 +57,7 @@ recorded: 2026-12-04T04:51:19.851Z
 | Finding | Severity | Disposition | Source |
 |---------|----------|-------------|--------|
 | WR-01 | warning | fixed | 11-08 (G-11-2a) |
-| WR-02 | warning | open | - |
+| WR-02 | warning | fixed | 11-09, 11-10 (G-11-2b) |
 | WR-03 | warning | open | - |
 | WR-04 | warning | open | - |
 | IN-01 | info | open | - |
