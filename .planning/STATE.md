@@ -331,7 +331,7 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 
 ### Pending Todos
 
-None yet.
+- [2026-12-07] [general] Investigate nightly batch re-publishing unchanged orders — [todo file](.planning/todos/pending/2026-12-07-investigate-nightly-batch-re-publishing-unchanged-orders.md)
 
 ### Blockers
 
