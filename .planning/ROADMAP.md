@@ -55,7 +55,7 @@
   4. Every run that holds the scheduled lock leaves an atomic `last-run.json` (a run standing down on that lock leaves the holder's file untouched) with per-step outcomes, only closed-vocabulary failure codes and validated order IDs, and a `last_success` timestamp that external monitoring can read for staleness. The journal gets exactly one closed-vocabulary `run_finished` event carrying no secrets, hosts, paths, URLs or mail metadata
   5. The run keeps only the last N superseded zips per order (default 2). It deletes only strictly-named `superseded-<ts>` directories holding exactly the expected zip and sidecar, never a live `Order_*.zip`, never through a symlink, under the run lock, with a dry run available. It deletes report directories older than N days (default 90) and prunes staging older than N days (default 14, an operator-approved reversal of D-168 for scheduled runs only)
 
-**Plans**: 7/10 plans executed
+**Plans**: 8/10 plans executed
 
 Plans:
 **Wave 1**
@@ -72,7 +72,7 @@ Plans:
 - [x] 11-07-PLAN.md — packages.default: shared pythonEnv, one vicmap- wrapper per CLI, env -i smoke test (wave 3)
 
 **Wave 4** *(gap closure, UAT test 2: G-11-2a / review WR-01)*
-- [ ] 11-08-PLAN.md — Only the .scheduled.lock holder writes last-run.json: stand-down write gate, interleaving and boundary tests, D-200/RUN-03/SC4 amended, WR-01 fixed (wave 4)
+- [x] 11-08-PLAN.md — Only the .scheduled.lock holder writes last-run.json: stand-down write gate, interleaving and boundary tests, D-200/RUN-03/SC4 amended, WR-01 fixed (wave 4)
 
 **Wave 5** *(blocked on Wave 4 completion; G-11-2b / review WR-02)*
 - [ ] 11-09-PLAN.md — Classifier checks retention and staging closing mode and policy against the STEPS row (Step.closing, expected_closing); cycle, stub and real-CLI tests (wave 5)
@@ -147,7 +147,7 @@ Phases execute in numeric order: 11 → 12 → 13 → 14 → 15
 
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
-| 11. Packaged Scheduled Run | v0.3 | 7/10 | In Progress | - |
+| 11. Packaged Scheduled Run | v0.3 | 8/10 | In Progress | - |
 | 12. NixOS Module | v0.3 | 0/TBD | Not started | - |
 | 13. Scoped Credential and Failure Email | v0.3 | 0/TBD | Not started | - |
 | 14. Database Server Readiness | v0.3 | 0/TBD | Not started | - |
