@@ -5,16 +5,16 @@ milestone_name: Scheduling
 current_phase: 11
 current_phase_name: Packaged Scheduled Run
 status: executing
-stopped_at: Completed 11-08-PLAN.md
-last_updated: "2026-12-07T05:04:24.131Z"
+stopped_at: Completed 11-09-PLAN.md
+last_updated: "2026-12-07T05:08:56.642Z"
 last_activity: 2026-12-07
 last_activity_desc: Phase 11 execution started
-state_head: 1b0472cfa3599eb90e35b58ce9e1ac6073e6f4b0
+state_head: e222561de3ade3cb38bedea21d02cb17c6fafa1b
 progress:
   total_phases: 5
   completed_phases: 0
   total_plans: 10
-  completed_plans: 8
+  completed_plans: 9
   percent: 0
 ---
 
@@ -48,7 +48,7 @@ See: .planning/PROJECT.md (updated 2026-11-30)
 ## Current Position
 
 Phase: 11 (Packaged Scheduled Run) — EXECUTING
-Plan: 9 of 10
+Plan: 10 of 10
 Status: Ready to execute
 Last activity: 2026-12-07 — Phase 11 execution started
 
@@ -57,8 +57,8 @@ Progress: [░░░░░░░░░░] 0%
 
 ## Session
 
-**Last session:** 2026-12-07T05:04:24.062Z
-**Stopped at:** Completed 11-08-PLAN.md
+**Last session:** 2026-12-07T05:08:56.575Z
+**Stopped at:** Completed 11-09-PLAN.md
 **Resume file:** None
 
 Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention now also covers `runs/` under RET-04 and D-216, so they become would_delete once 14 days old)
@@ -143,6 +143,7 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 | Phase 11 P05 | 12 min | 3 tasks | 10 files |
 | Phase 11 P07 | 20 min | 2 tasks | 2 files |
 | Phase 11 P08 | 9 min | 3 tasks | 10 files |
+| Phase 11 P09 | 15 min | 2 tasks | 5 files |
 
 ## Decisions
 
@@ -330,6 +331,9 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 - [Phase 11]: 11-07: pythonEnv is the single shared python3.withPackages binding; devShell and packages.default (13 vicmap-* wrappers incl. vicmap-python) both reference it — PKG-02: tests exercise exactly the dependency set the service runs; proven by nix eval of devShell nativeBuildInputs
 - [Phase 11]: 11-07: wrappers prefix packaged GDAL on PATH, set PROJ_DATA to the merged ICSM grid dir, set PYTHONNOUSERSITE and unset PYTHONPATH — T-11-23: ambient PATH or PYTHONPATH cannot shadow packaged code; both enforced by mutation-checked env -i tests
 - [Phase 11]: 11-08: last-run.json is written only by the .scheduled.lock holder; a stand-down on that lock reads and writes no state file (write_state gate, not derived from lock being None)
+- [Phase 11]: The closing-event cross-check lives in _output_is_inconsistent right after closing = closings[0], reusing step_output_unrecognised (no new reason code)
+- [Phase 11]: classify_step raises ValueError unless expected_closing keys equal _EXPECTED_CLOSING_FIELDS[step], checked before the terminated path
+- [Phase 11]: Step.closing sits beside Step.args so one STEPS row edit changes the request and its expectation together; _run_step computes it outside the try
 
 ### Pending Todos
 
