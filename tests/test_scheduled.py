@@ -928,6 +928,33 @@ class UnrecognisedTest(_CycleCase):
         self.assertUnrecognised("batch", _run(0, [forged, good.stdout_events[1]]))
 
 
+class RequestedClosingTest(_CycleCase):
+    """G-11-2b: a prune closing line must echo the mode and policy the cycle
+    requested, or the step is step_output_unrecognised (D-195)."""
+
+    def test_a_retention_closing_in_list_mode_fails_the_cycle(self):
+        event = SuccessEvent.artifact_retention_finished(
+            mode="list",
+            keep_superseded=2,
+            report_retention_days=90,
+            run_retention_days=30,
+            reviewed_count=3,
+            candidate_count=1,
+            candidate_bytes=10,
+            deleted_count=0,
+            deleted_bytes=0,
+            anomaly_count=0,
+        )
+
+        code, finished, document, runner = self.cycle(retention=_run(0, [_wire(event)]))
+
+        self.assertHardFailure(code, finished, document, codes=["step_output_unrecognised"])
+        self.assertEqual(4, len(runner.argv))
+        self.assertEqual(
+            ["failed", "ok", "ok", "ok"], [entry["outcome"] for entry in finished["steps"]]
+        )
+
+
 class OrderingTest(_CycleCase):
     def test_codes_and_ids_are_sorted_and_deduplicated_in_both_outputs(self):
         code, finished, document, _ = self.cycle(

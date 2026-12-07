@@ -19,7 +19,11 @@ parse retains only the closed-vocabulary events the classifier needs.
 Classification fails closed (D-195). Only events that rebuild, through their
 own ``SuccessEvent``/``SafeFailure`` constructor, into exactly the object
 that was parsed are believed; the return code must agree with the closing
-event. Any line, code or shape the rules do not recognise makes the step a
+event, and a retention or staging prune closing event must also carry the mode
+and policy the cycle requested (mode delete with the three [scheduled]
+retention values; mode drop with older_than_seconds equal to
+staging_retention_days days), so a dropped --yes or a child that read other
+values is step_output_unrecognised. Any line, code or shape the rules do not recognise makes the step a
 hard failure with ``step_output_unrecognised``. Nothing a child printed as
 free text is ever copied into ``run_finished`` or ``last-run.json``: only
 closed codes, regex-validated order IDs, counts, UTC timestamps and the
@@ -217,27 +221,55 @@ REQUIRED_SECRET_ENV_VARS = (
 
 @dataclass(frozen=True)
 class Step:
-    """One row of the table: the closed step name, its script and its extra
-    argv (after ``--config <path>``), which may depend on the config."""
+    """One row of the table: the closed step name, its script, its extra argv
+    (after ``--config <path>``) and the closing-event values that argv requests
+    (G-11-2b), all of which may depend on the config. ``closing`` stays beside
+    ``args`` so one row edit changes the request and its expectation together."""
 
     name: str
     script: str
     args: Callable[[ScheduledConfig], tuple[str, ...]]
+    closing: Callable[[ScheduledConfig], Mapping[str, object]]
 
 
 # D-191: the order is the order of this tuple. D-192: the 14-day staging prune
 # is a scheduled-run-only reversal of D-168, passed explicitly here; a
-# hand-run prune_staging.py still has no default age.
+# hand-run prune_staging.py still has no default age. G-11-2b: the closing
+# values each row requests sit beside its argv, so a prune that did not do what
+# was asked (a dropped --yes, other policy values) cannot pass as ok.
 STEPS: tuple[Step, ...] = (
-    Step("retention", "prune_artifacts.py", lambda cfg: ("--yes",)),
-    Step("batch", "run_baseline.py", lambda cfg: ()),
-    Step("completion", "check_baseline.py", lambda cfg: ()),
+    Step(
+        "retention",
+        "prune_artifacts.py",
+        lambda cfg: ("--yes",),
+        lambda cfg: {
+            "mode": "delete",
+            "keep_superseded": cfg.keep_superseded,
+            "report_retention_days": cfg.report_retention_days,
+            "run_retention_days": cfg.run_retention_days,
+        },
+    ),
+    Step("batch", "run_baseline.py", lambda cfg: (), lambda cfg: {}),
+    Step("completion", "check_baseline.py", lambda cfg: (), lambda cfg: {}),
     Step(
         "staging_prune",
         "prune_staging.py",
         lambda cfg: ("--older-than", f"{cfg.staging_retention_days}d", "--yes"),
+        lambda cfg: {
+            "mode": "drop",
+            "older_than_seconds": cfg.staging_retention_days * 86400,
+        },
     ),
 )
+
+# The closing fields each step must be classified with; classify_step refuses
+# any other key set, so the cross-check cannot be skipped silently.
+_EXPECTED_CLOSING_FIELDS: dict[str, frozenset[str]] = {
+    "retention": frozenset(
+        {"mode", "keep_superseded", "report_retention_days", "run_retention_days"}
+    ),
+    "staging_prune": frozenset({"mode", "older_than_seconds"}),
+}
 
 # What each step's closing event and per-order event are called.
 _CLOSING_EVENT = {
@@ -628,12 +660,15 @@ def _output_is_inconsistent(
     returncode: int,
     closings: Sequence[Mapping[str, object]],
     orders: Sequence[Mapping[str, object]],
+    expected: Mapping[str, object],
 ) -> bool:
     """Whether what the step printed contradicts itself or its return code.
 
     The child's own invariants (the evidence constructors already enforce the
     per-status counts adding up) are re-checked against what was actually
     retained, so a closing line cannot vouch for records that were not printed.
+    ``expected`` is what the cycle requested of the step (the mode and policy of
+    a prune); a closing line that echoes anything else is inconsistent.
     """
 
     if len(closings) > 1 or returncode not in (0, 1):
@@ -641,6 +676,8 @@ def _output_is_inconsistent(
     if not closings:
         return returncode == 0
     closing = closings[0]
+    if any(closing[field] != value for field, value in expected.items()):
+        return True
     if step in _ORDER_EVENT and len(orders) != closing["order_count"]:
         return True
     if step == "batch":
@@ -733,7 +770,13 @@ def _completion_findings(
         findings.standing.add(StandingKey(_UNCLASSIFIED_MAIL, None))
 
 
-def classify_step(step: str, run: StepRun, *, terminated: bool = False) -> StepResult:
+def classify_step(
+    step: str,
+    run: StepRun,
+    *,
+    terminated: bool = False,
+    expected_closing: Mapping[str, object] | None = None,
+) -> StepResult:
     """Classify one finished step from its re-validated events and return code.
 
     Precedence (D-195, research F2): the ``terminated`` flag (``killed``); a
@@ -744,8 +787,11 @@ def classify_step(step: str, run: StepRun, *, terminated: bool = False) -> StepR
     rule (``skipped``); then the per-step rows. Every stderr failure line is
     hard on every step whatever the return code, and a closing event that
     disagrees with the return code, the records printed or the per-status
-    counts makes the output untrustworthy: ``step_output_unrecognised`` joins
-    whatever else is known and no record is read.
+    counts, or with the mode or policy the cycle requested
+    (``expected_closing``), makes the output untrustworthy:
+    ``step_output_unrecognised`` joins whatever else is known and no record is
+    read. ``expected_closing`` must name exactly the fields of
+    ``_EXPECTED_CLOSING_FIELDS`` for the step (none for batch and completion).
 
     ``standing`` and ``observed`` are filled only from a trusted closing event,
     also when the step is hard, so a hard failure elsewhere in the same step
@@ -756,6 +802,9 @@ def classify_step(step: str, run: StepRun, *, terminated: bool = False) -> StepR
 
     if step not in _CLOSING_EVENT:
         raise ValueError("unknown step")
+    expected = dict(expected_closing or {})
+    if set(expected) != _EXPECTED_CLOSING_FIELDS.get(step, frozenset()):
+        raise ValueError("expected_closing does not match the step")
     if terminated:
         return _result(step, "killed", codes=("step_killed",))
     if run.returncode < 0 or run.returncode == _SIGTERM_EXIT_CODE:
@@ -786,7 +835,9 @@ def classify_step(step: str, run: StepRun, *, terminated: bool = False) -> StepR
 
     closings = [e for e in stdout_events if e["event"] == _CLOSING_EVENT[step]]
     orders = [e for e in stdout_events if e["event"] == _ORDER_EVENT.get(step)]
-    inconsistent = _output_is_inconsistent(step, returncode, closings, orders)
+    inconsistent = _output_is_inconsistent(
+        step, returncode, closings, orders, expected
+    )
     closing = closings[0] if len(closings) == 1 else None
     report_directory = (
         closing["report_directory"]
@@ -1078,6 +1129,8 @@ def _run_step(
         str(config_path),
         *step.args(cfg),
     ]
+    # Beside the argv, outside the try: a broken row is a programming fault.
+    expected = dict(step.closing(cfg))
     control.signalled = False
     try:
         process = runner(argv, dict(environ), stdout, stderr)
@@ -1100,7 +1153,9 @@ def _run_step(
         control.active = None
     # Read after ``active`` is cleared: a stop landing from here on belongs to
     # no step, so a step that finished on its own keeps its classification.
-    return classify_step(step.name, run, terminated=control.signalled)
+    return classify_step(
+        step.name, run, terminated=control.signalled, expected_closing=expected
+    )
 
 
 def _step_entry(

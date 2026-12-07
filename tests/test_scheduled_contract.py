@@ -53,7 +53,7 @@ from vicmap_acquire.completion import (
     TableLedger,
     TableReadProof,
 )
-from vicmap_acquire.config import load_inventory_config
+from vicmap_acquire.config import load_inventory_config, load_scheduled_config
 from vicmap_acquire.evidence import ReasonCode
 from vicmap_acquire.graph import MessageMetadata
 from vicmap_acquire.report import report_directory_name
@@ -61,6 +61,14 @@ from vicmap_acquire.report import report_directory_name
 PROJECT = Path(__file__).resolve().parent.parent
 FIXTURE = PROJECT / "tests" / "fixtures" / "Order_TRACER1.zip"
 SHIPPED_CONFIG = PROJECT / "vicmap.toml"
+
+
+def _requested_closing(name: str, config: Path) -> dict:
+    """What the production STEPS row asks of ``name`` under ``config``: the
+    expectation a real child's closing line must echo (G-11-2b)."""
+
+    (step,) = [row for row in scheduled.STEPS if row.name == name]
+    return dict(step.closing(load_scheduled_config(config)))
 
 SENDER = "noreply@datashare.maps.vic.gov.au"
 MAILBOX = "automations@vegetationlink.com.au"
@@ -757,7 +765,9 @@ class PruneStagingContractTest(unittest.TestCase):
             (failure,) = _lines(stderr.getvalue())
             self.assertEqual("batch_lock_held", failure["reason"])
             result = scheduled.classify_step(
-                "staging_prune", _step_run(code, stdout.getvalue(), stderr.getvalue())
+                "staging_prune",
+                _step_run(code, stdout.getvalue(), stderr.getvalue()),
+                expected_closing=_requested_closing("staging_prune", config),
             )
             self.assertEqual("skipped", result.outcome)
             self.assertEqual(("batch_lock_held",), result.skip_codes)
@@ -812,7 +822,11 @@ class RetentionContractTest(unittest.TestCase):
         self.assertEqual((0, ""), (code, stderr))
         self.assertFalse(oldest.exists())
         self.assertTrue(all(path.is_dir() for path in newer))
-        result = scheduled.classify_step("retention", _step_run(code, stdout, stderr))
+        result = scheduled.classify_step(
+            "retention",
+            _step_run(code, stdout, stderr),
+            expected_closing=_requested_closing("retention", self.config),
+        )
         self.assertEqual("ok", result.outcome)
         self.assertEqual((), result.failure_codes)
         self.assertEqual((), result.skip_codes)
@@ -828,7 +842,11 @@ class RetentionContractTest(unittest.TestCase):
         (failure,) = _lines(stderr)
         self.assertEqual("retention_anomaly", failure["reason"])
         self.assertTrue((anomaly / "extra.txt").is_file())
-        result = scheduled.classify_step("retention", _step_run(code, stdout, stderr))
+        result = scheduled.classify_step(
+            "retention",
+            _step_run(code, stdout, stderr),
+            expected_closing=_requested_closing("retention", self.config),
+        )
         self.assertEqual("failed", result.outcome)
         self.assertEqual(("retention_anomaly",), result.failure_codes)
 
@@ -849,7 +867,11 @@ class RetentionContractTest(unittest.TestCase):
         self.assertEqual((0, ""), (code, stderr))
         self.assertFalse(old_run.exists() or old_temp.exists())
         self.assertTrue(recent.is_dir())
-        result = scheduled.classify_step("retention", _step_run(code, stdout, stderr))
+        result = scheduled.classify_step(
+            "retention",
+            _step_run(code, stdout, stderr),
+            expected_closing=_requested_closing("retention", self.config),
+        )
         self.assertEqual("ok", result.outcome)
         self.assertEqual((), result.failure_codes)
 
@@ -863,7 +885,11 @@ class RetentionContractTest(unittest.TestCase):
         (failure,) = _lines(stderr)
         self.assertEqual("retention_anomaly", failure["reason"])
         self.assertTrue(stray.is_dir())
-        result = scheduled.classify_step("retention", _step_run(code, stdout, stderr))
+        result = scheduled.classify_step(
+            "retention",
+            _step_run(code, stdout, stderr),
+            expected_closing=_requested_closing("retention", self.config),
+        )
         self.assertEqual("failed", result.outcome)
         self.assertEqual(("retention_anomaly",), result.failure_codes)
 
@@ -878,7 +904,11 @@ class RetentionContractTest(unittest.TestCase):
         (failure,) = _lines(stderr)
         self.assertEqual("batch_lock_held", failure["reason"])
         self.assertTrue(survivor.is_dir())
-        result = scheduled.classify_step("retention", _step_run(code, stdout, stderr))
+        result = scheduled.classify_step(
+            "retention",
+            _step_run(code, stdout, stderr),
+            expected_closing=_requested_closing("retention", self.config),
+        )
         self.assertEqual("skipped", result.outcome)
         self.assertEqual(("batch_lock_held",), result.skip_codes)
         self.assertEqual((), result.failure_codes)

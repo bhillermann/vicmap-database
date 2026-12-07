@@ -14,6 +14,7 @@ OWN literal string tables:
   a disk-space skip, a failed order, a kept drop file, any stderr failure line
   (even at exit 0) and every other code stay hard.
 * D-204: ``last_success`` advances only for a healthy exit 0.
+* G-11-2b: the closing line must echo the mode and policy the cycle asked for.
 * Research F2/F3 and A1, A2, A3, A5: the per-step tables, a step that finds
   only ``batch_lock_held`` is skipped (the cycle exits 0 without advancing),
   ``not_processed`` is neither standing nor hard, a published order with a
@@ -709,6 +710,22 @@ def _step_disagreement(code_result, expect: Expect):
     return "other"
 
 
+def _requested(step: str) -> dict:
+    """The closing values the cycle asks of ``step``, from this oracle's own
+    literals (the shipped defaults the closing events above are rendered with)."""
+
+    if step == "retention":
+        return {
+            "mode": "delete",
+            "keep_superseded": 2,
+            "report_retention_days": 90,
+            "run_retention_days": 30,
+        }
+    if step == "staging_prune":
+        return {"mode": "drop", "older_than_seconds": 14 * 86400}
+    return {}
+
+
 def _run_classify_cases(cases, classify_fn):
     """(leaks, strands, others, families) over scenarios, the code under test
     being ``classify_fn``."""
@@ -719,7 +736,9 @@ def _run_classify_cases(cases, classify_fn):
         run, terminated = render(sc)
         expect = _oracle_step(sc)
         families[expect.outcome] += 1
-        got = classify_fn(sc.step, run, terminated=terminated)
+        got = classify_fn(
+            sc.step, run, terminated=terminated, expected_closing=_requested(sc.step)
+        )
         kind = _step_disagreement(got, expect)
         if kind == "leak":
             leaks.append((sc, got, expect))
@@ -899,7 +918,7 @@ def _key_type():
     breaks standing detection cannot break the harness that is judging it."""
 
     run, _ = render(Scenario("batch", (("AAA001", "waiting_expired_zip"),)))
-    return type(classify_step("batch", run).standing[0])
+    return type(classify_step("batch", run, expected_closing=_requested("batch")).standing[0])
 
 
 def _run_aggregate_cases(cases, classify_fn, aggregate_fn):
@@ -910,7 +929,14 @@ def _run_aggregate_cases(cases, classify_fn, aggregate_fn):
         results = []
         for sc in case.scenarios:
             run, terminated = render(sc)
-            results.append(classify_fn(sc.step, run, terminated=terminated))
+            results.append(
+                classify_fn(
+                    sc.step,
+                    run,
+                    terminated=terminated,
+                    expected_closing=_requested(sc.step),
+                )
+            )
         expected = _oracle_aggregate(case)
         families[expected[0]] += 1
         standing = sorted(
@@ -1131,7 +1157,10 @@ class AnchorTest(unittest.TestCase):
 
     def both(self, sc: Scenario):
         run, terminated = render(sc)
-        return classify_step(sc.step, run, terminated=terminated), _oracle_step(sc)
+        got = classify_step(
+            sc.step, run, terminated=terminated, expected_closing=_requested(sc.step)
+        )
+        return got, _oracle_step(sc)
 
     def test_d196_an_expired_order_awaiting_a_zip_is_standing(self):
         got, expect = self.both(Scenario("completion", (("AAA001", "waiting_expired"),)))
@@ -1213,8 +1242,10 @@ class HarnessSensitivityTest(unittest.TestCase):
         self.assertEqual({"classify": 0, "aggregate": 0}, _disagreement_counts(classify_step, aggregate))
 
     def test_a_classifier_that_passes_a_skip_as_ok_is_caught(self):
-        def weakened(step, run, *, terminated=False):
-            result = classify_step(step, run, terminated=terminated)
+        def weakened(step, run, *, terminated=False, expected_closing=None):
+            result = classify_step(
+                step, run, terminated=terminated, expected_closing=expected_closing
+            )
             if result.outcome == "skipped":
                 return dataclasses.replace(result, outcome="ok", skip_codes=())
             return result
@@ -1252,6 +1283,7 @@ _FORBIDDEN_NAMES = frozenset(
         "_batch_findings",
         "_completion_findings",
         "_output_is_inconsistent",
+        "_EXPECTED_CLOSING_FIELDS",
         "_believed",
         "_result",
         "_sorted_standing",
