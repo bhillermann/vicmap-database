@@ -117,17 +117,30 @@ def failure(reason: ReasonCode, order_id: str | None = None) -> dict:
     return _wire(SafeFailure(reason, order_id=order_id))
 
 
-def retention_run(*, anomaly_count: int = 0, returncode: int = 0, stderr=()):
+def retention_run(
+    *,
+    anomaly_count: int = 0,
+    returncode: int = 0,
+    stderr=(),
+    mode: str = "delete",
+    keep_superseded: int = 2,
+    report_retention_days: int = 90,
+    run_retention_days: int = 30,
+    candidate_count: int = 1,
+    candidate_bytes: int = 10,
+    deleted_count: int = 1,
+    deleted_bytes: int = 10,
+):
     event = SuccessEvent.artifact_retention_finished(
-        mode="delete",
-        keep_superseded=2,
-        report_retention_days=90,
-        run_retention_days=30,
+        mode=mode,
+        keep_superseded=keep_superseded,
+        report_retention_days=report_retention_days,
+        run_retention_days=run_retention_days,
         reviewed_count=3,
-        candidate_count=1,
-        candidate_bytes=10,
-        deleted_count=1,
-        deleted_bytes=10,
+        candidate_count=candidate_count,
+        candidate_bytes=candidate_bytes,
+        deleted_count=deleted_count,
+        deleted_bytes=deleted_bytes,
         anomaly_count=anomaly_count,
     )
     return _run(returncode, [_wire(event)], stderr)
@@ -250,10 +263,17 @@ def completion_run(
     return _run(returncode, [*orders, _wire(closing)], stderr)
 
 
-def staging_run(*, returncode: int = 0, stderr=()):
+def staging_run(
+    *,
+    returncode: int = 0,
+    stderr=(),
+    days: int = 14,
+    mode: str = "drop",
+    older_than_seconds: int | None = None,
+):
     event = SuccessEvent.staging_prune_finished(
-        mode="drop",
-        older_than_seconds=14 * 86400,
+        mode=mode,
+        older_than_seconds=days * 86400 if older_than_seconds is None else older_than_seconds,
         table_count=0,
         candidate_count=0,
         candidate_bytes=0,
@@ -392,11 +412,15 @@ class StepOrderTest(_CycleCase):
         for days in (14, 30):
             with self.subTest(days=days):
                 _write_config(self.root, staging_retention_days=days)
-                _code, _finished, _document, runner = self.cycle()
+                code, finished, _document, runner = self.cycle(
+                    staging_prune=staging_run(days=days)
+                )
                 self.assertEqual(
                     ["--config", str(self.config), "--older-than", f"{days}d", "--yes"],
                     runner.argv[3][2:],
                 )
+                self.assertEqual(0, code)
+                self.assertEqual("completed", finished["outcome"])
 
     def test_a_reversed_step_table_runs_reversed(self):
         runner = self.runner()
@@ -730,6 +754,8 @@ class StaysHardTest(_CycleCase):
         )
 
         self.assertHardFailure(code, finished, document, codes=["retention_anomaly"])
+        self.assertNotIn("step_output_unrecognised", finished["failure_codes"])
+        self.assertNotIn("step_output_unrecognised", document["failure_codes"])
 
 
 class NotProcessedIsOkTest(_CycleCase):
@@ -932,27 +958,126 @@ class RequestedClosingTest(_CycleCase):
     """G-11-2b: a prune closing line must echo the mode and policy the cycle
     requested, or the step is step_output_unrecognised (D-195)."""
 
-    def test_a_retention_closing_in_list_mode_fails_the_cycle(self):
-        event = SuccessEvent.artifact_retention_finished(
-            mode="list",
-            keep_superseded=2,
-            report_retention_days=90,
-            run_retention_days=30,
-            reviewed_count=3,
-            candidate_count=1,
-            candidate_bytes=10,
-            deleted_count=0,
-            deleted_bytes=0,
-            anomaly_count=0,
+    def assertMismatch(self, step: str, run: scheduled.StepRun, *, extra_codes=()):
+        code, finished, document, runner = self.cycle(**{step: run})
+
+        self.assertHardFailure(
+            code, finished, document, codes=["step_output_unrecognised", *extra_codes]
         )
-
-        code, finished, document, runner = self.cycle(retention=_run(0, [_wire(event)]))
-
-        self.assertHardFailure(code, finished, document, codes=["step_output_unrecognised"])
         self.assertEqual(4, len(runner.argv))
         self.assertEqual(
-            ["failed", "ok", "ok", "ok"], [entry["outcome"] for entry in finished["steps"]]
+            ["failed" if name == step else "ok" for name in SCRIPTS],
+            [entry["outcome"] for entry in finished["steps"]],
         )
+        return finished
+
+    def test_a_retention_closing_in_list_mode_fails_the_cycle(self):
+        self.assertMismatch(
+            "retention", retention_run(mode="list", deleted_count=0, deleted_bytes=0)
+        )
+
+    def test_each_retention_field_is_cross_checked(self):
+        cases = {
+            "mode": retention_run(mode="list", deleted_count=0, deleted_bytes=0),
+            "keep_superseded": retention_run(keep_superseded=99),
+            "report_retention_days": retention_run(report_retention_days=1),
+            "run_retention_days": retention_run(run_retention_days=3650),
+        }
+        for field, run in cases.items():
+            with self.subTest(field=field):
+                self.assertMismatch("retention", run)
+
+    def test_each_staging_field_is_cross_checked(self):
+        cases = {
+            "mode": staging_run(mode="list"),
+            "older_than_seconds_short": staging_run(older_than_seconds=3600),
+            "older_than_seconds_long": staging_run(days=30),
+        }
+        for field, run in cases.items():
+            with self.subTest(field=field):
+                self.assertMismatch("staging_prune", run)
+
+    def test_a_list_mode_closing_beside_an_anomaly_carries_both_codes(self):
+        self.assertMismatch(
+            "retention",
+            retention_run(
+                mode="list",
+                deleted_count=0,
+                deleted_bytes=0,
+                anomaly_count=1,
+                returncode=1,
+                stderr=[failure(ReasonCode.RETENTION_ANOMALY)],
+            ),
+            extra_codes=["retention_anomaly"],
+        )
+
+    def test_a_zero_candidate_closing_with_the_requested_values_stays_ok(self):
+        code, finished, _document, _runner = self.cycle(
+            retention=retention_run(
+                candidate_count=0, candidate_bytes=0, deleted_count=0, deleted_bytes=0
+            ),
+            staging_prune=staging_run(),
+        )
+
+        self.assertEqual(0, code)
+        self.assertEqual("completed", finished["outcome"])
+
+    def test_a_lock_only_prune_step_is_still_skipped(self):
+        lock_held = _run(1, stderr=[failure(ReasonCode.BATCH_LOCK_HELD)])
+        for name in ("retention", "staging_prune"):
+            with self.subTest(step=name):
+                code, finished, _document, _runner = self.cycle(**{name: lock_held})
+                self.assertEqual(0, code)
+                self.assertEqual("completed_with_skips", finished["outcome"])
+                self.assertEqual(
+                    ["skipped" if step == name else "ok" for step in SCRIPTS],
+                    [entry["outcome"] for entry in finished["steps"]],
+                )
+
+
+class ExpectedClosingGuardTest(unittest.TestCase):
+    """classify_step cannot be called for a prune without the full expectation."""
+
+    RETENTION = {
+        "mode": "delete",
+        "keep_superseded": 2,
+        "report_retention_days": 90,
+        "run_retention_days": 30,
+    }
+    STAGING = {"mode": "drop", "older_than_seconds": 14 * 86400}
+
+    def test_a_prune_step_refuses_a_missing_partial_or_extra_expectation(self):
+        runs = {"retention": retention_run(), "staging_prune": staging_run()}
+        full = {"retention": self.RETENTION, "staging_prune": self.STAGING}
+        for name, run in runs.items():
+            partial = dict(full[name])
+            partial.pop("mode")
+            extra = {**full[name], "extra": 1}
+            for label, expected in (("omitted", None), ("empty", {}), ("partial", partial), ("extra", extra)):
+                with self.subTest(step=name, expectation=label):
+                    kwargs = {} if expected is None else {"expected_closing": expected}
+                    with self.assertRaises(ValueError):
+                        scheduled.classify_step(name, run, **kwargs)
+            with self.subTest(step=name, expectation="full"):
+                result = scheduled.classify_step(name, run, expected_closing=full[name])
+                self.assertEqual("ok", result.outcome)
+
+    def test_the_guard_holds_on_a_terminated_step_too(self):
+        with self.assertRaises(ValueError):
+            scheduled.classify_step("retention", _run(143), terminated=True)
+
+    def test_batch_and_completion_take_no_expectation(self):
+        runs = {
+            "batch": batch_run(record("TRC001", "published")),
+            "completion": completion_run(complete_order("TRC001")),
+        }
+        for name, run in runs.items():
+            for label, kwargs in (("omitted", {}), ("none", {"expected_closing": None}), ("empty", {"expected_closing": {}})):
+                with self.subTest(step=name, expectation=label):
+                    self.assertEqual("ok", scheduled.classify_step(name, run, **kwargs).outcome)
+            with self.subTest(step=name, expectation="non-empty"):
+                with self.assertRaises(ValueError):
+                    scheduled.classify_step(name, run, expected_closing={"mode": "delete"})
 
 
 class OrderingTest(_CycleCase):

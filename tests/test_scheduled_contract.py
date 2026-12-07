@@ -53,7 +53,7 @@ from vicmap_acquire.completion import (
     TableLedger,
     TableReadProof,
 )
-from vicmap_acquire.config import load_inventory_config, load_scheduled_config
+from vicmap_acquire.config import ScheduledConfig, load_inventory_config, load_scheduled_config
 from vicmap_acquire.evidence import ReasonCode
 from vicmap_acquire.graph import MessageMetadata
 from vicmap_acquire.report import report_directory_name
@@ -743,6 +743,21 @@ class _Holder:
 
 
 class PruneStagingContractTest(unittest.TestCase):
+    def test_the_requested_age_is_the_age_the_child_echoes(self):
+        (row,) = [step for step in scheduled.STEPS if step.name == "staging_prune"]
+        for days in (1, 14, 30, 3650):
+            with self.subTest(days=days):
+                cfg = ScheduledConfig(
+                    keep_superseded=2,
+                    report_retention_days=90,
+                    staging_retention_days=days,
+                    run_retention_days=14,
+                    standing_escalation_days=14,
+                )
+                echoed = int(prune_staging._older_than(f"{days}d").total_seconds())
+                self.assertEqual(days * 86400, echoed)
+                self.assertEqual(echoed, row.closing(cfg)["older_than_seconds"])
+
     def test_a_held_run_lock_is_skipped_with_no_database_contact(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -805,12 +820,11 @@ class RetentionContractTest(unittest.TestCase):
         (directory / f"Order_{order}.provenance.json").write_bytes(b"{}")
         return directory
 
-    def run_prune(self) -> tuple[int, str, str]:
+    def run_prune(self, *, yes: bool = True) -> tuple[int, str, str]:
         stdout, stderr = io.StringIO(), io.StringIO()
+        argv = ["--config", str(self.config), *(["--yes"] if yes else [])]
         with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-            code = prune_artifacts.main(
-                ["--config", str(self.config), "--yes"], clock=lambda: self.NOW
-            )
+            code = prune_artifacts.main(argv, clock=lambda: self.NOW)
         return code, stdout.getvalue(), stderr.getvalue()
 
     def test_a_clean_tree_with_one_directory_beyond_keep_is_ok(self):
@@ -831,6 +845,25 @@ class RetentionContractTest(unittest.TestCase):
         self.assertEqual((), result.failure_codes)
         self.assertEqual((), result.skip_codes)
         self.assertEqual((), result.standing)
+
+    def test_a_run_without_yes_classifies_failed(self):
+        oldest = self.superseded(self.T1)
+        self.superseded(self.T2)
+        self.superseded(self.T3)
+
+        code, stdout, stderr = self.run_prune(yes=False)
+
+        self.assertEqual((0, ""), (code, stderr))
+        (closing,) = _events(stdout, "artifact_retention_finished")
+        self.assertEqual("list", closing["mode"])
+        self.assertTrue(oldest.is_dir())
+        result = scheduled.classify_step(
+            "retention",
+            _step_run(code, stdout, stderr),
+            expected_closing=_requested_closing("retention", self.config),
+        )
+        self.assertEqual("failed", result.outcome)
+        self.assertEqual(("step_output_unrecognised",), result.failure_codes)
 
     def test_a_superseded_directory_holding_an_extra_file_is_a_retention_anomaly(self):
         anomaly = self.superseded(self.T3)

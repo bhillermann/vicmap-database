@@ -291,6 +291,28 @@ class StepTableTest(unittest.TestCase):
             ("--older-than", "30d", "--yes"), by_name["staging_prune"].args(self.cfg(30))
         )
 
+    def test_each_step_requests_its_closing_values(self):
+        by_name = {step.name: step for step in scheduled.STEPS}
+        retention = {
+            "mode": "delete",
+            "keep_superseded": 2,
+            "report_retention_days": 90,
+            "run_retention_days": 30,
+        }
+        for days in (14, 30):
+            with self.subTest(days=days):
+                self.assertEqual(retention, dict(by_name["retention"].closing(self.cfg(days))))
+        self.assertEqual(
+            {"mode": "drop", "older_than_seconds": 1209600},
+            dict(by_name["staging_prune"].closing(self.cfg(14))),
+        )
+        self.assertEqual(
+            {"mode": "drop", "older_than_seconds": 2592000},
+            dict(by_name["staging_prune"].closing(self.cfg(30))),
+        )
+        for name in ("batch", "completion"):
+            self.assertEqual({}, dict(by_name[name].closing(self.cfg(14))))
+
     def test_prune_staging_still_has_no_default_age(self):
         # D-192: the 14 days is a scheduled-run-only reversal of D-168.
         source = (REPO_ROOT / "prune_staging.py").read_text(encoding="utf-8")
@@ -518,6 +540,34 @@ class UnrecognisedOutputTest(_CycleCase):
         finished = self.run_finished(stdout)
         self.assertEqual(1, exit_code)
         self.assertIn("step_output_unrecognised", finished["failure_codes"])
+
+    def test_a_retention_stub_in_list_mode_fails_the_cycle(self):
+        list_mode = SuccessEvent.artifact_retention_finished(
+            mode="list",
+            keep_superseded=2,
+            report_retention_days=90,
+            run_retention_days=30,
+            reviewed_count=3,
+            candidate_count=1,
+            candidate_bytes=10,
+            deleted_count=0,
+            deleted_bytes=0,
+            anomaly_count=0,
+        )
+
+        code, finished = self._run_with_retention_output([_line(list_mode)])
+
+        self.assertEqual(1, code)
+        self.assertEqual(
+            ["prune_artifacts.py", "run_baseline.py", "check_baseline.py", "prune_staging.py"],
+            [entry["script"] for entry in self.argv_log()],
+        )
+        self.assertEqual("failed", finished["outcome"])
+        self.assertEqual(["step_output_unrecognised"], finished["failure_codes"])
+        self.assertEqual(
+            ["failed", "ok", "ok", "ok"], [entry["outcome"] for entry in finished["steps"]]
+        )
+        self.assertIsNone(self.last_run()["last_success"])
 
     def test_a_repeated_closing_event_fails_closed(self):
         _code, finished = self._run_with_retention_output(
