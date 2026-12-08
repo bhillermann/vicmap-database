@@ -93,7 +93,24 @@ Plans:
   4. `nix flake check` passes offline (module evaluation, rendered TOML validated by the real config loaders, `systemd-analyze calendar`, planted-secret grep, `env -i` smoke run of a packaged CLI). A NixOS VM test boots the module, starts the timer and the unit, and proves the service user, the state layout and the hardening
   5. On the real server, the `vicmap-database` wrapper runs any CLI as the service user against the service's state directory and config, shares the run lock and leaves no root-owned files. A hand-started `systemctl start vicmap-database` completes with journal output and `last-run.json`, reading the inbox with the new scoped credential
 
-**Plans**: TBD
+**Plans**: 6 plans
+
+Plans:
+**Wave 1**
+- [ ] 12-01-PLAN.md — Python: `.batch.lock` stand-down leaves state as found (D-230), report files and `standing.json` 0640 (D-232), D-229 closed as evidence (D-231) (wave 1)
+- [ ] 12-02-PLAN.md — Tracer: `nixosModules.default` end to end in a VM (user, state, `L+` symlink, timer, one unit run to `last-run.json`), plus settings-merge and real-loader TOML checks (wave 1)
+
+**Wave 2** *(blocked on 12-02)*
+- [ ] 12-03-PLAN.md — Hardened shared sandbox, scheduling/ordering/state options, build-time calendar check, MOD-04 assertions, with unit-verify, module-eval, calendar and module-assertions checks (wave 2)
+
+**Wave 3** *(blocked on 12-03)*
+- [ ] 12-04-PLAN.md — Operator wrapper (RUN-05), opnix `LoadCredential` secret source (CRED-01), planted-secret scan, `env -i` smoke, `nix flake check` (wave 3)
+
+**Wave 4** *(blocked on 12-01 and 12-04)*
+- [ ] 12-05-PLAN.md — VM test: real GDAL/pyogrio/PROJ/psycopg under the sandbox, operator access, wrapper parity and shared lock, opnix stub, planted-value absence (wave 4)
+
+**Wave 5** *(blocked on 12-05; operator checkpoint)*
+- [ ] 12-06-PLAN.md — SC5 live run on the work server: runbook with the D-233 drop step, hand-started unit with the scoped credential, evidence (wave 5, checkpoint)
 **Research flag**: Yes. Hardening against real GDAL, pyogrio and psycopg (`MemoryDenyWriteExecute` and `SystemCallFilter` stay off unless the VM test proves them, per SCHED-F2); `ProtectSystem=strict` write paths; opnix `LoadCredential` wiring against the locked rev `0ea3a9e`; sizing `TimeoutStartSec` from a measured baseline runtime.
 
 ### Phase 13: Scoped Credential and Failure Email
@@ -148,7 +165,7 @@ Phases execute in numeric order: 11 → 12 → 13 → 14 → 15
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
 | 11. Packaged Scheduled Run | v0.3 | 10/10 | Complete    | 2026-12-07 |
-| 12. NixOS Module | v0.3 | 0/TBD | Not started | - |
+| 12. NixOS Module | v0.3 | 0/6 | Planned | - |
 | 13. Scoped Credential and Failure Email | v0.3 | 0/TBD | Not started | - |
 | 14. Database Server Readiness | v0.3 | 0/TBD | Not started | - |
 | 15. Operator-Resolved Orders | v0.3 | 0/TBD | Not started | - |

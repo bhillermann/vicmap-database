@@ -458,24 +458,33 @@ Not a rename/refactor phase. The one migration-like concern (seeding `/var/lib/v
 | A10 | The work server has no existing artifacts for the current deliveries under `/var/lib/vicmap-database` | Pitfall 3 | If it does, seeding is unnecessary |
 | A11 | Real opnix would need a rebuild of its Go package inside the VM test (different nixpkgs rev) | Alternatives | If cached, the real module could be used; stub plus eval check is still safe |
 
-## Open Questions
+## Open Questions (RESOLVED)
+
+All seven questions are closed: Q1-3, 6 and 7 by the post-research decisions D-231 to D-235 in `12-CONTEXT.md`, Q4 and Q5 by plan 12-06's SC5 runbook. The analysis below is kept as the evidence record; each item ends with its resolution.
 
 1. **D-229: what to do about a premise that did not reproduce?**
    - What we know (measured, local data): the 2026-12-07 batch report `reports/20261207T011233223476Z/batch.json` has 9 orders `skip_already_published` (all expired, local zip present) and 21 `download`. Of the 21 downloaded, 19 had a prior zip. For all 19, the superseded sidecar and the current sidecar differ in BOTH `message_fingerprint` and `sha256` (0 of 19 equal). FN31CO: Nov 23 zip fp `dd5902565ee0e949` (98,887,111 B), Nov 25 zip (the `superseded-20261207T011446712868Z` copy) fp `3170051c055b6dda` sha `dd7e6e6f...` (98,886,165 B), current fp `f748dbd6f1c53702` sha `49b27963...` (98,884,972 B), selected message received `2026-12-02T06:04:58`. The two orders with no superseded copy (74GB9W, K6N7VI) had `ready: 1` and received `2026-11-30`: first deliveries. Zip content for FN31CO is not identical: 18 of 130 members differ by CRC (including `a00000016.gdbtable`, 25,865,984 -> 25,864,098 bytes). `decide_action` skips only when a local zip is OK, its fingerprint equals the selected message's, and the sha is in the audit [VERIFIED: batch_plan.py:331-345]; none of the 19 satisfied the fingerprint test because the inbox contained a newer ready notification.
    - What's unclear: whether the operator wants any change at all, given there is no bypass.
    - Recommendation: record the evidence in the todo and do not add a second skip path. Keep the existing decision, which already has an independent differential oracle (`DecisionOracleTest`, D-159 anchors in `tests/test_batch_differential.py`) and a "different delivery is not skipped" anchor (`test_d159_a_zip_from_another_delivery_is_not_skipped`). If the operator still wants the audit-keyed rule, scope it explicitly as a new behaviour (skip when the audit's last published delivery fingerprint equals the selected one even with no local zip); that choice interacts with Pitfall 3 and is costly to reverse, so it needs an explicit decision, not a silent fold-in.
+   - **RESOLVED (D-231):** D-229 is closed as evidence only. Plan 12-01 Task 3 records this evidence and the decision in the todo `2026-12-07-investigate-nightly-batch-re-publishing-unchanged-orders.md`; no second skip path, no audit-keyed skip, no change to `batch_plan.py` or `decide_action`.
 
 2. **D-222: reports and `standing.json` are `0600`.** Change code (three report writers to `0640`, `STANDING_MODE`, and the two test pins) or amend D-222 so operators read `last-run.json` directly and use sudo for the rest. Recommend the small code change only if the operator confirms they want reports readable without sudo; either way it must be a deliberate task with test edits.
+   - **RESOLVED (D-232):** the code change was chosen. Plan 12-01 Task 2 creates report files and `standing.json` `0640` whatever the umask (`REPORT_FILE_MODE`, `STANDING_MODE`) and updates the test pins; 12-05 (VM) and 12-06 (SC5) confirm that an operator in the service group reads them without sudo.
 
 3. **State seeding on the work server (Pitfall 3).** Seed `artifacts/` from the previous checkout/dev copy before the first run, or accept re-download plus 9 awaiting-zip conditions? Needs an operator answer before SC5.
+   - **RESOLVED (D-233):** no `artifacts/` seeding by rsync; the server re-downloads what it can on the first run. Plan 12-06's SC5 runbook has the operator copy the 9 expired orders' zips into `drop/` before the first start, so they do not become `awaiting_operator_zip` standing conditions (checked by SC5-4).
 
 4. **Which 1Password item/vault holds the new scoped app registration (CRED-02)?** `opnix.references` must default to something; the current O365 references point at `vicmap_database_365_credentials`. D-227 says the new registration exists before execution.
+   - **RESOLVED (plan 12-06 runbook, D-227):** no item name is hard-coded in the module. Plan 12-04 keeps `opnix.references` defaulting to the current item (`nix/secrets.nix`) and overridable; plan 12-06 lists the scoped registration's 1Password item as operator `user_setup` (vault `nixos-services`), its host snippet sets the three O365 references to that item as placeholders the operator fills, and SC5-8 compares sha256 prefixes to prove the server is not reading the old tenant-wide credential.
 
 5. **`AF_NETLINK`.** D-228 fixes three families. Keep as decided and let SC5 decide, or add `AF_NETLINK` now as insurance (PITFALLS suggests it)? Recommend following D-228 and fixing only on evidence.
+   - **RESOLVED (D-228 kept; decided on SC5 evidence in plan 12-06):** plan 12-03 pins `RestrictAddressFamilies` to exactly `AF_UNIX`, `AF_INET`, `AF_INET6`, with no `AF_NETLINK` insurance. Plan 12-06's runbook contingency treats network or name-resolution failure codes, while the host itself resolves `graph.microsoft.com`, as `AF_NETLINK` evidence (assumption A4) to record for a follow-up gap plan, with no hand edit of the unit.
 
 6. **`python` dispatch in the wrapper.** D-220 limits dispatch to the `clis` binding. The VM probe and operator debugging want `vicmap-python`. Recommend a documented `python` subcommand without `--config` injection (still sudo-only, same sandbox), or export the shared attrset for the test only.
+   - **RESOLVED (D-235):** the wrapper gets a `python` subcommand that runs `vicmap-python` as the service user against the state dir with no `--config` injection, sudo-only and in the same sandbox (plan 12-04); plan 12-05's VM probes use it.
 
 7. **D-228 wording `After=postgresql.service`.** Recommend `postgresql.target` (Standard Stack, Alternatives).
+   - **RESOLVED (D-234):** the unit orders `After=`/`Wants=postgresql.target` when `services.postgresql.enable`; plan 12-03 implements it and its module-eval check pins that `postgresql.service` appears in neither list.
 
 ## Environment Availability
 
