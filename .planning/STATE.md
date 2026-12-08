@@ -5,11 +5,11 @@ milestone_name: Scheduling
 current_phase: 12 — NixOS Module
 current_phase_name: NixOS Module
 status: planning
-stopped_at: Phase 11 complete, ready to plan Phase 12
-last_updated: "2026-12-07T05:23:49.302Z"
+stopped_at: Phase 12 context gathered
+last_updated: "2026-12-08T05:39:18.718Z"
 last_activity: 2026-12-07
 last_activity_desc: Phase 11 complete, transitioned to Phase 12
-state_head: dd41ed19426357e6af29724e7c696f89ac26415e
+state_head: 982079011935312bd0a3668ac5c90a4e7114a94a
 progress:
   total_phases: 5
   completed_phases: 1
@@ -57,9 +57,9 @@ Progress: [██░░░░░░░░] 20%
 
 ## Session
 
-**Last session:** 2026-12-07T05:11:33.793Z
-**Stopped at:** Phase 11 complete, ready to plan Phase 12
-**Resume file:** None
+**Last session:** 2026-12-08T05:39:18.652Z
+**Stopped at:** Phase 12 context gathered
+**Resume file:** .planning/phases/12-nixos-module/12-CONTEXT.md
 
 Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention now also covers `runs/` under RET-04 and D-216, so they become would_delete once 14 days old)
 
