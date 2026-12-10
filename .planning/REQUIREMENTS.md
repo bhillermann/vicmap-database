@@ -30,7 +30,7 @@ Requirements for this milestone. Each maps to roadmap phases.
 - [x] **MOD-04**: The module rejects at evaluation any secret-looking key in `settings` and any `environmentFile` that is a Nix store path, so no credential reaches `/nix/store` or argv
 - [ ] **MOD-05**: The service unit is a hardened `Type=oneshot` with an explicit `TimeoutStartSec`, `restartIfChanged = false` (a rebuild never kills a running batch), ordering after network-online, secrets and (optionally) Tailscale, and unthrottled journal logging
 - [ ] **MOD-06**: The service retries a failed run a bounded number of times (`Restart=on-failure` with a start limit), and the failure notification still fires once retries are exhausted, proven by a VM test
-- [ ] **MOD-07**: A NixOS VM test boots the module, starts the timer and unit, and proves the unit runs as the service user with the state layout and hardening in place
+- [x] **MOD-07**: A NixOS VM test boots the module, starts the timer and unit, and proves the unit runs as the service user with the state layout and hardening in place
 
 ### Credentials
 
@@ -114,7 +114,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | MOD-04 | Phase 12 | Complete |
 | MOD-05 | Phase 12 | Pending |
 | MOD-06 | Phase 13 | Pending |
-| MOD-07 | Phase 12 | Pending |
+| MOD-07 | Phase 12 | Complete |
 | CRED-01 | Phase 12 | Pending |
 | CRED-02 | Phase 13 | Pending |
 | OPS-05 | Phase 13 | Pending |

@@ -93,7 +93,7 @@ Plans:
   4. `nix flake check` passes offline (module evaluation, rendered TOML validated by the real config loaders, `systemd-analyze calendar`, planted-secret grep, `env -i` smoke run of a packaged CLI). A NixOS VM test boots the module, starts the timer and the unit, and proves the service user, the state layout and the hardening
   5. On the real server, the `vicmap-database` wrapper runs any CLI as the service user against the service's state directory and config, shares the run lock and leaves no root-owned files. A hand-started `systemctl start vicmap-database` completes with journal output and `last-run.json`, reading the inbox with the new scoped credential
 
-**Plans**: 4/6 plans executed
+**Plans**: 5/6 plans executed
 
 Plans:
 **Wave 1**
@@ -107,7 +107,7 @@ Plans:
 - [x] 12-04-PLAN.md — Operator wrapper (RUN-05), opnix `LoadCredential` secret source (CRED-01), planted-secret scan, `env -i` smoke, `nix flake check` (wave 3)
 
 **Wave 4** *(blocked on 12-01 and 12-04)*
-- [ ] 12-05-PLAN.md — VM test: real GDAL/pyogrio/PROJ/psycopg under the sandbox, operator access, wrapper parity and shared lock, opnix stub, planted-value absence (wave 4)
+- [x] 12-05-PLAN.md — VM test: real GDAL/pyogrio/PROJ/psycopg under the sandbox, operator access, wrapper parity and shared lock, opnix stub, planted-value absence (wave 4)
 
 **Wave 5** *(blocked on 12-05; operator checkpoint)*
 - [ ] 12-06-PLAN.md — SC5 live run on the work server: runbook with the D-233 drop step, hand-started unit with the scoped credential, evidence (wave 5, checkpoint)
@@ -165,7 +165,7 @@ Phases execute in numeric order: 11 → 12 → 13 → 14 → 15
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
 | 11. Packaged Scheduled Run | v0.3 | 10/10 | Complete    | 2026-12-07 |
-| 12. NixOS Module | v0.3 | 4/6 | In Progress | - |
+| 12. NixOS Module | v0.3 | 5/6 | In Progress | - |
 | 13. Scoped Credential and Failure Email | v0.3 | 0/TBD | Not started | - |
 | 14. Database Server Readiness | v0.3 | 0/TBD | Not started | - |
 | 15. Operator-Resolved Orders | v0.3 | 0/TBD | Not started | - |

@@ -5,16 +5,16 @@ milestone_name: Scheduling
 current_phase: 12
 current_phase_name: NixOS Module
 status: executing
-stopped_at: Completed 12-04-PLAN.md
-last_updated: "2026-12-10T04:01:52.650Z"
+stopped_at: Completed 12-05-PLAN.md
+last_updated: "2026-12-10T04:20:48.802Z"
 last_activity: 2026-12-10
 last_activity_desc: Phase 12 execution started
-state_head: f319b166a2bace7d1054143abbb23201680669a4
+state_head: 82967b4a3c024020805f170e10dd8c879a557873
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 16
-  completed_plans: 14
+  completed_plans: 15
   percent: 20
 ---
 
@@ -48,7 +48,7 @@ See: .planning/PROJECT.md (updated 2026-12-07)
 ## Current Position
 
 Phase: 12 (NixOS Module) — EXECUTING
-Plan: 5 of 6
+Plan: 6 of 6
 Status: Ready to execute
 Last activity: 2026-12-10 — Phase 12 execution started
 
@@ -57,8 +57,8 @@ Progress: [██░░░░░░░░] 20%
 
 ## Session
 
-**Last session:** 2026-12-10T04:01:52.573Z
-**Stopped at:** Completed 12-04-PLAN.md
+**Last session:** 2026-12-10T04:20:48.727Z
+**Stopped at:** Completed 12-05-PLAN.md
 **Resume file:** None
 
 Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention now also covers `runs/` under RET-04 and D-216, so they become would_delete once 14 days old)
@@ -149,6 +149,7 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 | Phase 12 P02 | 6 min | 2 tasks | 4 files |
 | Phase 12 P03 | 8 min | 3 tasks | 2 files |
 | Phase 12 P04 | 13 min | 3 tasks | 5 files |
+| Phase 12 P05 | 16 min | 3 tasks | 3 files |
 
 ## Decisions
 
@@ -349,6 +350,9 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 - [Phase 12]: 12-03: MOD-04 denylist walks all nested settings keys; messages name dotted key paths only; each dropDir rule is its own assertion
 - [Phase 12]: 12-04: opnix.references uses leaf-level mkDefault (no option default) so one override keeps the other four credentials
 - [Phase 12]: 12-04: services.onepassword-secrets definitions sit in a conditional mkMerge element (optionalAttrs hasOpnix), because an undeclared option errors even under mkIf false
+- [Phase 12]: 12-05: pyproj probe sets its data dir from PROJ_DATA explicitly (pyproj reads its bundled dir ahead of PROJ_DATA; WINDOWS #3); a probe fact, not a sandbox defect
+- [Phase 12]: 12-05: LoadCredential of a missing opnix file fails the unit at credential setup (ExecMainStatus 243); an empty file reaches preflight_failed with secrets_missing (research A3 settled)
+- [Phase 12]: 12-05: SCHED-F2 evidence: GDAL, pyogrio, PROJ and psycopg all pass under MemoryDenyWriteExecute and SystemCallFilter @system-service ~@privileged; module still sets neither, decide after the live ogr2ogr run
 
 ### Pending Todos
 
