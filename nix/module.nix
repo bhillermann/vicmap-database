@@ -22,6 +22,11 @@ let
   # Claude's discretion (12-CONTEXT): the module reads the repository's own
   # vicmap.toml, so the module defaults and the dev config cannot drift apart.
   repositoryDefaults = builtins.fromTOML (builtins.readFile ../vicmap.toml);
+
+  ordering =
+    [ "network-online.target" ]
+    ++ lib.optional config.services.postgresql.enable "postgresql.target"
+    ++ lib.optional cfg.tailscale.enable "tailscaled.service";
 in
 {
   options.services.vicmap-database = {
@@ -79,17 +84,50 @@ in
         '';
       };
 
+      randomizedDelaySec = lib.mkOption {
+        type = lib.types.str;
+        default = "0";
+        description = "RandomizedDelaySec of the timer; 0 keeps the run time exact.";
+      };
+
       user = lib.mkOption {
         type = lib.types.str;
         default = "vicmap-database";
-        description = "The static service user. Never DynamicUser: the state directory persists.";
+        description = ''
+          The static service user. Never DynamicUser: the state directory
+          persists. Setting it means you declare that user yourself; the module
+          then declares no vicmap-database user.
+        '';
       };
 
       group = lib.mkOption {
         type = lib.types.str;
-        default = "vicmap-database";
-        description = "The service group.";
+        default =
+          if cfg.scheduler.user == "vicmap-database"
+          then "vicmap-database"
+          else config.users.users.${cfg.scheduler.user}.group;
+        defaultText = lib.literalExpression ''
+          "vicmap-database" for the default user, otherwise the group of scheduler.user
+        '';
+        description = "The service group (D-222: the group of scheduler.user by default).";
       };
+    };
+
+    operators = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "alice" ];
+      description = ''
+        Users made members of the service group (D-222), so they can read the
+        state directory and write the drop folder. A deliberate privilege
+        boundary: list only people trusted with the database.
+      '';
+    };
+
+    tailscale.enable = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = "Order the unit after and want tailscaled.service (D-228); off by default.";
     };
 
     environmentFile = lib.mkOption {
@@ -100,6 +138,17 @@ in
         An absolute runtime path of NAME=value lines for the five secret names,
         read by systemd (PID 1) at start. It is never a store path and never
         read at evaluation time, so no secret reaches the store (CRED-01).
+      '';
+    };
+
+    scheduleCheck = lib.mkOption {
+      type = lib.types.package;
+      internal = true;
+      readOnly = true;
+      description = ''
+        A derivation that runs systemd-analyze calendar and timespan on the
+        schedule options. It is part of system.checks, so a bad value fails the
+        operator's own nixos-rebuild build (D-223).
       '';
     };
 
@@ -202,7 +251,25 @@ in
         home = stateDir;
       };
     };
-    users.groups.${cfg.scheduler.group} = { };
+    # D-222: operators join the service group; lib.unique keeps the first
+    # appearance order.
+    users.groups.${cfg.scheduler.group}.members = lib.unique cfg.operators;
+
+    # D-223: systemd's own parser is the only definition of a valid calendar or
+    # timespan (it also reads server local time), so ask it at build time.
+    services.vicmap-database.scheduleCheck =
+      pkgs.runCommand "vicmap-database-schedule-check"
+        {
+          nativeBuildInputs = [ pkgs.systemd ];
+          TZ = "UTC";
+        }
+        ''
+          # Keep only the deterministic lines: "Next elapse" changes with time.
+          systemd-analyze calendar ${lib.escapeShellArg cfg.scheduler.onCalendar} > calendar.txt
+          systemd-analyze timespan ${lib.escapeShellArg cfg.scheduler.timeout} > timespan.txt
+          { grep -F "Normalized form" calendar.txt; grep -F "Original" timespan.txt; } > $out
+        '';
+    system.checks = [ cfg.scheduleCheck ];
 
     systemd.tmpfiles.settings."10-vicmap-database" = {
       # Explicit parent: otherwise tmpfiles would create it root:root 0755 at
@@ -229,8 +296,11 @@ in
       # T-12-06: never wantedBy anything. A boot or a rebuild must not start a
       # full batch; only the explicit timer below does.
       wantedBy = [ ];
-      after = [ "network-online.target" ];
-      wants = [ "network-online.target" ];
+      # MOD-05: After= alone orders but does not pull the target in, so both.
+      # D-234: postgresql.target, never postgresql.service (the module may run
+      # against a remote database), and Wants, never Requires or BindsTo.
+      after = ordering;
+      wants = ordering;
       # T-12-06: a rebuild must not stop or restart a running cycle. NixOS emits
       # X-RestartIfChanged=false and X-StopIfChanged=false; the flipped L+
       # symlink is read by steps that start after the switch.
@@ -243,6 +313,10 @@ in
         # Type=oneshot has no start timeout by default, so set it (D-224).
         TimeoutStartSec = cfg.scheduler.timeout;
         SyslogIdentifier = "vicmap-database";
+        # Service-only (never in sandbox: a hand run is not capped). Room for
+        # run_scheduled to forward SIGTERM and write its killed record after a
+        # TimeoutStartSec expiry (D-203, 12-RESEARCH Pitfall 11).
+        TimeoutStopSec = "5min";
       };
     };
 
@@ -253,6 +327,7 @@ in
       timerConfig = {
         OnCalendar = cfg.scheduler.onCalendar;
         Persistent = cfg.scheduler.persistent;
+        RandomizedDelaySec = cfg.scheduler.randomizedDelaySec;
         Unit = "vicmap-database.service";
       };
     };

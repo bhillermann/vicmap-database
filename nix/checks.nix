@@ -59,6 +59,54 @@ let
   # The directory holding the rendered vicmap-database.service for a fixture.
   unitDirOf = fixture: fixture.systemd.units."vicmap-database.service".unit;
 
+  # Helpers for the eval-level checks: a check is a list of problem strings, and
+  # an empty list passes. The list is computed in Nix and only printed by the
+  # builder, so no import-from-derivation is needed.
+  expect = label: condition: lib.optional (!condition) label;
+  failIfAny = name: problems:
+    pkgs.runCommand name { PROBLEMS = lib.concatStringsSep "\n" problems; } ''
+      if [ -n "$PROBLEMS" ]; then
+        echo "${name}: problems found:" >&2
+        printf '%s\n' "$PROBLEMS" >&2
+        exit 1
+      fi
+      touch $out
+    '';
+  # Messages of failed assertions that carry the module's prefix (data, not a
+  # throw: 12-RESEARCH Pitfall 8).
+  failedMessages = fixture:
+    map (a: a.message) (builtins.filter
+      (a: a.assertion == false && lib.hasPrefix "services.vicmap-database: " a.message)
+      fixture.assertions);
+  has = list: item: builtins.elem item list;
+  unitOf = fixture: fixture.systemd.services.vicmap-database;
+  timerOf = fixture: fixture.systemd.timers.vicmap-database;
+  tmpfilesOf = fixture: fixture.systemd.tmpfiles.settings."10-vicmap-database";
+
+  # MOD-01 / MOD-02 / MOD-05 fixtures: one option set each.
+  persistentFixture = evalFixture [ { services.vicmap-database.scheduler.persistent = false; } ];
+  customCalendar = "Mon..Fri *-*-* 03:30:00";
+  calendarFixture = evalFixture [ { services.vicmap-database.scheduler.onCalendar = customCalendar; } ];
+  timeoutFixture = evalFixture [ { services.vicmap-database.scheduler.timeout = "90min"; } ];
+  postgresFixture = evalFixture [ { services.postgresql.enable = true; } ];
+  tailscaleFixture = evalFixture [ { services.vicmap-database.tailscale.enable = true; } ];
+  operatorsFixture = evalFixture [
+    {
+      users.users.alice.isNormalUser = true;
+      users.users.bob.isNormalUser = true;
+      services.vicmap-database.operators = [ "alice" "alice" "bob" ];
+    }
+  ];
+  userOverrideFixture = evalFixture [
+    {
+      users.users.svc = { isSystemUser = true; group = "svcgroup"; };
+      users.groups.svcgroup = { };
+      services.vicmap-database.scheduler.user = "svc";
+    }
+  ];
+  outsideDropFixture = evalFixture [ { services.vicmap-database.dropDir = "/srv/vicmap-drop"; } ];
+  emptyCalendarFixture = evalFixture [ { services.vicmap-database.scheduler.onCalendar = ""; } ];
+
   configOf = fixture: fixture.services.vicmap-database.configFile;
   package = defaultFixture.services.vicmap-database.package;
 
@@ -253,6 +301,105 @@ in
         echo "expected 3 RestrictAddressFamilies lines, got $count" >&2; problems=1
       fi
       exit $problems
+    '';
+
+  # MOD-01 / MOD-02 / MOD-05 and D-203, D-222..D-225, D-228, D-234 pinned at
+  # evaluation level: values are read from fixtures, never built.
+  module-eval =
+    let
+      def = defaultFixture;
+      defUnit = unitOf def;
+      defTimer = timerOf def;
+      afterDef = defUnit.after;
+      winsDef = defUnit.wants;
+      none = list: forbidden: lib.concatMap (name: expect "unexpected ordering ${name}" (!(has list name))) forbidden;
+      defaultProblems =
+        expect "timer not wanted by timers.target" (has defTimer.wantedBy "timers.target")
+        ++ expect "OnCalendar is not the default" (defTimer.timerConfig.OnCalendar == "*-*-* 02:00:00")
+        ++ expect "Persistent is not true" (defTimer.timerConfig.Persistent == true)
+        ++ expect "RandomizedDelaySec is not 0" (defTimer.timerConfig.RandomizedDelaySec == "0")
+        ++ expect "service is wanted by something" (defUnit.wantedBy == [ ])
+        ++ expect "service has a startAt timer shortcut" (defUnit.startAt == [ ])
+        ++ expect "restartIfChanged is not false" (defUnit.restartIfChanged == false)
+        ++ expect "stopIfChanged is not false" (defUnit.stopIfChanged == false)
+        ++ expect "Type is not oneshot" (defUnit.serviceConfig.Type == "oneshot")
+        ++ expect "TimeoutStartSec is not 4h" (defUnit.serviceConfig.TimeoutStartSec == "4h")
+        ++ expect "TimeoutStopSec is not 5min" (defUnit.serviceConfig.TimeoutStopSec == "5min")
+        ++ expect "User is not vicmap-database" (defUnit.serviceConfig.User == "vicmap-database")
+        ++ expect "Group is not vicmap-database" (defUnit.serviceConfig.Group == "vicmap-database")
+        ++ expect "after lacks network-online.target" (has afterDef "network-online.target")
+        ++ expect "wants lacks network-online.target" (has winsDef "network-online.target")
+        ++ none afterDef [ "postgresql.target" "postgresql.service" "tailscaled.service" ]
+        ++ none winsDef [ "postgresql.target" "postgresql.service" "tailscaled.service" ]
+        ++ lib.concatMap
+          (key: expect "serviceConfig sets ${key}" (!(defUnit.serviceConfig ? ${key})))
+          [ "MemoryDenyWriteExecute" "SystemCallFilter" "DynamicUser" ]
+        ++ expect "RestrictAddressFamilies is not exactly the three families"
+          (defUnit.serviceConfig.RestrictAddressFamilies == [ "AF_UNIX" "AF_INET" "AF_INET6" ])
+        ++ expect "vicmap-database is not a system user" def.users.users.vicmap-database.isSystemUser
+        ++ expect "service group has members" (def.users.groups.vicmap-database.members == [ ])
+        ++ expect "state dir is not d 0750" ((tmpfilesOf def)."/var/lib/vicmap-database".d.mode == "0750")
+        ++ expect "drop dir is not d 2770" ((tmpfilesOf def)."/var/lib/vicmap-database/drop".d.mode == "2770")
+        ++ expect "config symlink does not point at configFile"
+          ((tmpfilesOf def)."/var/lib/vicmap-database/vicmap.toml"."L+".argument == toString (configOf def))
+        ++ expect "dropDir inside the state dir got ReadWritePaths" (!(defUnit.serviceConfig ? ReadWritePaths))
+        ++ expect "default fixture has failed assertions" (failedMessages def == [ ]);
+
+      pg = postgresFixture;
+      ts = tailscaleFixture;
+      ops = operatorsFixture;
+      override = userOverrideFixture;
+      outside = outsideDropFixture;
+    in
+    failIfAny "vicmap-module-eval" (
+      defaultProblems
+      ++ expect "persistent = false did not give Persistent false"
+        ((timerOf persistentFixture).timerConfig.Persistent == false)
+      ++ expect "custom OnCalendar did not arrive unchanged"
+        ((timerOf calendarFixture).timerConfig.OnCalendar == customCalendar)
+      ++ expect "scheduler.timeout 90min did not reach TimeoutStartSec"
+        ((unitOf timeoutFixture).serviceConfig.TimeoutStartSec == "90min")
+      ++ expect "postgres: postgresql.target missing from after" (has (unitOf pg).after "postgresql.target")
+      ++ expect "postgres: postgresql.target missing from wants" (has (unitOf pg).wants "postgresql.target")
+      ++ expect "postgres: postgresql.service is in after" (!(has (unitOf pg).after "postgresql.service"))
+      ++ expect "postgres: postgresql.service is in wants" (!(has (unitOf pg).wants "postgresql.service"))
+      ++ expect "tailscale: tailscaled.service missing from after" (has (unitOf ts).after "tailscaled.service")
+      ++ expect "tailscale: tailscaled.service missing from wants" (has (unitOf ts).wants "tailscaled.service")
+      ++ expect "operators: members are not [ alice bob ]"
+        (ops.users.groups.vicmap-database.members == [ "alice" "bob" ])
+      ++ expect "operators fixture has failed assertions" (failedMessages ops == [ ])
+      ++ expect "user override: User is not svc" ((unitOf override).serviceConfig.User == "svc")
+      ++ expect "user override: Group is not svcgroup" ((unitOf override).serviceConfig.Group == "svcgroup")
+      ++ expect "user override: module still declares vicmap-database"
+        (!(override.users.users ? vicmap-database))
+      ++ expect "outside drop: ReadWritePaths lacks it"
+        (has (unitOf outside).serviceConfig.ReadWritePaths "/srv/vicmap-drop")
+      ++ expect "outside drop: no d 2770 rule"
+        ((tmpfilesOf outside)."/srv/vicmap-drop".d.mode == "2770")
+      ++ expect "outside drop: operator_zips.drop_dir did not follow"
+        (outside.services.vicmap-database.settings.operator_zips.drop_dir == "/srv/vicmap-drop")
+      ++ expect "empty onCalendar evaluated instead of failing"
+        (!(builtins.tryEval (timerOf emptyCalendarFixture).timerConfig.OnCalendar).success)
+    );
+
+  # D-223: the schedule options are validated by systemd itself. Both derivations
+  # must build, and the negative controls prove the parser is not a no-op.
+  calendar = pkgs.runCommand "vicmap-calendar"
+    {
+      nativeBuildInputs = [ pkgs.systemd ];
+      TZ = "UTC";
+      DEFAULT_CHECK = defaultFixture.services.vicmap-database.scheduleCheck;
+      CUSTOM_CHECK = calendarFixture.services.vicmap-database.scheduleCheck;
+    }
+    ''
+      set -u
+      fail() { echo "calendar: $1" >&2; exit 1; }
+      grep -q "Normalized form: \*-\*-\* 02:00:00" "$DEFAULT_CHECK" || fail "default check output lacks the normalized form"
+      grep -q "Mon..Fri" "$CUSTOM_CHECK" || grep -q "Mon" "$CUSTOM_CHECK" || fail "custom check output lacks the weekdays"
+      if systemd-analyze calendar nonsense >/dev/null 2>&1; then fail "calendar nonsense exited zero"; fi
+      if systemd-analyze calendar "" >/dev/null 2>&1; then fail "calendar with an empty argument exited zero"; fi
+      if systemd-analyze timespan "four hours" >/dev/null 2>&1; then fail "timespan 'four hours' exited zero"; fi
+      touch $out
     '';
 }
 // import ./vm-test.nix { inherit pkgs lib self; }
