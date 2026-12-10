@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v0.3
 milestone_name: Scheduling
-current_phase: 12 — NixOS Module
+current_phase: 12
 current_phase_name: NixOS Module
 status: executing
-stopped_at: Phase 12 context gathered
-last_updated: "2026-12-08T07:14:22.978Z"
-last_activity: 2026-12-07
-last_activity_desc: Phase 11 complete, transitioned to Phase 12
-state_head: 9b8f9cb9f739a26b89465fca627714baec08d196
+stopped_at: Completed 12-01-PLAN.md
+last_updated: "2026-12-10T03:31:26.676Z"
+last_activity: 2026-12-10
+last_activity_desc: Phase 12 execution started
+state_head: 64bf508a6cddb2bf0777e165c94f2eacc0143f80
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 16
-  completed_plans: 10
+  completed_plans: 11
   percent: 20
 ---
 
@@ -30,7 +30,7 @@ See: .planning/PROJECT.md (updated 2026-12-07)
 ## Position
 
 **Milestone:** v0.3 Scheduling
-**Current phase:** 12 — NixOS Module
+**Current phase:** 12
 **Status:** Ready to execute
 
 ## Session Log
@@ -47,19 +47,19 @@ See: .planning/PROJECT.md (updated 2026-12-07)
 
 ## Current Position
 
-Phase: 12 (NixOS Module) — READY TO EXECUTE
-Plan: Not started
+Phase: 12 (NixOS Module) — EXECUTING
+Plan: 2 of 6
 Status: Ready to execute
-Last activity: 2026-12-07 — Phase 11 complete, transitioned to Phase 12
+Last activity: 2026-12-10 — Phase 12 execution started
 
 Progress: [██░░░░░░░░] 20%
 
 
 ## Session
 
-**Last session:** 2026-12-08T05:39:18.652Z
-**Stopped at:** Phase 12 context gathered
-**Resume file:** .planning/phases/12-nixos-module/12-CONTEXT.md
+**Last session:** 2026-12-10T03:31:26.600Z
+**Stopped at:** Completed 12-01-PLAN.md
+**Resume file:** None
 
 Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention now also covers `runs/` under RET-04 and D-216, so they become would_delete once 14 days old)
 
@@ -145,6 +145,7 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 | Phase 11 P08 | 9 min | 3 tasks | 10 files |
 | Phase 11 P09 | 15 min | 2 tasks | 5 files |
 | Phase 11 P10 | 10 min | 2 tasks | 3 files |
+| Phase 12 P01 | 6 min | 3 tasks | 14 files |
 
 ## Decisions
 
@@ -336,10 +337,13 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 - [Phase 11]: classify_step raises ValueError unless expected_closing keys equal _EXPECTED_CLOSING_FIELDS[step], checked before the terminated path
 - [Phase 11]: Step.closing sits beside Step.args so one STEPS row edit changes the request and its expectation together; _run_step computes it outside the try
 - [Phase 11]: 11-10: wrong-request flags are SHAPE_FLAGS and the oracle treats any of them as a closing contradiction (hard, step_output_unrecognised); echo-back mutant gives 110 classify disagreements
+- [Phase 12]: 12-01 D-230: the .batch.lock start-up stand-down writes neither last-run.json nor standing.json (write_state cleared on the _STOOD_DOWN verdict); both locks follow one rule
+- [Phase 12]: 12-01 D-232: report files (inventory/batch/completion.json) and standing.json are created 0640 via os.fchmod; last-run.json stays 0644, lock files and download temps stay 0600
+- [Phase 12]: 12-01 D-231: re-publish todo closed as evidence only (19 of 19 re-downloads had new fingerprint and sha256); batch_plan.py unchanged
 
 ### Pending Todos
 
-- [2026-12-07] [general] Investigate nightly batch re-publishing unchanged orders — [todo file](.planning/todos/pending/2026-12-07-investigate-nightly-batch-re-publishing-unchanged-orders.md)
+None.
 
 ### Blockers
 
@@ -350,7 +354,6 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 - [Phase 8] Review IN-06: the "kept drop file is a run failure" rule (`zip_drop_file_not_removed`, exit 1) lives only in ingest_zip.py's renderer; Phase 9's batch must apply it when it calls `process_drop_folder`, and give a re-saved-file case a hint that does not say "remove by hand".
 - [v0.3] Exchange RBAC for Applications on the new app registration needs an Exchange admin and 30 min to 2 h to propagate. Phase 12's first live run (Mail.Read) and Phase 13's acceptance test depend on it; start at kickoff
 - [Phase 11] Review WR-01 (re-review 2026-12-07, advisory): on `RunLockUnavailable` the cycle still reads and writes `last-run.json` without holding `.scheduled.lock`, and can advance `last_success`. Narrow trigger (non-EAGAIN flock errno while another cycle holds the lock); untested. Triage before Phase 13 relies on `last-run.json`
-- [Phase 11] `.batch.lock` start-up stand-down can still mask a prior failure in `last-run.json` (T-11-29 accepted, todo 2026-12-07-batch-lock-standdown-can-mask-a-prior-failure)
 - [v0.3] Failure-only email cannot detect a timer that never fired; `last_success` (RUN-03) is the hook for external monitoring. Accepted gap
 
 ## Accumulated Context
