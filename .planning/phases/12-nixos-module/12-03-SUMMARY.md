@@ -103,7 +103,7 @@ completed: 2026-12-10
 - Hardening lives only in `sandbox` (D-217); no `MemoryDenyWriteExecute`, `SystemCallFilter` or `DynamicUser` (SCHED-F2); `ReadWritePaths` is added only for a dropDir outside the state dir.
 - `unit-verify` runs `systemd-analyze verify` and `security --offline=true --threshold=35` on the rendered unit and pins the exact lines; the VM check still passes with the hardened unit.
 - `module-eval` pins every scheduling, ordering and state decision (D-203, D-222 to D-225, D-228, D-234) across 10 fixtures; `calendar` builds both schedule checks and runs three negative controls.
-- `module-assertions` drives 21 unsafe or safe configurations through `config.assertions`.
+- `module-assertions` drives 19 unsafe or safe configurations through `config.assertions`.
 
 ## Measured Results
 

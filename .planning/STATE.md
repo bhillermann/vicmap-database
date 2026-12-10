@@ -5,16 +5,16 @@ milestone_name: Scheduling
 current_phase: 12
 current_phase_name: NixOS Module
 status: executing
-stopped_at: Completed 12-02-PLAN.md
-last_updated: "2026-12-10T03:38:17.080Z"
+stopped_at: Completed 12-03-PLAN.md
+last_updated: "2026-12-10T03:47:38.964Z"
 last_activity: 2026-12-10
 last_activity_desc: Phase 12 execution started
-state_head: b62368381b5fb599be8b3994ec15eb1d892b27a5
+state_head: 21ce69a0219c0cd68d29020c21977ab7c3d27619
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 16
-  completed_plans: 12
+  completed_plans: 13
   percent: 20
 ---
 
@@ -48,7 +48,7 @@ See: .planning/PROJECT.md (updated 2026-12-07)
 ## Current Position
 
 Phase: 12 (NixOS Module) — EXECUTING
-Plan: 3 of 6
+Plan: 4 of 6
 Status: Ready to execute
 Last activity: 2026-12-10 — Phase 12 execution started
 
@@ -57,8 +57,8 @@ Progress: [██░░░░░░░░] 20%
 
 ## Session
 
-**Last session:** 2026-12-10T03:38:17.007Z
-**Stopped at:** Completed 12-02-PLAN.md
+**Last session:** 2026-12-10T03:47:38.883Z
+**Stopped at:** Completed 12-03-PLAN.md
 **Resume file:** None
 
 Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention now also covers `runs/` under RET-04 and D-216, so they become would_delete once 14 days old)
@@ -147,6 +147,7 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 | Phase 11 P10 | 10 min | 2 tasks | 3 files |
 | Phase 12 P01 | 6 min | 3 tasks | 14 files |
 | Phase 12 P02 | 6 min | 2 tasks | 4 files |
+| Phase 12 P03 | 8 min | 3 tasks | 2 files |
 
 ## Decisions
 
@@ -343,6 +344,8 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 - [Phase 12]: 12-01 D-231: re-publish todo closed as evidence only (19 of 19 re-downloads had new fingerprint and sha256); batch_plan.py unchanged
 - [Phase 12]: 12-02: the real loaders reject allowed_hosts without the allowed_url_prefixes host, so toml-loaders uses its own valid override fixture while settings-merge keeps the plan's
 - [Phase 12]: 12-02: the module's unit has wantedBy = [], no startAt and restartIfChanged/stopIfChanged = false; only the explicit timer starts it, and the VM asserts the X-RestartIfChanged/X-StopIfChanged markers
+- [Phase 12]: 12-03: unit-verify runs systemd-analyze in --user scope (build sandbox has no /run); scores 3.0 vs 2.8 in system scope, still within 3.5
+- [Phase 12]: 12-03: MOD-04 denylist walks all nested settings keys; messages name dotted key paths only; each dropDir rule is its own assertion
 
 ### Pending Todos
 

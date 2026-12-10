@@ -93,7 +93,7 @@ Plans:
   4. `nix flake check` passes offline (module evaluation, rendered TOML validated by the real config loaders, `systemd-analyze calendar`, planted-secret grep, `env -i` smoke run of a packaged CLI). A NixOS VM test boots the module, starts the timer and the unit, and proves the service user, the state layout and the hardening
   5. On the real server, the `vicmap-database` wrapper runs any CLI as the service user against the service's state directory and config, shares the run lock and leaves no root-owned files. A hand-started `systemctl start vicmap-database` completes with journal output and `last-run.json`, reading the inbox with the new scoped credential
 
-**Plans**: 2/6 plans executed
+**Plans**: 3/6 plans executed
 
 Plans:
 **Wave 1**
@@ -101,7 +101,7 @@ Plans:
 - [x] 12-02-PLAN.md — Tracer: `nixosModules.default` end to end in a VM (user, state, `L+` symlink, timer, one unit run to `last-run.json`), plus settings-merge and real-loader TOML checks (wave 1)
 
 **Wave 2** *(blocked on 12-02)*
-- [ ] 12-03-PLAN.md — Hardened shared sandbox, scheduling/ordering/state options, build-time calendar check, MOD-04 assertions, with unit-verify, module-eval, calendar and module-assertions checks (wave 2)
+- [x] 12-03-PLAN.md — Hardened shared sandbox, scheduling/ordering/state options, build-time calendar check, MOD-04 assertions, with unit-verify, module-eval, calendar and module-assertions checks (wave 2)
 
 **Wave 3** *(blocked on 12-03)*
 - [ ] 12-04-PLAN.md — Operator wrapper (RUN-05), opnix `LoadCredential` secret source (CRED-01), planted-secret scan, `env -i` smoke, `nix flake check` (wave 3)
@@ -165,7 +165,7 @@ Phases execute in numeric order: 11 → 12 → 13 → 14 → 15
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
 | 11. Packaged Scheduled Run | v0.3 | 10/10 | Complete    | 2026-12-07 |
-| 12. NixOS Module | v0.3 | 2/6 | In Progress | - |
+| 12. NixOS Module | v0.3 | 3/6 | In Progress | - |
 | 13. Scoped Credential and Failure Email | v0.3 | 0/TBD | Not started | - |
 | 14. Database Server Readiness | v0.3 | 0/TBD | Not started | - |
 | 15. Operator-Resolved Orders | v0.3 | 0/TBD | Not started | - |
