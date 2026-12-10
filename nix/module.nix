@@ -1,0 +1,220 @@
+# MOD-01 / MOD-02 / MOD-03: the vicmap-database NixOS module.
+#
+# One module renders `settings` into an immutable store TOML, links it into the
+# state directory, creates the static service user and state layout, arms a
+# timer and defines the oneshot unit that runs `vicmap-run-scheduled`.
+#
+# A function of { self } so the `package` default can name this flake's own
+# packages.default; flake.nix wraps it under a fixed key.
+{ self }:
+{ config, lib, pkgs, options, ... }:
+
+let
+  cfg = config.services.vicmap-database;
+
+  # One place for the state layout: tmpfiles, the unit and the loaders all
+  # agree on it (D-213: the config root is this directory, via the symlink).
+  stateDir = "/var/lib/vicmap-database";
+  configPath = "${stateDir}/vicmap.toml";
+
+  tomlFormat = pkgs.formats.toml { };
+
+  # Claude's discretion (12-CONTEXT): the module reads the repository's own
+  # vicmap.toml, so the module defaults and the dev config cannot drift apart.
+  repositoryDefaults = builtins.fromTOML (builtins.readFile ../vicmap.toml);
+in
+{
+  options.services.vicmap-database = {
+    enable = lib.mkEnableOption "the scheduled Vicmap-to-PostGIS refresh (vicmap-database)";
+
+    package = lib.mkOption {
+      type = lib.types.package;
+      default = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+      defaultText = lib.literalExpression "self.packages.\${pkgs.stdenv.hostPlatform.system}.default";
+      description = "The packaged vicmap-* commands (PKG-01) the unit runs.";
+    };
+
+    settings = lib.mkOption {
+      type = tomlFormat.type;
+      default = { };
+      example = lib.literalExpression ''{ scheduled.keep_superseded = 5; }'';
+      description = ''
+        Rendered to the [section] keys of vicmap.toml (D-211: the [scheduled]
+        keys are the option names). Every key of the repository's vicmap.toml is
+        a default, so overriding one key keeps all the others; a list you set
+        replaces that list whole. Never put a secret here (MOD-04): secrets
+        come from environmentFile at runtime.
+      '';
+    };
+
+    dropDir = lib.mkOption {
+      type = lib.types.str;
+      default = "${stateDir}/drop";
+      description = ''
+        The operator zip drop folder (D-221). Created by tmpfiles and rendered
+        into [operator_zips] drop_dir, so the scheduled batch ingests it with no
+        extra setting.
+      '';
+    };
+
+    scheduler = {
+      onCalendar = lib.mkOption {
+        type = lib.types.nonEmptyStr;
+        default = "*-*-* 02:00:00";
+        description = "systemd OnCalendar expression, in the server's local time (D-223).";
+      };
+
+      persistent = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Run a missed elapse after downtime (D-225).";
+      };
+
+      timeout = lib.mkOption {
+        type = lib.types.nonEmptyStr;
+        default = "4h";
+        description = ''
+          TimeoutStartSec of the unit (D-224): about 4 times the measured
+          55m41s first packaged cycle. It bounds the whole cycle (D-203).
+        '';
+      };
+
+      user = lib.mkOption {
+        type = lib.types.str;
+        default = "vicmap-database";
+        description = "The static service user. Never DynamicUser: the state directory persists.";
+      };
+
+      group = lib.mkOption {
+        type = lib.types.str;
+        default = "vicmap-database";
+        description = "The service group.";
+      };
+    };
+
+    environmentFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/run/keys/vicmap-database.env";
+      description = ''
+        An absolute runtime path of NAME=value lines for the five secret names,
+        read by systemd (PID 1) at start. It is never a store path and never
+        read at evaluation time, so no secret reaches the store (CRED-01).
+      '';
+    };
+
+    configFile = lib.mkOption {
+      type = lib.types.package;
+      internal = true;
+      readOnly = true;
+      description = "The rendered vicmap.toml in the store (MOD-03).";
+    };
+
+    sandbox = lib.mkOption {
+      type = lib.types.attrs;
+      internal = true;
+      readOnly = true;
+      description = ''
+        The systemd properties a hand run must share with the unit (D-217): one
+        definition, so the unit and the operator wrapper cannot drift apart.
+        Excludes Type, ExecStart and TimeoutStartSec: a hand run is not capped.
+      '';
+    };
+  };
+
+  config = lib.mkIf cfg.enable {
+    # D-211 / D-221: repository defaults as leaf-level mkDefault, so one
+    # overridden key keeps every other; drop_dir follows dropDir.
+    services.vicmap-database.settings = lib.mkMerge [
+      (lib.mapAttrsRecursive (_: lib.mkDefault) repositoryDefaults)
+      { operator_zips.drop_dir = lib.mkDefault cfg.dropDir; }
+    ];
+
+    # MOD-03: the TOML stays an immutable store file; the unit reads it through
+    # the tmpfiles L+ symlink below.
+    services.vicmap-database.configFile = tomlFormat.generate "vicmap.toml" cfg.settings;
+
+    # D-217: the properties the unit and (later) the operator wrapper share.
+    services.vicmap-database.sandbox =
+      {
+        User = cfg.scheduler.user;
+        Group = cfg.scheduler.group;
+        # Group-readable on purpose (D-222); the state dir itself is 0750.
+        UMask = "0027";
+        StateDirectory = "vicmap-database";
+        StateDirectoryMode = "0750";
+        # Absolute: systemd-run -p rejects %S here (12-RESEARCH Pattern 1).
+        WorkingDirectory = stateDir;
+        Environment = [ "PYTHONUNBUFFERED=1" ];
+      }
+      # No leading dash: a missing file fails the unit loudly rather than
+      # running without secrets (preflight is only the backstop).
+      // lib.optionalAttrs (cfg.environmentFile != null) {
+        EnvironmentFile = cfg.environmentFile;
+      };
+
+    # Static user, never DynamicUser (the state outlives each run). Only when
+    # the operator kept the default name; a custom user is the host's to declare.
+    users.users = lib.mkIf (cfg.scheduler.user == "vicmap-database") {
+      vicmap-database = {
+        isSystemUser = true;
+        group = cfg.scheduler.group;
+        home = stateDir;
+      };
+    };
+    users.groups.${cfg.scheduler.group} = { };
+
+    systemd.tmpfiles.settings."10-vicmap-database" = {
+      # Explicit parent: otherwise tmpfiles would create it root:root 0755 at
+      # boot and it would stay world-readable until the first start
+      # (12-RESEARCH Pitfall 4; threat T-12-07).
+      "${stateDir}".d = {
+        mode = "0750";
+        user = cfg.scheduler.user;
+        group = cfg.scheduler.group;
+      };
+      # D-221: setgid so a dropped zip lands in the service group.
+      "${cfg.dropDir}".d = {
+        mode = "2770";
+        user = cfg.scheduler.user;
+        group = cfg.scheduler.group;
+      };
+      # MOD-03: the config root is this symlink's directory, not the store
+      # target's (D-213); L+ re-points it at every boot and switch.
+      "${configPath}"."L+".argument = "${cfg.configFile}";
+    };
+
+    systemd.services.vicmap-database = {
+      description = "Vicmap to PostGIS scheduled refresh";
+      # T-12-06: never wantedBy anything. A boot or a rebuild must not start a
+      # full batch; only the explicit timer below does.
+      wantedBy = [ ];
+      after = [ "network-online.target" ];
+      wants = [ "network-online.target" ];
+      # T-12-06: a rebuild must not stop or restart a running cycle. NixOS emits
+      # X-RestartIfChanged=false and X-StopIfChanged=false; the flipped L+
+      # symlink is read by steps that start after the switch.
+      restartIfChanged = false;
+      stopIfChanged = false;
+      serviceConfig = cfg.sandbox // {
+        Type = "oneshot";
+        # The symlink path, never the store target (D-213, D-219).
+        ExecStart = "${cfg.package}/bin/vicmap-run-scheduled --config ${configPath}";
+        # Type=oneshot has no start timeout by default, so set it (D-224).
+        TimeoutStartSec = cfg.scheduler.timeout;
+        SyslogIdentifier = "vicmap-database";
+      };
+    };
+
+    # An explicit timer, not startAt: D-225 makes it active as soon as the
+    # module is enabled.
+    systemd.timers.vicmap-database = {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnCalendar = cfg.scheduler.onCalendar;
+        Persistent = cfg.scheduler.persistent;
+        Unit = "vicmap-database.service";
+      };
+    };
+  };
+}

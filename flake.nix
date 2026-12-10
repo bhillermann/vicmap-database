@@ -7,9 +7,17 @@
     opnix.url = "github:brizzbuzz/opnix";
   };
 
-  outputs = inputs@{ flake-parts, opnix, ... }:
+  outputs = inputs@{ self, flake-parts, opnix, ... }:
     flake-parts.lib.mkFlake { inherit inputs; } {
       systems = [ "x86_64-linux" "aarch64-linux" "aarch64-darwin" "x86_64-darwin" ];
+
+      # MOD-01: the NixOS module. A fixed key means a host that imports it twice
+      # gets it once. nix/module.nix is a function of { self } so its `package`
+      # default can name this flake's own packages.default (PKG-03).
+      flake.nixosModules.default = {
+        key = "vicmap-database#nixosModules.default";
+        imports = [ (import ./nix/module.nix { inherit self; }) ];
+      };
 
       perSystem = { pkgs, lib, ... }:
 
@@ -155,6 +163,11 @@
         ];
 
         in {
+
+        # PKG-03: offline checks and the NixOS VM test. Linux only: the two darwin
+        # systems have no NixOS to evaluate, so they evaluate to no checks at all.
+        checks = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux
+          (import ./nix/checks.nix { inherit pkgs lib self inputs; });
 
         packages.default = pkgs.stdenvNoCC.mkDerivation {
           pname = "vicmap-database";
