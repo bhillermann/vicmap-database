@@ -107,6 +107,13 @@ let
   outsideDropFixture = evalFixture [ { services.vicmap-database.dropDir = "/srv/vicmap-drop"; } ];
   emptyCalendarFixture = evalFixture [ { services.vicmap-database.scheduler.onCalendar = ""; } ];
 
+  # MOD-04 fixtures. A planted value must never surface in a message.
+  marker = "PLANTED-VALUE-MARKER";
+  withSettings = settings: evalFixture [ { services.vicmap-database.settings = settings; } ];
+  withEnvFile = path: evalFixture [ { services.vicmap-database.environmentFile = lib.mkForce path; } ];
+  withDropDir = path: evalFixture [ { services.vicmap-database.dropDir = path; } ];
+  doubleImportFixture = evalFixture [ self.nixosModules.default ];
+
   configOf = fixture: fixture.services.vicmap-database.configFile;
   package = defaultFixture.services.vicmap-database.package;
 
@@ -380,6 +387,55 @@ in
         (outside.services.vicmap-database.settings.operator_zips.drop_dir == "/srv/vicmap-drop")
       ++ expect "empty onCalendar evaluated instead of failing"
         (!(builtins.tryEval (timerOf emptyCalendarFixture).timerConfig.OnCalendar).success)
+    );
+
+  # MOD-04 / D-221: each unsafe configuration fails evaluation with a message
+  # that names the key; every safe one, and a double import, evaluates clean.
+  module-assertions =
+    let
+      anyFailed = fixture: builtins.filter (a: a.assertion == false) fixture.assertions;
+      accepted = label: fixture:
+        expect "${label}: expected no failed assertion, got ${toString (map (a: a.message) (anyFailed fixture))}"
+          (anyFailed fixture == [ ]);
+      refused = label: needle: fixture:
+        let messages = failedMessages fixture; in
+        expect "${label}: no failed assertion mentions ${needle}"
+          (builtins.any (m: lib.hasInfix needle m) messages);
+      planted = label: needle: settings:
+        let
+          fixture = withSettings settings;
+        in
+        refused label needle fixture
+        ++ expect "${label}: a message carries the planted value"
+          (!(builtins.any (m: lib.hasInfix marker m) (failedMessages fixture)));
+      refusedDrop = value: refused "dropDir ${value}" "dropDir" (withDropDir value);
+      refusedEnv = label: value: refused "environmentFile ${label}" "environmentFile" (withEnvFile value);
+    in
+    failIfAny "vicmap-module-assertions" (
+      accepted "default fixture" defaultFixture
+      ++ accepted "dropDir /srv/vicmap-drop" (withDropDir "/srv/vicmap-drop")
+      ++ expect "double import does not evaluate"
+        (builtins.tryEval (builtins.deepSeq (anyFailed doubleImportFixture) true)).success
+      ++ accepted "double import" doubleImportFixture
+      ++ planted "database.password" "database.password" { database.password = marker; }
+      ++ planted "mailbox.client_secret" "mailbox.client_secret" { mailbox.client_secret = marker; }
+      ++ planted "tenant_id" "tenant_id" { tenant_id = marker; }
+      ++ planted "mailbox.apiKey" "mailbox.apiKey" { mailbox.apiKey = marker; }
+      ++ refusedEnv "store path" "${pkgs.writeText "e" "x"}"
+      ++ refusedEnv "relative" "relative/env"
+      ++ refusedEnv "dash prefix" "-/run/keys/x"
+      ++ lib.concatMap refusedDrop [
+        "drop"
+        "/var/lib/vicmap-database"
+        "/var/lib"
+        "/var/lib/vicmap-database/artifacts/drop"
+        "/var/lib/vicmap-database/runs"
+        "/srv/a/../b"
+        "/srv/x/"
+        "/home/alice/drop"
+      ]
+      ++ refused "operator_zips.drop_dir mismatch" "operator_zips.drop_dir"
+        (withSettings { operator_zips.drop_dir = "/elsewhere"; })
     );
 
   # D-223: the schedule options are validated by systemd itself. Both derivations

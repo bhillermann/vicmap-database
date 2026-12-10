@@ -23,6 +23,41 @@ let
   # vicmap.toml, so the module defaults and the dev config cannot drift apart.
   repositoryDefaults = builtins.fromTOML (builtins.readFile ../vicmap.toml);
 
+  # MOD-04: the key-name denylist. 12-RESEARCH measured 0 hits on all 54 real
+  # keys of vicmap.toml and hits on the planted ones. builtins.match is anchored
+  # POSIX ERE with no (?i): lowercase the name and wrap the pattern in .*( ).*.
+  secretKeyPattern =
+    ".*(pass(word|wd)?|secret|token|credential|api[_-]?key|private[_-]?key|auth[_-]?id|client[_-]?id|tenant).*";
+  isSecretKey = name: builtins.match secretKeyPattern (lib.toLower name) != null;
+
+  # Dotted paths of every secret-looking attribute name at any depth, walking
+  # through attrsets and lists. Names only, never a value.
+  secretKeyPaths = path: value:
+    if builtins.isAttrs value then
+      lib.concatLists (lib.mapAttrsToList
+        (name: inner:
+          let here = path ++ [ name ]; in
+          lib.optional (isSecretKey name) (lib.concatStringsSep "." here)
+          ++ secretKeyPaths here inner)
+        value)
+    else if builtins.isList value then
+      lib.concatMap (secretKeyPaths path) value
+    else
+      [ ];
+  secretPaths = secretKeyPaths [ ] cfg.settings;
+
+  # D-221 within D-135/D-152: path algebra on strings, mirroring the runtime
+  # validator in vicmap_acquire/config.py.
+  within = outer: inner: inner == outer || lib.hasPrefix "${outer}/" inner;
+  dropParts = lib.splitString "/" cfg.dropDir;
+  dropIsAbsolute = lib.hasPrefix "/" cfg.dropDir;
+  dropIsClean =
+    dropIsAbsolute
+    && builtins.all (part: part != "" && part != "." && part != "..") (builtins.tail dropParts);
+  pipelineDirs = map (name: "${stateDir}/${name}") [ "artifacts" "runs" "reports" ];
+  hiddenFromService = [ "/home" "/root" "/run/user" ];
+  envFile = cfg.environmentFile;
+
   ordering =
     [ "network-online.target" ]
     ++ lib.optional config.services.postgresql.enable "postgresql.target"
@@ -177,6 +212,66 @@ in
     services.vicmap-database.settings = lib.mkMerge [
       (lib.mapAttrsRecursive (_: lib.mkDefault) repositoryDefaults)
       { operator_zips.drop_dir = lib.mkDefault cfg.dropDir; }
+    ];
+
+    # MOD-04 / D-221: evaluation refuses secret-bearing configuration. Messages
+    # name keys, never values.
+    assertions = [
+      {
+        assertion = secretPaths == [ ];
+        message =
+          "services.vicmap-database: settings has secret-looking keys: "
+          + lib.concatStringsSep ", " secretPaths
+          + ". Secrets never go in settings (the store is world-readable); "
+          + "supply them through environmentFile or opnix.";
+      }
+      {
+        assertion =
+          envFile == null
+          || (lib.hasPrefix "/" envFile
+            && !(builtins.hasContext envFile)
+            && !(lib.hasPrefix "${builtins.storeDir}/" envFile));
+        message =
+          "services.vicmap-database: environmentFile must be an absolute runtime "
+          + "path that is not in the Nix store (a leading dash or a relative path "
+          + "is refused too), so no credential reaches the store or argv.";
+      }
+      {
+        assertion = dropIsClean;
+        message =
+          "services.vicmap-database: dropDir must be an absolute path with no "
+          + "empty, . or .. component (a trailing slash is refused too).";
+      }
+      {
+        assertion = !(dropIsClean && (cfg.dropDir == stateDir || within cfg.dropDir stateDir));
+        message =
+          "services.vicmap-database: dropDir must not be, or contain, the state "
+          + "directory ${stateDir}.";
+      }
+      {
+        assertion =
+          !(dropIsClean
+            && builtins.any (dir: within dir cfg.dropDir || within cfg.dropDir dir) pipelineDirs);
+        message =
+          "services.vicmap-database: dropDir must not equal, sit inside or contain "
+          + "artifacts/, runs/ or reports/ under ${stateDir}: files are deleted "
+          + "from it after ingest (D-135/D-152).";
+      }
+      {
+        assertion =
+          !(dropIsClean
+            && builtins.any (dir: within dir cfg.dropDir) hiddenFromService);
+        message =
+          "services.vicmap-database: dropDir must not be under /home, /root or "
+          + "/run/user: ProtectHome=true hides them from the unit.";
+      }
+      {
+        assertion = (cfg.settings.operator_zips.drop_dir or cfg.dropDir) == cfg.dropDir;
+        message =
+          "services.vicmap-database: settings.operator_zips.drop_dir must equal "
+          + "dropDir (tmpfiles, ReadWritePaths and the rendered TOML must agree); "
+          + "set dropDir, not settings.operator_zips.drop_dir.";
+      }
     ];
 
     # MOD-03: the TOML stays an immutable store file; the unit reads it through
