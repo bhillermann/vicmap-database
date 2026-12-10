@@ -199,7 +199,7 @@
             runHook postInstall
           '';
 
-          passthru = { inherit pythonEnv projDataDir; };
+          passthru = { inherit pythonEnv projDataDir clis; };
           meta.mainProgram = "vicmap-run-scheduled";
         };
 

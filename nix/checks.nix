@@ -212,6 +212,201 @@ let
     scheduled.preflight(config_path, environ)
     print(config.load_config(config_path).output_dir)
   '';
+
+  # RUN-05: the operator wrapper, rebuilt around a recording systemd-run. The stub
+  # writes its argv NUL-separated to $STUB_LOG and exits with ${STUB_EXIT:-0}.
+  recordingStub = pkgs.writeShellScript "recording-systemd-run" ''
+    printf '%s\0' "$@" > "$STUB_LOG"
+    exit "''${STUB_EXIT:-0}"
+  '';
+  wrapperOf = fixture: extra:
+    import ./operator-wrapper.nix (fixture.services.vicmap-database.wrapperArgs // extra);
+  checkWrapperOf = fixture:
+    wrapperOf fixture { systemdRun = "${recordingStub}"; requireRoot = false; };
+  shippedWrapperOf = fixture: wrapperOf fixture { };
+
+  # What the parity check needs to know about one fixture. Everything here is
+  # data rendered by the module; the Python oracle compares it with the unit.
+  wrapperFixtureOf = label: mustInclude: fixture: {
+    inherit label mustInclude;
+    wrapper = "${checkWrapperOf fixture}/bin/vicmap-database";
+    unit = "${unitDirOf fixture}/vicmap-database.service";
+    sandboxKeys = builtins.attrNames fixture.services.vicmap-database.sandbox;
+    package = "${fixture.services.vicmap-database.package}";
+    clis = fixture.services.vicmap-database.package.passthru.clis;
+    configPath = fixture.services.vicmap-database.wrapperArgs.configPath;
+    launcher = fixture.services.vicmap-database.wrapperArgs.launcher;
+  };
+  wrapperFixtures = [
+    (wrapperFixtureOf "environmentFile" [ "User" "UMask" "ProtectSystem" "EnvironmentFile" ] defaultFixture)
+  ];
+
+  # The oracle for the wrapper: it drives the real script with the stub standing
+  # in for systemd-run and reads the unit file as plain text.
+  operatorWrapperScript = pkgs.writeText "operator-wrapper.py" ''
+    import collections
+    import json
+    import os
+    import subprocess
+    import sys
+    import tempfile
+
+    config = json.load(open(sys.argv[1]))
+    shipped = sys.argv[2]
+    problems = []
+    log_dir = tempfile.mkdtemp()
+    counter = [0]
+
+
+    def run(wrapper, args, stub_exit=None):
+        counter[0] += 1
+        log = os.path.join(log_dir, "argv-%d" % counter[0])
+        env = {"PATH": os.environ["PATH"], "STUB_LOG": log}
+        if stub_exit is not None:
+            env["STUB_EXIT"] = str(stub_exit)
+        done = subprocess.run(
+            [wrapper] + args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            text=True,
+        )
+        argv = None
+        if os.path.exists(log):
+            argv = open(log).read().split("\0")[:-1]
+        return done.returncode, argv, done.stderr
+
+
+    def problem(text):
+        problems.append(text)
+
+
+    def called(argv):
+        return "called" if argv is not None else "not called"
+
+
+    prefixes = ["--c", "--co", "--con", "--conf", "--confi", "--config"]
+    refused_forms = []
+    for prefix in prefixes:
+        refused_forms.append([prefix])
+        refused_forms.append([prefix, "/x"])
+        refused_forms.append([prefix + "=/x"])
+
+    for fixture in config["fixtures"]:
+        label = fixture["label"]
+        wrapper = fixture["wrapper"]
+        launcher = fixture["launcher"]
+        subcommands = [name.replace("_", "-") for name in fixture["clis"]] + ["python"]
+        if len(fixture["clis"]) != 12:
+            problem("%s: expected 12 packaged CLIs, got %d" % (label, len(fixture["clis"])))
+
+        # Dispatch: every CLI and python, by its hyphenated name.
+        for sub in subcommands:
+            code, argv, err = run(wrapper, [sub, "--flag", "value"])
+            if code != 0 or argv is None:
+                problem("%s: %s: exit %s, stderr %r" % (label, sub, code, err))
+                continue
+            for needed in ["--wait", "--collect", "--quiet", "--pipe"]:
+                if needed not in argv:
+                    problem("%s: %s: argv lacks %s" % (label, sub, needed))
+            if "--pty" in argv:
+                problem("%s: %s: --pty without a terminal" % (label, sub))
+            if "--" not in argv:
+                problem("%s: %s: no -- separator" % (label, sub))
+                continue
+            after = argv[argv.index("--") + 1:]
+            binary = "%s/bin/vicmap-%s" % (fixture["package"], sub)
+            expected = launcher + [binary]
+            if sub != "python":
+                expected += ["--config", fixture["configPath"]]
+            expected += ["--flag", "value"]
+            if after != expected:
+                problem("%s: %s: command is %r, expected %r" % (label, sub, after, expected))
+
+        # Refusals: before systemd-run is ever called.
+        for sub in ["run-baseline", "python"]:
+            for form in refused_forms:
+                placed = {
+                    "start": form + ["--flag", "v"],
+                    "middle": ["--flag", "v"] + form + ["--other"],
+                    "after --": ["--"] + form,
+                }
+                for where, args in placed.items():
+                    code, argv, err = run(wrapper, [sub] + args)
+                    if code != 2 or argv is not None:
+                        problem(
+                            "%s: %s %s %r: exit %s, stub %s"
+                            % (label, sub, where, form, code, called(argv))
+                        )
+        for sub in ["vicmap-run-baseline", "run_baseline", "nonesuch", ""]:
+            code, argv, err = run(wrapper, [sub, "--flag", "v"])
+            if code != 2 or argv is not None:
+                problem("%s: subcommand %r: exit %s, stub %s" % (label, sub, code, called(argv)))
+        code, argv, err = run(wrapper, [])
+        if code != 2 or argv is not None:
+            problem("%s: no arguments: exit %s, stub %s" % (label, code, called(argv)))
+
+        # A text that merely contains --config passes through untouched.
+        code, argv, err = run(wrapper, ["python", "-c", "print('--config')"])
+        if code != 0 or argv is None or argv[-2:] != ["-c", "print('--config')"]:
+            problem("%s: python -c print('--config'): exit %s argv tail %r" % (label, code, argv and argv[-2:]))
+
+        # The service's exit status is the wrapper's.
+        code, argv, err = run(wrapper, ["show-audit"], stub_exit=7)
+        if code != 7:
+            problem("%s: STUB_EXIT=7 gave exit %s" % (label, code))
+
+        # Parity (D-217): every sandbox key, key for key and value for value.
+        unit_lines = collections.Counter()
+        for line in open(fixture["unit"]).read().splitlines():
+            key, sep, _ = line.partition("=")
+            if not sep or key not in fixture["sandboxKeys"]:
+                continue
+            # NixOS adds its own quoted Environment="NAME=value" lines (PATH,
+            # LOCALE_ARCHIVE, TZDIR) from the `environment` option; the sandbox
+            # writes its entries unquoted.
+            if key == "Environment" and line.startswith('Environment="'):
+                continue
+            unit_lines[line] += 1
+        code, argv, err = run(wrapper, ["show-audit"])
+        run_props = collections.Counter()
+        if argv is not None and "--" in argv:
+            head = argv[: argv.index("--")]
+            for index, item in enumerate(head):
+                if item == "-p":
+                    run_props[head[index + 1]] += 1
+        if unit_lines != run_props:
+            problem(
+                "%s: parity: only in unit %r, only in wrapper %r"
+                % (label, sorted((unit_lines - run_props).elements()), sorted((run_props - unit_lines).elements()))
+            )
+        for key in fixture["mustInclude"]:
+            if key not in fixture["sandboxKeys"]:
+                problem("%s: sandbox has no %s (vacuous parity)" % (label, key))
+            if not any(line.startswith(key + "=") for line in unit_lines.elements()):
+                problem("%s: no %s= line compared" % (label, key))
+        for banned in ["TimeoutStartSec", "TimeoutStopSec", "Type", "ExecStart", "SyslogIdentifier"]:
+            if any(line.startswith(banned + "=") for line in run_props.elements()):
+                problem("%s: the wrapper passes -p %s" % (label, banned))
+
+    # The shipped variant refuses a non-root caller before anything starts.
+    if os.getuid() == 0:
+        print("shipped wrapper root refusal: skipped, the build user is root")
+    else:
+        done = subprocess.run(
+            [shipped, "show-audit"], stdin=subprocess.DEVNULL, capture_output=True, text=True
+        )
+        if done.returncode != 2 or "sudo" not in done.stderr:
+            problem("shipped wrapper as uid %d: exit %s, stderr %r" % (os.getuid(), done.returncode, done.stderr))
+        else:
+            print("shipped wrapper refused uid %d with exit 2 and a sudo message" % os.getuid())
+
+    if problems:
+        sys.stderr.write("operator-wrapper: problems found:\n  " + "\n  ".join(problems) + "\n")
+        sys.exit(1)
+    print("operator-wrapper: %d fixtures ok" % len(config["fixtures"]))
+  '';
 in
 {
   settings-merge = pkgs.runCommand "vicmap-settings-merge"
@@ -253,6 +448,17 @@ in
       check default ${configOf defaultFixture}
       check override ${configOf loaderOverrideFixture}
       touch $out
+    '';
+
+  # RUN-05 / D-217..D-220, D-235: the wrapper's dispatch, refusals, exit status and
+  # sandbox parity, driven against a recording systemd-run.
+  operator-wrapper = pkgs.runCommand "vicmap-operator-wrapper"
+    { nativeBuildInputs = [ pkgs.python3 ]; }
+    ''
+      python3 ${operatorWrapperScript} \
+        ${pkgs.writeText "wrapper-fixtures.json" (builtins.toJSON { fixtures = wrapperFixtures; })} \
+        ${shippedWrapperOf defaultFixture}/bin/vicmap-database > $out
+      cat $out
     '';
 
   # MOD-05 / T-12-08: the rendered unit file is parsed and scored by systemd

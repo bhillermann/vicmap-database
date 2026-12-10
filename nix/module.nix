@@ -58,6 +58,23 @@ let
   hiddenFromService = [ "/home" "/root" "/run/user" ];
   envFile = cfg.environmentFile;
 
+  # D-217: render the shared sandbox attrset into systemd-run arguments with
+  # the value rules NixOS uses for unit files (nixos/lib/systemd-lib.nix
+  # toOption): true/false for booleans, toString otherwise, one KEY=element per
+  # list element, null skipped. So each -p value is the text of its unit line.
+  toRunArgs = attrs:
+    lib.concatLists (lib.mapAttrsToList
+      (key: value:
+        let
+          render = x:
+            if x == true then "true"
+            else if x == false then "false"
+            else toString x;
+        in
+        if value == null then [ ]
+        else lib.concatMap (x: [ "-p" "${key}=${render x}" ]) (if builtins.isList value then value else [ value ]))
+      attrs);
+
   ordering =
     [ "network-online.target" ]
     ++ lib.optional config.services.postgresql.enable "postgresql.target"
@@ -194,6 +211,16 @@ in
       description = "The rendered vicmap.toml in the store (MOD-03).";
     };
 
+    wrapperArgs = lib.mkOption {
+      type = lib.types.raw;
+      internal = true;
+      readOnly = true;
+      description = ''
+        The argument set of nix/operator-wrapper.nix (RUN-05). Exposed so the
+        checks can rebuild the wrapper around a recording systemd-run.
+      '';
+    };
+
     sandbox = lib.mkOption {
       type = lib.types.attrs;
       internal = true;
@@ -266,6 +293,12 @@ in
           + "/run/user: ProtectHome=true hides them from the unit.";
       }
       {
+        assertion = cfg.package ? passthru.clis;
+        message =
+          "services.vicmap-database: package must provide passthru.clis (the list "
+          + "of CLI names the vicmap-database wrapper dispatches, D-220).";
+      }
+      {
         assertion = (cfg.settings.operator_zips.drop_dir or cfg.dropDir) == cfg.dropDir;
         message =
           "services.vicmap-database: settings.operator_zips.drop_dir must equal "
@@ -336,6 +369,17 @@ in
       // lib.optionalAttrs (cfg.environmentFile != null) {
         EnvironmentFile = cfg.environmentFile;
       };
+
+    # RUN-05 / D-217: the wrapper renders the sandbox above as -p arguments.
+    # The CLI list is the package's own `clis` binding (D-220).
+    services.vicmap-database.wrapperArgs = {
+      inherit pkgs lib configPath;
+      package = cfg.package;
+      clis = cfg.package.passthru.clis or [ ];
+      runArgs = toRunArgs cfg.sandbox;
+      launcher = [ ];
+    };
+    environment.systemPackages = [ (import ./operator-wrapper.nix cfg.wrapperArgs) ];
 
     # Static user, never DynamicUser (the state outlives each run). Only when
     # the operator kept the default name; a custom user is the host's to declare.
