@@ -88,13 +88,25 @@ in
         };
       };
 
+      # D-217: the identity probe through the unit's own sandbox; the same probe
+      # runs through the vicmap-database wrapper and the two must agree.
+      systemd.services.vicmap-identity-probe = probeUnit {
+        inherit config;
+        description = "vicmap-database identity probe (unmodified sandbox)";
+        mode = "identity";
+        out = "/var/lib/vicmap-database/probe-identity-unit.json";
+      };
+
       virtualisation.memorySize = 3072;
     };
 
-    testScript = ''
+    testScript = { nodes, ... }: ''
       import json
+      import shlex
 
       state = "/var/lib/vicmap-database"
+      probe = "${probeScript}"
+      package = "${nodes.machine.services.vicmap-database.package}"
 
       machine.wait_for_unit("multi-user.target")
       machine.wait_for_unit("postgresql.target")
@@ -246,6 +258,142 @@ in
       machine.succeed("systemd-tmpfiles --create")
       after = layout_snapshot()
       assert before == after, (before, after)
+
+      # D-217: the wrapper's transient unit has the unit's security context. The
+      # same identity probe runs through both; every field except the secret
+      # environment entries must be equal (research A2 and Pitfall 5).
+      machine.succeed("systemctl start vicmap-identity-probe.service")
+      machine.succeed(
+          f"vicmap-database python {probe} --mode identity --out {state}/probe-identity-wrapper.json"
+      )
+      by_unit = json.loads(machine.succeed(f"cat {state}/probe-identity-unit.json"))
+      by_wrapper = json.loads(machine.succeed(f"cat {state}/probe-identity-wrapper.json"))
+      print("identity (unit):", json.dumps(by_unit, sort_keys=True))
+      print("identity (wrapper):", json.dumps(by_wrapper, sort_keys=True))
+      unit_secrets = by_unit.pop("secret_env_sha256")
+      wrapper_secrets = by_wrapper.pop("secret_env_sha256")
+      assert by_unit == by_wrapper, (by_unit, by_wrapper)
+      # Same secret source, same five values (a hash, never the value).
+      assert unit_secrets == wrapper_secrets, (unit_secrets, wrapper_secrets)
+      assert all(unit_secrets.values()), unit_secrets
+      service_uid = int(machine.succeed("id -u vicmap-database"))
+      service_gid = int(machine.succeed("id -g vicmap-database"))
+      assert by_unit["uid"] == service_uid and by_unit["gid"] == service_gid, by_unit
+      assert by_unit["umask"] == "0027", by_unit
+      assert by_unit["NoNewPrivs"] == "1", by_unit
+      assert set(by_unit[name] for name in ("CapBnd", "CapEff", "CapPrm")) == {"0" * 16}, by_unit
+      assert by_unit["Seccomp"] == "2", by_unit
+      assert by_unit["etc_writable"] is False and by_unit["etc_mounted_read_only"] is True, by_unit
+      assert by_unit["state_dir_writable"] is True, by_unit
+      assert by_unit["home_listable"] is False, by_unit
+      assert by_unit["cwd"] == state, by_unit
+
+      # D-220 / D-235: exit status passes through; the python subcommand and the
+      # CLIs behave; prune-artifacts defaults to list mode.
+      status, _ = machine.execute("vicmap-database python -c 'raise SystemExit(7)'")
+      assert status == 7, status
+      assert "--config" in machine.succeed("vicmap-database run-scheduled --help")
+      pruned = machine.succeed("vicmap-database prune-artifacts 2>&1")
+      retention = [
+          json.loads(line)
+          for line in pruned.splitlines()
+          if line.startswith("{") and '"artifact_retention_finished"' in line
+      ]
+      assert len(retention) == 1 and retention[0]["mode"] == "list", pruned
+
+      # D-218 / D-219: refusals start nothing. The wrapper names its transient
+      # unit after the subcommand, so count the journal lines that carry it.
+      def started(text):
+          return int(machine.succeed(
+              f"journalctl --no-pager -o cat | grep -cF {shlex.quote(text)} || true"
+          ))
+
+      before = started("vicmap-database show-audit")
+      status, _ = machine.execute("vicmap-database show-audit --conf /etc/passwd")
+      assert status == 2, status
+      assert started("vicmap-database show-audit") == before
+      status, _ = machine.execute("su alice -c 'vicmap-database show-audit'")
+      assert status == 2, status
+      assert started("vicmap-database show-audit") == before
+
+      # Files made by a hand run belong to the service user, never root.
+      machine.succeed(
+          "vicmap-database python -c \"open('/var/lib/vicmap-database/handrun-probe', 'w').close()\""
+      )
+      owner = machine.succeed(f"stat -c %U:%G {state}/handrun-probe").strip()
+      assert owner == "vicmap-database:vicmap-database", owner
+
+      # D-222: the scheduled ingest reads and deletes a zip an operator dropped
+      # with her default umask, as the service user, inside the sandbox.
+      machine.succeed(f"su alice -c 'touch {state}/drop/Order_ABC123.zip'")
+      machine.succeed(
+          "vicmap-database python -c \"import os; p = '/var/lib/vicmap-database/drop/Order_ABC123.zip'; "
+          "open(p, 'rb').read(); os.unlink(p)\""
+      )
+      machine.fail(f"test -e {state}/drop/Order_ABC123.zip")
+
+      # RUN-05 concurrency, D-230 end to end: while a hand run holds
+      # runs/.batch.lock the timer's unit stands down and touches no state file.
+      holder = (
+          "import pathlib, sys, time\n"
+          f"sys.path.insert(0, '{package}/lib/vicmap-database')\n"
+          "from vicmap_acquire.runlock import acquire_run_lock\n"
+          f"lock = acquire_run_lock(pathlib.Path('{state}/runs'))\n"
+          "print('held', flush=True)\n"
+          "deadline = time.time() + 300\n"
+          f"while time.time() < deadline and not pathlib.Path('{state}/release-holder').exists():\n"
+          "    time.sleep(0.5)\n"
+          "print('released', flush=True)\n"
+      )
+      machine.succeed(
+          f"(vicmap-database python -c {shlex.quote(holder)} > /tmp/holder.log 2>&1 &)"
+      )
+      machine.wait_until_succeeds("grep -q held /tmp/holder.log")
+
+      def digests():
+          return machine.succeed(
+              f"sha256sum {state}/last-run.json {state}/standing.json"
+          )
+
+      def run_finished_lines():
+          return [
+              json.loads(line)
+              for line in machine.succeed(
+                  "journalctl -u vicmap-database.service -o cat --no-pager"
+              ).splitlines()
+              if line.startswith("{") and '"event":"run_finished"' in line
+          ]
+
+      digests_before = digests()
+      finished_before = len(run_finished_lines())
+      machine.succeed("systemctl start vicmap-database.service")
+      machine.wait_until_succeeds(
+          f"test \"$(journalctl -u vicmap-database.service -o cat --no-pager"
+          f" | grep -cF '\"event\":\"run_finished\"')\" = {finished_before + 1}"
+      )
+      finished_after = run_finished_lines()
+      assert len(finished_after) == finished_before + 1, finished_after
+      assert finished_after[-1]["outcome"] == "skipped_lock_held", finished_after[-1]
+      assert digests() == digests_before, (digests_before, digests())
+
+      # Release the holder through the wrapper, wait for it, then clean up.
+      machine.succeed(
+          "vicmap-database python -c \"open('/var/lib/vicmap-database/release-holder', 'w').close()\""
+      )
+      machine.wait_until_succeeds("grep -q released /tmp/holder.log")
+      machine.wait_until_succeeds(
+          "test \"$(systemctl list-units --type=service --all --no-legend --full"
+          " | grep -cF 'vicmap-database python')\" = 0"
+      )
+      machine.succeed(
+          "vicmap-database python -c \"import os; "
+          "[os.unlink('/var/lib/vicmap-database/' + n) for n in ('release-holder', 'handrun-probe')]\""
+      )
+
+      # No hand run left a root-owned file; the tmpfiles symlink is the only
+      # root-owned entry (and it is a link).
+      roots = machine.succeed(f"find {state} -user root ! -type l").strip()
+      assert roots == "", roots
     '';
   };
 }
