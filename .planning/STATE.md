@@ -5,16 +5,16 @@ milestone_name: Scheduling
 current_phase: 12
 current_phase_name: NixOS Module
 status: executing
-stopped_at: Completed 12-01-PLAN.md
-last_updated: "2026-12-10T03:31:26.676Z"
+stopped_at: Completed 12-02-PLAN.md
+last_updated: "2026-12-10T03:38:17.080Z"
 last_activity: 2026-12-10
 last_activity_desc: Phase 12 execution started
-state_head: 64bf508a6cddb2bf0777e165c94f2eacc0143f80
+state_head: b62368381b5fb599be8b3994ec15eb1d892b27a5
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 16
-  completed_plans: 11
+  completed_plans: 12
   percent: 20
 ---
 
@@ -48,7 +48,7 @@ See: .planning/PROJECT.md (updated 2026-12-07)
 ## Current Position
 
 Phase: 12 (NixOS Module) — EXECUTING
-Plan: 2 of 6
+Plan: 3 of 6
 Status: Ready to execute
 Last activity: 2026-12-10 — Phase 12 execution started
 
@@ -57,8 +57,8 @@ Progress: [██░░░░░░░░] 20%
 
 ## Session
 
-**Last session:** 2026-12-10T03:31:26.600Z
-**Stopped at:** Completed 12-01-PLAN.md
+**Last session:** 2026-12-10T03:38:17.007Z
+**Stopped at:** Completed 12-02-PLAN.md
 **Resume file:** None
 
 Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention now also covers `runs/` under RET-04 and D-216, so they become would_delete once 14 days old)
@@ -146,6 +146,7 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 | Phase 11 P09 | 15 min | 2 tasks | 5 files |
 | Phase 11 P10 | 10 min | 2 tasks | 3 files |
 | Phase 12 P01 | 6 min | 3 tasks | 14 files |
+| Phase 12 P02 | 6 min | 2 tasks | 4 files |
 
 ## Decisions
 
@@ -340,6 +341,8 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 - [Phase 12]: 12-01 D-230: the .batch.lock start-up stand-down writes neither last-run.json nor standing.json (write_state cleared on the _STOOD_DOWN verdict); both locks follow one rule
 - [Phase 12]: 12-01 D-232: report files (inventory/batch/completion.json) and standing.json are created 0640 via os.fchmod; last-run.json stays 0644, lock files and download temps stay 0600
 - [Phase 12]: 12-01 D-231: re-publish todo closed as evidence only (19 of 19 re-downloads had new fingerprint and sha256); batch_plan.py unchanged
+- [Phase 12]: 12-02: the real loaders reject allowed_hosts without the allowed_url_prefixes host, so toml-loaders uses its own valid override fixture while settings-merge keeps the plan's
+- [Phase 12]: 12-02: the module's unit has wantedBy = [], no startAt and restartIfChanged/stopIfChanged = false; only the explicit timer starts it, and the VM asserts the X-RestartIfChanged/X-StopIfChanged markers
 
 ### Pending Todos
 

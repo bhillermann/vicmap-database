@@ -26,7 +26,7 @@ Requirements for this milestone. Each maps to roadmap phases.
 
 - [ ] **MOD-01**: The operator can enable `services.vicmap-database` from the module, and a systemd timer runs the scheduled run on `scheduler.onCalendar` (a raw OnCalendar string) with `Persistent` configurable
 - [ ] **MOD-02**: The operator can set `scheduler.user`. By default the module creates a static `vicmap-database` system user, and state lives under `StateDirectory=/var/lib/vicmap-database`, holding artifacts, runs, reports and an operator-writable drop folder
-- [ ] **MOD-03**: The operator can configure the app through `services.vicmap-database.settings`, rendered to TOML with defaults mirroring today's `vicmap.toml`. Overriding one key keeps every other default. The rendered TOML stays immutable in the Nix store, and the service reads it through a declarative symlink `/var/lib/vicmap-database/vicmap.toml` → store file (tmpfiles `L+`). Relative state dirs therefore resolve under the state dir, never into the store, and a regression test pins that the config root is the symlink's directory, not its target's
+- [x] **MOD-03**: The operator can configure the app through `services.vicmap-database.settings`, rendered to TOML with defaults mirroring today's `vicmap.toml`. Overriding one key keeps every other default. The rendered TOML stays immutable in the Nix store, and the service reads it through a declarative symlink `/var/lib/vicmap-database/vicmap.toml` → store file (tmpfiles `L+`). Relative state dirs therefore resolve under the state dir, never into the store, and a regression test pins that the config root is the symlink's directory, not its target's
 - [ ] **MOD-04**: The module rejects at evaluation any secret-looking key in `settings` and any `environmentFile` that is a Nix store path, so no credential reaches `/nix/store` or argv
 - [ ] **MOD-05**: The service unit is a hardened `Type=oneshot` with an explicit `TimeoutStartSec`, `restartIfChanged = false` (a rebuild never kills a running batch), ordering after network-online, secrets and (optionally) Tailscale, and unthrottled journal logging
 - [ ] **MOD-06**: The service retries a failed run a bounded number of times (`Restart=on-failure` with a start limit), and the failure notification still fires once retries are exhausted, proven by a VM test
@@ -110,7 +110,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | RUN-05 | Phase 12 | Pending |
 | MOD-01 | Phase 12 | Pending |
 | MOD-02 | Phase 12 | Pending |
-| MOD-03 | Phase 12 | Pending |
+| MOD-03 | Phase 12 | Complete |
 | MOD-04 | Phase 12 | Pending |
 | MOD-05 | Phase 12 | Pending |
 | MOD-06 | Phase 13 | Pending |
