@@ -12,7 +12,7 @@ Requirements for this milestone. Each maps to roadmap phases.
 
 - [x] **PKG-01**: The operator can add this repo as a flake input and get a `packages.default` that runs every CLI (`run_baseline`, `check_baseline`, `ingest_zip`, `prune_staging`, `show_audit` and the new ones) outside the dev shell, from any working directory, with GDAL on PATH and `PROJ_DATA` including the vendored ICSM grid
 - [x] **PKG-02**: The dev shell and the package share one Python environment, so tests in the dev shell exercise the same dependency set the service runs
-- [ ] **PKG-03**: `nix flake check` runs offline checks: module evaluation, the rendered TOML validated by the real config loaders, `systemd-analyze calendar` on the schedule, a planted-secret grep over the closure and rendered config, and an `env -i` smoke run of a packaged CLI from a non-repo directory
+- [x] **PKG-03**: `nix flake check` runs offline checks: module evaluation, the rendered TOML validated by the real config loaders, `systemd-analyze calendar` on the schedule, a planted-secret grep over the closure and rendered config, and an `env -i` smoke run of a packaged CLI from a non-repo directory
 
 ### Scheduled Run
 
@@ -27,7 +27,7 @@ Requirements for this milestone. Each maps to roadmap phases.
 - [ ] **MOD-01**: The operator can enable `services.vicmap-database` from the module, and a systemd timer runs the scheduled run on `scheduler.onCalendar` (a raw OnCalendar string) with `Persistent` configurable
 - [ ] **MOD-02**: The operator can set `scheduler.user`. By default the module creates a static `vicmap-database` system user, and state lives under `StateDirectory=/var/lib/vicmap-database`, holding artifacts, runs, reports and an operator-writable drop folder
 - [x] **MOD-03**: The operator can configure the app through `services.vicmap-database.settings`, rendered to TOML with defaults mirroring today's `vicmap.toml`. Overriding one key keeps every other default. The rendered TOML stays immutable in the Nix store, and the service reads it through a declarative symlink `/var/lib/vicmap-database/vicmap.toml` → store file (tmpfiles `L+`). Relative state dirs therefore resolve under the state dir, never into the store, and a regression test pins that the config root is the symlink's directory, not its target's
-- [ ] **MOD-04**: The module rejects at evaluation any secret-looking key in `settings` and any `environmentFile` that is a Nix store path, so no credential reaches `/nix/store` or argv
+- [x] **MOD-04**: The module rejects at evaluation any secret-looking key in `settings` and any `environmentFile` that is a Nix store path, so no credential reaches `/nix/store` or argv
 - [ ] **MOD-05**: The service unit is a hardened `Type=oneshot` with an explicit `TimeoutStartSec`, `restartIfChanged = false` (a rebuild never kills a running batch), ordering after network-online, secrets and (optionally) Tailscale, and unthrottled journal logging
 - [ ] **MOD-06**: The service retries a failed run a bounded number of times (`Restart=on-failure` with a start limit), and the failure notification still fires once retries are exhausted, proven by a VM test
 - [ ] **MOD-07**: A NixOS VM test boots the module, starts the timer and unit, and proves the unit runs as the service user with the state layout and hardening in place
@@ -102,7 +102,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 |-------------|-------|--------|
 | PKG-01 | Phase 11 | Complete |
 | PKG-02 | Phase 11 | Complete |
-| PKG-03 | Phase 12 | Pending |
+| PKG-03 | Phase 12 | Complete |
 | RUN-01 | Phase 11 | Complete |
 | RUN-02 | Phase 11 | Complete |
 | RUN-03 | Phase 11 | Complete |
@@ -111,7 +111,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | MOD-01 | Phase 12 | Pending |
 | MOD-02 | Phase 12 | Pending |
 | MOD-03 | Phase 12 | Complete |
-| MOD-04 | Phase 12 | Pending |
+| MOD-04 | Phase 12 | Complete |
 | MOD-05 | Phase 12 | Pending |
 | MOD-06 | Phase 13 | Pending |
 | MOD-07 | Phase 12 | Pending |
