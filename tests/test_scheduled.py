@@ -1843,15 +1843,29 @@ class NoStandingTouchOnStandDownTest(_StandingCase):
         for seed in list(self.seeds()):
             with self.subTest(seed=seed):
                 self.prepare(seed)
+                stdout = io.StringIO()
+                runner = self.runner(**sighting())
                 held = runlock.acquire_run_lock(self.root / "runs")
                 try:
-                    code, finished, _document, runner = self.cycle_at(self.T0, **sighting())
+                    code = scheduled.run_cycle(
+                        self.config,
+                        environ=FAKE_ENVIRON,
+                        clock=self.clock,
+                        runner=runner,
+                        script_dir=Path("/scripts-never-run"),
+                        stdout=stdout,
+                        stderr=io.StringIO(),
+                    )
                 finally:
                     held.close()
 
                 self.assertEqual(0, code)
+                finished = json.loads(stdout.getvalue().splitlines()[-1])
+                self.assertEqual("run_finished", finished["event"])
                 self.assertEqual("skipped_lock_held", finished["outcome"])
                 self.assertEqual([], runner.argv)
+                # D-230: a .batch.lock stand-down writes no last-run.json either.
+                self.assertFalse((self.root / "last-run.json").exists())
                 self.assertUntouched(seed)
 
     def test_a_preflight_failure_leaves_the_file_alone(self):
@@ -1878,8 +1892,9 @@ class NoStandingTouchOnStandDownTest(_StandingCase):
 
 
 class ScheduledLockStandDownStateTest(_CycleCase):
-    """A stand-down on the held .scheduled.lock touches no state file
-    (G-11-2a, review WR-01): only the lock holder writes last-run.json."""
+    """A stand-down on the held .scheduled.lock, or on a .batch.lock found held
+    at start-up (D-230), touches no state file (G-11-2a, review WR-01): only a
+    cycle that ran writes last-run.json."""
 
     def _run_nested(self, captured: dict):
         """Wrap ``_emit_run_finished`` so a second cycle fires inside the
@@ -1962,6 +1977,77 @@ class ScheduledLockStandDownStateTest(_CycleCase):
         self.assertFalse((self.root / "last-run.json").exists())
         self.assertFalse((self.root / "standing.json").exists())
         self.assertEqual([], [p.name for p in self.root.iterdir() if p.name.endswith(".tmp")])
+
+    def test_a_batch_lock_stand_down_reads_and_writes_no_state_file(self):
+        # D-230: the start-up .batch.lock stand-down follows the .scheduled.lock rule.
+        stdout = io.StringIO()
+        runner = self.runner()
+        held = runlock.acquire_run_lock(self.root / "runs")
+        try:
+            with contextlib.ExitStack() as stack:
+                mocks = [
+                    stack.enter_context(
+                        mock.patch.object(
+                            scheduled_state, name, wraps=getattr(scheduled_state, name)
+                        )
+                    )
+                    for name in (
+                        "read_last_success",
+                        "write_last_run",
+                        "read_standing",
+                        "write_standing",
+                    )
+                ]
+                code = scheduled.run_cycle(
+                    self.config,
+                    environ=FAKE_ENVIRON,
+                    clock=self.clock,
+                    runner=runner,
+                    script_dir=Path("/scripts-never-run"),
+                    stdout=stdout,
+                    stderr=io.StringIO(),
+                )
+        finally:
+            held.close()
+
+        self.assertEqual(0, code)
+        for patched in mocks:
+            patched.assert_not_called()
+        lines = stdout.getvalue().splitlines()
+        finished = [json.loads(line) for line in lines if '"event":"run_finished"' in line]
+        self.assertEqual(1, len(finished))
+        self.assertEqual(finished[0], json.loads(lines[-1]))
+        self.assertEqual("skipped_lock_held", finished[0]["outcome"])
+        self.assertEqual([], runner.argv)
+        self.assertFalse((self.root / "last-run.json").exists())
+        self.assertFalse((self.root / "standing.json").exists())
+        self.assertEqual([], [p.name for p in self.root.iterdir() if p.name.endswith(".tmp")])
+
+    def test_a_batch_lock_stand_down_keeps_a_healthy_records_last_success(self):
+        _code, _finished, seeded, _runner = self.cycle()
+        self.assertIsNotNone(seeded["last_success"])
+        before = (self.root / "last-run.json").read_bytes()
+        stdout = io.StringIO()
+        runner = self.runner()
+        held = runlock.acquire_run_lock(self.root / "runs")
+        try:
+            code = scheduled.run_cycle(
+                self.config,
+                environ=FAKE_ENVIRON,
+                clock=self.clock,
+                runner=runner,
+                script_dir=Path("/scripts-never-run"),
+                stdout=stdout,
+                stderr=io.StringIO(),
+            )
+        finally:
+            held.close()
+
+        self.assertEqual(0, code)
+        self.assertEqual("skipped_lock_held", json.loads(stdout.getvalue().splitlines()[-1])["outcome"])
+        self.assertEqual([], runner.argv)
+        # No rewrite and no rollback of last_success.
+        self.assertEqual(before, (self.root / "last-run.json").read_bytes())
 
     def test_a_stand_down_inside_the_holders_final_emit_keeps_the_holders_failed_record(self):
         captured: dict = {}

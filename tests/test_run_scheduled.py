@@ -1060,20 +1060,45 @@ class LockStandDownTest(_CycleCase):
         self.assertEqual(failed, (self.root / "last-run.json").read_bytes())
         self.assertEqual([], self._tmp_names())
 
-    def test_a_held_batch_lock_at_start_up_stands_the_cycle_down(self):
-        last_success = self._seed_success()
+    def test_a_batch_lock_stand_down_keeps_a_prior_failed_record(self):
+        # D-230: a hand run holding .batch.lock when the timer's cycle starts
+        # must not replace the holder-of-record's failed record.
+        _write_stub(self.stub_dir, "prune_artifacts.py", stdout=_retention_lines())
+        _write_stub(
+            self.stub_dir,
+            "run_baseline.py",
+            stderr=[_line(SafeFailure(ReasonCode.DB_CONNECTION_FAILED))],
+            code=1,
+        )
+        _write_stub(self.stub_dir, "check_baseline.py", stdout=_completion_lines())
+        _write_stub(self.stub_dir, "prune_staging.py", stdout=_staging_prune_lines())
+        code, _stdout, _stderr = self.run_main()
+        self.assertEqual(1, code)
+        failed = (self.root / "last-run.json").read_bytes()
+        standing = (self.root / "standing.json").read_bytes()
+        self.assertEqual("failed", self.last_run()["outcome"])
+        self.assertEqual(1, self.last_run()["exit_code"])
+        (self.stub_dir / ARGV_LOG).unlink()
         holder = _Holder(self.root / "runs")
         self.addCleanup(holder.kill)
 
         self._assert_stood_down_output()
 
-        document = self.last_run()
-        self.assertEqual("skipped_lock_held", document["outcome"])
-        self.assertEqual(0, document["exit_code"])
-        self.assertEqual(last_success, document["last_success"])
-        self.assertEqual(
-            ["not_run"] * 4, [entry["outcome"] for entry in document["steps"]]
-        )
+        self.assertEqual(failed, (self.root / "last-run.json").read_bytes())
+        self.assertEqual(standing, (self.root / "standing.json").read_bytes())
+        self.assertEqual([], self._tmp_names())
+
+    def test_a_held_batch_lock_at_start_up_stands_the_cycle_down(self):
+        self._seed_success()
+        before = (self.root / "last-run.json").read_bytes()
+        holder = _Holder(self.root / "runs")
+        self.addCleanup(holder.kill)
+
+        self._assert_stood_down_output()
+
+        # D-230: the .batch.lock stand-down follows the .scheduled.lock rule.
+        self.assertEqual(before, (self.root / "last-run.json").read_bytes())
+        self.assertEqual([], self._tmp_names())
 
     def test_a_scheduled_lock_stand_down_with_no_previous_file_writes_nothing(self):
         self.healthy_stubs()
@@ -1087,7 +1112,7 @@ class LockStandDownTest(_CycleCase):
         self.assertFalse((self.root / "last-run.json").exists())
         self.assertEqual([], self._tmp_names())
 
-    def test_a_batch_lock_stand_down_with_no_previous_file_has_a_null_last_success(self):
+    def test_a_batch_lock_stand_down_with_no_previous_file_writes_nothing(self):
         self.healthy_stubs()
         holder = _Holder(self.root / "runs")
         self.addCleanup(holder.kill)
@@ -1096,7 +1121,9 @@ class LockStandDownTest(_CycleCase):
 
         self.assertEqual(0, code)
         self.assertEqual("skipped_lock_held", self.run_finished(stdout)["outcome"])
-        self.assertIsNone(self.last_run()["last_success"])
+        self.assertFalse((self.root / "last-run.json").exists())
+        self.assertFalse((self.root / "standing.json").exists())
+        self.assertEqual([], self._tmp_names())
 
     def test_the_locks_are_released_after_the_cycle(self):
         self.healthy_stubs()

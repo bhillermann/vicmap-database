@@ -134,10 +134,12 @@ a held ``.scheduled.lock`` runs nothing and writes neither ``last-run.json`` nor
 lock holder may write those files. A prior failure therefore stays visible for
 the whole of a long holder run, and the holder's final record and its
 ``last_success`` can never be replaced by a stale copy (G-11-2a, review WR-01,
-superseding research Pitfall 10). The ``.batch.lock`` stand-down at start-up
-and every early failure (preflight, an unusable lock) still write
-``last-run.json`` with all four steps ``not_run`` and ``last_success`` carried
-forward.
+superseding research Pitfall 10). The ``.batch.lock`` stand-down at start-up (a
+hand run through the wrapper holding it) follows the same rule (D-230, D-200 as
+amended): it runs nothing, writes neither file and only prints its
+``run_finished`` line, so a hand run can never mask a prior failed record. Every
+early failure (preflight, an unusable lock) still writes ``last-run.json`` with
+all four steps ``not_run`` and ``last_success`` carried forward.
 
 ``last_success`` (D-204) advances to this run's ``finished_at`` only when the
 run is healthy; otherwise the previous file's value is carried forward
@@ -145,8 +147,8 @@ unchanged, and a missing or malformed previous file reads as null.
 
 Every invocation that gets past argument parsing emits exactly one
 ``run_finished`` line, the last line on stdout (D-205, D-194), and writes
-``last-run.json`` (schema version 1, atomically) unless it stood down on the
-held ``.scheduled.lock``.
+``last-run.json`` (schema version 1, atomically) unless it stood down on a held
+``.scheduled.lock`` or on a ``.batch.lock`` found held at start-up (D-230).
 
 This module imports no database driver and neither the staging nor the
 publish module.
@@ -1469,6 +1471,12 @@ def run_cycle(
                 )
             except Exception:
                 verdict = CycleVerdict("failed", 1, False, (_INTERNAL_FAILURE,), ())
+            else:
+                # D-230 (debug scenario B): a .batch.lock found held at start-up
+                # follows the .scheduled.lock rule, so a hand run holding it can
+                # never mask or roll back the holder-of-record's last-run.json.
+                if verdict is _STOOD_DOWN:
+                    write_state = False
         return _conclude(
             config_root,
             out,
@@ -1511,9 +1519,10 @@ def _conclude(
 ) -> int:
     """Write ``last-run.json`` and emit the one ``run_finished`` line.
 
-    ``last-run.json`` is written only by the holder of ``.scheduled.lock``:
-    with ``write_state`` False (a stand-down on that lock) nothing is read or
-    written and only the ``run_finished`` line is emitted.
+    ``last-run.json`` is written only by a cycle that ran: with ``write_state``
+    False (a stand-down on ``.scheduled.lock``, or on a ``.batch.lock`` found
+    held at start-up, D-230) nothing is read or written and only the
+    ``run_finished`` line is emitted.
     """
 
     results = record.results
