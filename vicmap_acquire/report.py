@@ -22,6 +22,12 @@ from vicmap_acquire import evidence, inventory
 
 REPORT_FILENAME = "inventory.json"
 REPORT_SCHEMA_VERSION = 1
+# D-232 (makes D-222 achievable): every report file is created 0640 whatever the
+# umask, so operators in the service group read reports/ without sudo. The
+# content is closed-vocabulary with validated order IDs only (D-208, D-209); no
+# secret ever lives in reports/. fchmod is immune to the umask and to mkstemp's
+# 0600; the directories keep the process umask (the unit's UMask=0027: 0750).
+REPORT_FILE_MODE = 0o640
 # RPT-01b (Phase 9): the batch report, written beside inventory.json in the
 # same report directory so adopt_tables.py still finds its inventory input.
 BATCH_REPORT_FILENAME = "batch.json"
@@ -356,6 +362,7 @@ def write_inventory_report(
                 delete=False,
             ) as handle:
                 temp_path = Path(handle.name)
+                os.fchmod(handle.fileno(), REPORT_FILE_MODE)
                 handle.write(canonical + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -893,6 +900,7 @@ def write_batch_report(report_directory: Path, report: dict) -> Path:
                 delete=False,
             ) as handle:
                 temp_path = Path(handle.name)
+                os.fchmod(handle.fileno(), REPORT_FILE_MODE)
                 handle.write(canonical + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -1276,6 +1284,7 @@ def write_completion_report(report_directory: Path, report: dict) -> Path:
                 delete=False,
             ) as handle:
                 temp_path = Path(handle.name)
+                os.fchmod(handle.fileno(), REPORT_FILE_MODE)
                 handle.write(canonical + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())

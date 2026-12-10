@@ -421,7 +421,7 @@ class StandingStateTest(unittest.TestCase):
     def test_the_constants_are_the_contract(self):
         self.assertEqual("standing.json", scheduled_state.STANDING_FILE_NAME)
         self.assertEqual(1, scheduled_state.STANDING_SCHEMA_VERSION)
-        self.assertEqual(0o600, scheduled_state.STANDING_MODE)
+        self.assertEqual(0o640, scheduled_state.STANDING_MODE)
         self.assertEqual(
             frozenset({"schema_version", "conditions"}), scheduled_state.STANDING_KEYS
         )
@@ -456,7 +456,7 @@ class StandingStateTest(unittest.TestCase):
             json.loads(self.path.read_text(encoding="utf-8"))["conditions"][0]["first_seen"],
         )
 
-    def test_the_file_is_canonical_sorted_json_with_mode_0600_whatever_the_umask(self):
+    def test_the_file_is_canonical_sorted_json_with_mode_0640_whatever_the_umask(self):
         previous = os.umask(0o077 ^ 0o777)  # a permissive umask must not widen it
         try:
             scheduled_state.write_standing(
@@ -470,7 +470,7 @@ class StandingStateTest(unittest.TestCase):
         finally:
             os.umask(previous)
 
-        self.assertEqual(0o600, stat.S_IMODE(self.path.stat().st_mode))
+        self.assertEqual(0o640, stat.S_IMODE(self.path.stat().st_mode))
         document = json.loads(self.path.read_text(encoding="utf-8"))
         self.assertEqual({"schema_version", "conditions"}, set(document))
         self.assertEqual(
@@ -486,6 +486,15 @@ class StandingStateTest(unittest.TestCase):
             + "\n",
             self.path.read_text(encoding="utf-8"),
         )
+
+    def test_the_file_is_0640_under_a_strict_umask_too(self):
+        previous = os.umask(0o077)  # a strict umask must not narrow it
+        try:
+            scheduled_state.write_standing(self.root, {("unclassified_mail", None): STARTED})
+        finally:
+            os.umask(previous)
+
+        self.assertEqual(0o640, stat.S_IMODE(self.path.stat().st_mode))
 
     def test_a_write_leaves_no_temp_file_and_a_failed_write_leaves_none_either(self):
         scheduled_state.write_standing(self.root, {self.ZIP_KEY: STARTED})

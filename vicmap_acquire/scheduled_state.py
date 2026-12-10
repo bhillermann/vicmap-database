@@ -338,8 +338,10 @@ def read_last_success(config_root: Path) -> datetime | None:
 
 STANDING_FILE_NAME = "standing.json"
 STANDING_SCHEMA_VERSION = 1
-# Not read by monitors: only the orchestrator's own clocks live here.
-STANDING_MODE = 0o600
+# Not read by monitors: only the orchestrator's own clocks live here. D-232 (makes
+# D-222 achievable): 0640 so operators in the service group can read it without
+# sudo; it holds closed-vocabulary codes, validated order IDs and timestamps only.
+STANDING_MODE = 0o640
 STANDING_KEYS = frozenset({"schema_version", "conditions"})
 CONDITION_KEYS = frozenset({"code", "key", "first_seen"})
 # The key of the one standing condition that concerns no order (D-196).

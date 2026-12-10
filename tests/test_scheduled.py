@@ -1280,7 +1280,7 @@ class _StandingCase(_CycleCase):
 
 
 class StandingClockTest(_StandingCase):
-    def test_the_first_sighting_writes_its_first_seen_time_with_mode_0600(self):
+    def test_the_first_sighting_writes_its_first_seen_time_with_mode_0640(self):
         code, finished, document, _ = self.cycle_at(self.T0, **sighting())
 
         self.assertEqual(0, code)
@@ -1298,7 +1298,7 @@ class StandingClockTest(_StandingCase):
             },
             self.standing_file(),
         )
-        self.assertEqual(0o600, stat.S_IMODE(self.standing_path.stat().st_mode))
+        self.assertEqual(0o640, stat.S_IMODE(self.standing_path.stat().st_mode))
         self.assertEqual(
             [
                 {
