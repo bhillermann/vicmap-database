@@ -32,6 +32,80 @@ let
         + "--mode ${mode} --out ${out} --fixture ${fixture}";
     } // extra;
   };
+
+  # Test-driver helpers both checks use (json, machine and state are defined by
+  # the script that interpolates this).
+  commonHelpers = ''
+    def show(unit, *names):
+        """systemctl show of one unit as a dict, read from the booted manager."""
+        text = machine.succeed(f"systemctl show {unit} -p {','.join(names)}")
+        return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
+
+    def run_finished_lines():
+        return [
+            json.loads(line)
+            for line in machine.succeed(
+                "journalctl -u vicmap-database.service -o cat --no-pager"
+            ).splitlines()
+            if line.startswith("{") and '"event":"run_finished"' in line
+        ]
+
+    # SC3, value level. /run/planted-values holds the five secret values, one per
+    # line, written inside the VM at runtime (never in a Nix string, so a store
+    # path cannot hold them). Every scan below is fixed-string, pattern-file.
+    planted = "/run/planted-values"
+
+    def cmdline_hits():
+        return int(machine.succeed(
+            "cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' '\\n'"
+            f" | grep -cF -f {planted} || true"
+        ))
+
+    def planted_scan(staged):
+        """No planted value in unit text, state, properties, journal or argv.
+
+        `staged` names the places that legitimately hold the values; they are
+        the positive control that the pattern file really matches.
+        """
+        # An empty pattern would match every line: five non-empty lines exactly.
+        assert machine.succeed(f"grep -c . {planted}").strip() == "5"
+        assert machine.succeed(f"grep -vc . {planted} || true").strip() == "0"
+        machine.succeed(f"grep -rlF -f {planted} {' '.join(staged)}")
+        # Control for the argv scan: a process carrying a value must be seen.
+        machine.succeed(f"(sh -c 'sleep 20; true' \"$(head -n 1 {planted})\" > /dev/null 2>&1 &)")
+        assert cmdline_hits() >= 1, "the argv scan cannot see a planted value"
+        machine.wait_until_succeeds(
+            "test \"$(cat /proc/[0-9]*/cmdline 2>/dev/null | tr '\\0' '\\n'"
+            f" | grep -cF -f {planted})\" = 0",
+            timeout=60,
+        )
+
+        found = machine.succeed(
+            f"grep -rlF -f {planted} /etc/systemd/system /etc/tmpfiles.d {state} || true"
+        ).strip()
+        assert found == "", found
+        for label, command in (
+            ("systemctl show", "systemctl show vicmap-database.service"),
+            ("boot journal", "journalctl -b --no-pager"),
+        ):
+            hits = machine.succeed(f"{command} | grep -cF -f {planted} || true").strip()
+            assert hits == "0", (label, hits)
+
+        # argv while a hand run is alive (the wrapper puts the env in the unit).
+        machine.succeed(
+            "(vicmap-database python -c 'import time; time.sleep(30)' > /dev/null 2>&1 &)"
+        )
+        machine.wait_until_succeeds(
+            "systemctl list-units --type=service --state=running --no-legend --full"
+            " | grep -qF 'vicmap-database python'"
+        )
+        assert cmdline_hits() == 0, "a planted value is in an argv"
+        machine.wait_until_succeeds(
+            "test \"$(systemctl list-units --type=service --all --no-legend --full"
+            " | grep -cF 'vicmap-database python')\" = 0",
+            timeout=90,
+        )
+  '';
 in
 {
   vm = pkgs.testers.runNixOSTest {
@@ -108,13 +182,10 @@ in
       probe = "${probeScript}"
       package = "${nodes.machine.services.vicmap-database.package}"
 
+      ${commonHelpers}
+
       machine.wait_for_unit("multi-user.target")
       machine.wait_for_unit("postgresql.target")
-
-      def show(unit, *names):
-          """systemctl show of one unit as a dict, read from the booted manager."""
-          text = machine.succeed(f"systemctl show {unit} -p {','.join(names)}")
-          return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
 
       # MOD-02: the static user and group exist.
       machine.succeed("id vicmap-database")
@@ -355,15 +426,6 @@ in
               f"sha256sum {state}/last-run.json {state}/standing.json"
           )
 
-      def run_finished_lines():
-          return [
-              json.loads(line)
-              for line in machine.succeed(
-                  "journalctl -u vicmap-database.service -o cat --no-pager"
-              ).splitlines()
-              if line.startswith("{") and '"event":"run_finished"' in line
-          ]
-
       digests_before = digests()
       finished_before = len(run_finished_lines())
       machine.succeed("systemctl start vicmap-database.service")
@@ -394,6 +456,158 @@ in
       # root-owned entry (and it is a link).
       roots = machine.succeed(f"find {state} -user root ! -type l").strip()
       assert roots == "", roots
+
+      # SC3 for the default source: the five values come from the runtime
+      # environment file and appear nowhere they must not.
+      machine.succeed("umask 077; cut -d= -f2- /run/keys/vicmap-database.env > /run/planted-values")
+      planted_scan(["/run/keys"])
+    '';
+  };
+
+  # CRED-01 / D-226 at runtime: the opnix path. The stub stands in for opnix's
+  # service (nix/opnix-stub.nix); the unit loads the five files through
+  # LoadCredential= and vicmap-with-secrets exports the five names.
+  vm-opnix = pkgs.testers.runNixOSTest {
+    name = "vicmap-database-opnix";
+
+    nodes.machine = { ... }: {
+      imports = [ self.nixosModules.default ./opnix-stub.nix ];
+
+      services.onepassword-secrets.enable = true;
+      services.vicmap-database = {
+        enable = true;
+        opnix.enable = true;
+      };
+
+      networking.hosts."127.0.0.1" = [
+        "login.microsoftonline.com"
+        "graph.microsoft.com"
+        "s3.ap-southeast-2.amazonaws.com"
+      ];
+
+      virtualisation.memorySize = 2048;
+    };
+
+    testScript = ''
+      import json
+
+      state = "/var/lib/vicmap-database"
+      probe = "${probeScript}"
+
+      ${commonHelpers}
+
+      # The env name each credential must reach; written out here, independent
+      # of nix/secrets.nix, so a misaligned pair in the module cannot hide.
+      pairs = [
+          ("O365_AUTH_ID", "vicmapDatabaseO365AuthId"),
+          ("O365_AUTH_SECRET", "vicmapDatabaseO365AuthSecret"),
+          ("TENANT_ID", "vicmapDatabaseTenantId"),
+          ("VICMAP_DB_PASSWORD", "vicmapDatabaseDbPassword"),
+          ("VICMAP_READER_PASSWORD", "vicmapDatabaseReaderPassword"),
+      ]
+      credential_ids = " ".join(credential for _, credential in pairs)
+
+      machine.wait_for_unit("multi-user.target")
+      machine.wait_for_unit("opnix-secrets.service")
+
+      # (a) Stage five random values inside the VM. The O365_AUTH_SECRET one holds
+      # a space, a double quote, a single quote and the literal text $HOME, each
+      # file ends in a newline, and all five go to the pattern file for SC3.
+      machine.succeed(
+          "mkdir -p /run/opnix-stub; umask 077; "
+          f"for id in {credential_ids}; do "
+          "head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /run/opnix-stub/$id; "
+          "if [ \"$id\" = vicmapDatabaseO365AuthSecret ]; then "
+          "printf '%s' ' \" ' >> /run/opnix-stub/$id; printf '%s' \"'\" >> /run/opnix-stub/$id; "
+          "printf '%s' ' $HOME' >> /run/opnix-stub/$id; fi; "
+          "echo >> /run/opnix-stub/$id; done; "
+          f"for id in {credential_ids}; do cat /run/opnix-stub/$id; done > /run/planted-values"
+      )
+      machine.succeed("systemctl restart opnix-secrets.service")
+      machine.succeed("test \"$(stat -c %U:%a /var/lib/opnix/secrets/vicmapDatabaseTenantId)\" = root:600")
+
+      status, _ = machine.execute("systemctl start vicmap-database.service")
+      assert status != 0, status
+      last_run = json.loads(machine.succeed(f"cat {state}/last-run.json"))
+      steps = {entry["step"]: entry["outcome"] for entry in last_run["steps"]}
+      print("opnix last-run steps:", steps)
+      assert last_run["outcome"] == "failed", last_run
+      assert last_run["steps"][0]["step"] == "retention", last_run["steps"]
+      assert last_run["steps"][0]["outcome"] != "not_run", last_run["steps"]
+
+      ordering = show("vicmap-database.service", "After", "Wants")
+      for key in ("After", "Wants"):
+          assert "opnix-secrets.service" in ordering[key].split(), (key, ordering)
+      # opnix never pulls, binds or stops our unit (the reverse WantedBy/Before
+      # edges exist because our unit orders after it).
+      opnix_edges = show(
+          "opnix-secrets.service",
+          "Wants", "Requires", "Requisite", "BindsTo", "PartOf", "ConsistsOf", "Upholds",
+      )
+      assert not any("vicmap-database" in value for value in opnix_edges.values()), opnix_edges
+
+      machine.succeed(
+          f"vicmap-database python {probe} --mode identity --out {state}/probe-identity-wrapper.json"
+      )
+      hashes = json.loads(
+          machine.succeed(f"cat {state}/probe-identity-wrapper.json")
+      )["secret_env_sha256"]
+      for env_name, credential in pairs:
+          expected = machine.succeed(
+              f"printf %s \"$(cat /run/opnix-stub/{credential})\" | sha256sum | cut -d' ' -f1"
+          ).strip()
+          assert hashes[env_name] == expected, (env_name, hashes[env_name], expected)
+      print("opnix encoding: five env names equal the stripped file content")
+
+      # (b) An empty credential file leaves its name unset: preflight fails closed.
+      machine.succeed("truncate -s 0 /run/opnix-stub/vicmapDatabaseTenantId")
+      machine.succeed("systemctl restart opnix-secrets.service")
+      status, _ = machine.execute("systemctl start vicmap-database.service")
+      assert status != 0, status
+      newest = run_finished_lines()[-1]
+      assert newest["outcome"] == "preflight_failed", newest
+      assert newest["failure_codes"] == ["secrets_missing"], newest
+      last_run = json.loads(machine.succeed(f"cat {state}/last-run.json"))
+      assert last_run["outcome"] == "preflight_failed", last_run
+      assert last_run["failure_codes"] == ["secrets_missing"], last_run
+      print("opnix empty credential: preflight_failed with", last_run["failure_codes"])
+
+      # (c) A missing credential file. Count first, so the (b) line cannot be
+      # mistaken for a new one.
+      count_before = len(run_finished_lines())
+      machine.succeed(
+          "rm -f /run/opnix-stub/vicmapDatabaseTenantId /var/lib/opnix/secrets/vicmapDatabaseTenantId"
+      )
+      machine.succeed("systemctl restart opnix-secrets.service")
+      machine.fail("test -e /var/lib/opnix/secrets/vicmapDatabaseTenantId")
+      status, _ = machine.execute("systemctl start vicmap-database.service")
+      assert status != 0, status
+      machine.sleep(2)
+      props = show("vicmap-database.service", "ExecMainStatus", "Result")
+      lines = run_finished_lines()
+      if len(lines) == count_before and props["ExecMainStatus"] == "243":
+          observed = "credential setup failed before ExecStart (ExecMainStatus 243)"
+      elif (
+          len(lines) == count_before + 1
+          and lines[-1]["outcome"] == "preflight_failed"
+          and "secrets_missing" in lines[-1]["failure_codes"]
+      ):
+          observed = "preflight_failed with secrets_missing"
+      else:
+          raise AssertionError((count_before, lines[count_before:], props))
+      print("opnix missing credential: observed failure path:", observed, props)
+
+      # Put the credential back for the value-level scan.
+      machine.succeed(
+          "umask 077; head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \\n' > /run/opnix-stub/vicmapDatabaseTenantId;"
+          " echo >> /run/opnix-stub/vicmapDatabaseTenantId;"
+          f" for id in {credential_ids}; do cat /run/opnix-stub/$id; done > /run/planted-values"
+      )
+      machine.succeed("systemctl restart opnix-secrets.service")
+      machine.execute("systemctl start vicmap-database.service")
+
+      # (d) SC3, value level, for the opnix source.
+      planted_scan(["/run/opnix-stub", "/var/lib/opnix/secrets"])
     '';
   };
 }
