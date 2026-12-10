@@ -7,13 +7,37 @@
 # their hosts to 127.0.0.1, so the batch fails fast and offline: this proves
 # the user, the state layout, the store symlink, the timer and one unit run
 # (never a successful inbox read or download; that is the SC5 live run, 12-06).
+#
+# 12-05 extends it with the research flag: probe units built from the unmodified
+# shared sandbox run real GDAL, pyogrio, PROJ and psycopg against a local
+# PostgreSQL, and the unit, timer, state layout and operator access are read back
+# from the booted system.
 { pkgs, lib, self }:
 
+let
+  # The probe runs under vicmap-python as the service user (nix/vm-probe.py).
+  probeScript = ./vm-probe.py;
+  fixture = ../tests/fixtures/Order_TRACER1.zip;
+
+  # A oneshot built from the module's own sandbox attrset (D-217): the probe
+  # runs under exactly the hardening of vicmap-database.service. Started by
+  # hand, never wanted by anything.
+  probeUnit = { config, description, mode, out, extra ? { } }: {
+    inherit description;
+    wantedBy = [ ];
+    serviceConfig = config.services.vicmap-database.sandbox // {
+      Type = "oneshot";
+      ExecStart =
+        "${config.services.vicmap-database.package}/bin/vicmap-python ${probeScript} "
+        + "--mode ${mode} --out ${out} --fixture ${fixture}";
+    } // extra;
+  };
+in
 {
   vm = pkgs.testers.runNixOSTest {
     name = "vicmap-database-module";
 
-    nodes.machine = { ... }: {
+    nodes.machine = { config, ... }: {
       imports = [ self.nixosModules.default ];
 
       services.vicmap-database = {
@@ -31,7 +55,40 @@
         "s3.ap-southeast-2.amazonaws.com"
       ];
 
-      virtualisation.memorySize = 2048;
+      # A local PostgreSQL for the psycopg probe: the vicmap_loader role may
+      # connect to the vicmap database over loopback without a password (the
+      # probe proves the sandbox lets psycopg connect, not authentication).
+      services.postgresql = {
+        enable = true;
+        ensureDatabases = [ "vicmap" ];
+        ensureUsers = [ { name = "vicmap_loader"; } ];
+        authentication = "host vicmap vicmap_loader 127.0.0.1/32 trust";
+      };
+
+      # D-222: an operator is a member of the service group.
+      users.users.alice.isNormalUser = true;
+      services.vicmap-database.operators = [ "alice" ];
+
+      # SC: the probe unit is the unmodified sandbox, so it is gating.
+      systemd.services.vicmap-hardening-probe = probeUnit {
+        inherit config;
+        description = "vicmap-database hardening probe (unmodified sandbox)";
+        mode = "gating";
+        out = "/var/lib/vicmap-database/probe-gating.json";
+      };
+      # SCHED-F2: evidence only. The module never sets either directive.
+      systemd.services.vicmap-hardening-probe-mdwe = probeUnit {
+        inherit config;
+        description = "vicmap-database hardening probe (MDWE and SystemCallFilter, non-gating)";
+        mode = "gating";
+        out = "/var/lib/vicmap-database/probe-mdwe.json";
+        extra = {
+          MemoryDenyWriteExecute = true;
+          SystemCallFilter = [ "@system-service" "~@privileged" ];
+        };
+      };
+
+      virtualisation.memorySize = 3072;
     };
 
     testScript = ''
@@ -40,6 +97,12 @@
       state = "/var/lib/vicmap-database"
 
       machine.wait_for_unit("multi-user.target")
+      machine.wait_for_unit("postgresql.target")
+
+      def show(unit, *names):
+          """systemctl show of one unit as a dict, read from the booted manager."""
+          text = machine.succeed(f"systemctl show {unit} -p {','.join(names)}")
+          return dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
 
       # MOD-02: the static user and group exist.
       machine.succeed("id vicmap-database")
@@ -103,6 +166,86 @@
           r"""journalctl -u vicmap-database.service -o cat | grep -cF '"event":"run_finished"' || true"""
       ).strip()
       assert count == "1", count
+
+      # MOD-07 / MOD-05 / D-234: the properties PID 1 reports for the unit.
+      unit_props = show(
+          "vicmap-database.service",
+          "Type", "User", "Group", "UMask", "ProtectSystem", "NoNewPrivileges",
+          "RestrictAddressFamilies", "TimeoutStartUSec", "LogRateLimitIntervalUSec",
+          "StateDirectory", "WorkingDirectory",
+      )
+      print("unit properties:", unit_props)
+      assert unit_props["Type"] == "oneshot", unit_props
+      assert unit_props["User"] == "vicmap-database", unit_props
+      assert unit_props["Group"] == "vicmap-database", unit_props
+      assert unit_props["UMask"] == "0027", unit_props
+      assert unit_props["ProtectSystem"] == "strict", unit_props
+      assert unit_props["NoNewPrivileges"] == "yes", unit_props
+      assert set(unit_props["RestrictAddressFamilies"].split()) == {
+          "AF_UNIX", "AF_INET", "AF_INET6"
+      }, unit_props
+      assert unit_props["TimeoutStartUSec"] == "4h", unit_props
+      assert unit_props["LogRateLimitIntervalUSec"] == "0", unit_props
+      assert unit_props["StateDirectory"] == "vicmap-database", unit_props
+      assert unit_props["WorkingDirectory"] == state, unit_props
+      ordering = show("vicmap-database.service", "After", "Wants")
+      for key in ("After", "Wants"):
+          for target in ("network-online.target", "postgresql.target"):
+              assert target in ordering[key].split(), (key, target, ordering)
+
+      timer_props = show("vicmap-database.timer", "Persistent", "TimersCalendar")
+      print("timer properties:", timer_props)
+      assert timer_props["Persistent"] == "yes", timer_props
+      assert "*-*-* 02:00:00" in timer_props["TimersCalendar"], timer_props
+
+      # The research flag: the unit's own sandbox, unmodified, with the real
+      # GDAL, pyogrio, PROJ (vendored grid) and psycopg (local PostgreSQL).
+      machine.succeed("systemctl start vicmap-hardening-probe.service")
+      gating = json.loads(machine.succeed(f"cat {state}/probe-gating.json"))
+      print("gating probe:", gating)
+      assert gating == {name: "ok" for name in ("ogrinfo", "pyogrio", "pyproj", "psycopg")}, gating
+
+      # SCHED-F2: the same four checks with MemoryDenyWriteExecute and a
+      # SystemCallFilter. Evidence for a later decision; never asserted on.
+      mdwe_status, _ = machine.execute("systemctl start vicmap-hardening-probe-mdwe.service")
+      mdwe_text = machine.execute(f"cat {state}/probe-mdwe.json")[1].strip()
+      mdwe_result = json.dumps(json.loads(mdwe_text), sort_keys=True) if mdwe_text else "absent"
+      applied = show(
+          "vicmap-hardening-probe-mdwe.service", "MemoryDenyWriteExecute", "SystemCallFilter"
+      )
+      print(f"SCHED-F2 probe: start status {mdwe_status}, result {mdwe_result}")
+      print("SCHED-F2 probe: applied", applied["MemoryDenyWriteExecute"], applied["SystemCallFilter"][:60])
+      print("SCHED-F2 probe journal:", machine.execute(
+          "journalctl -u vicmap-hardening-probe-mdwe.service -o cat --no-pager | tail -n 12")[1])
+
+      # D-232: standing.json and report files are group-readable, last-run.json
+      # stays world-readable.
+      assert machine.succeed(f"stat -c %a {state}/last-run.json").strip() == "644"
+      assert machine.succeed(f"stat -c %a {state}/standing.json").strip() == "640"
+      machine.succeed(
+          f"if [ -d {state}/reports ]; then test -z \"$(find {state}/reports -type f ! -perm 0640)\"; fi"
+      )
+
+      # D-222: an operator reads the state as herself, uses the drop folder (the
+      # setgid directory gives the file the service group), and cannot write to
+      # the state root.
+      machine.succeed(f"su alice -c 'cat {state}/last-run.json {state}/standing.json > /dev/null'")
+      machine.succeed(f"su alice -c 'touch {state}/drop/alice-probe'")
+      group = machine.succeed(f"stat -c %G {state}/drop/alice-probe").strip()
+      assert group == "vicmap-database", group
+      machine.fail(f"su alice -c 'touch {state}/alice-denied'")
+      machine.succeed(f"su alice -c 'rm {state}/drop/alice-probe'")
+
+      # MOD-03 idempotency: a second tmpfiles run changes nothing.
+      def layout_snapshot():
+          return machine.succeed(
+              f"readlink {state}/vicmap.toml; stat -c '%n %U:%G:%a' {state} {state}/drop"
+          )
+
+      before = layout_snapshot()
+      machine.succeed("systemd-tmpfiles --create")
+      after = layout_snapshot()
+      assert before == after, (before, after)
     '';
   };
 }
