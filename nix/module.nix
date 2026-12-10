@@ -75,8 +75,62 @@ let
         else lib.concatMap (x: [ "-p" "${key}=${render x}" ]) (if builtins.isList value then value else [ value ]))
       attrs);
 
+  # CRED-01: the one secret map (env name, opnix credential ID, op:// reference),
+  # shared with the dev shell in flake.nix.
+  secretMap = import ./secrets.nix;
+
+  # The module never imports opnix's NixOS module (D-226); it only reacts to the
+  # option surface when the host has imported it. Every reference to
+  # services.onepassword-secrets below is guarded by this.
+  hasOpnix = options.services ? "onepassword-secrets";
+  opnixConfig = config.services.onepassword-secrets;
+
+  # Where opnix writes a credential. The fallback is only reachable when an
+  # assertion has already failed (no opnix module, or opnix disabled).
+  credentialPath = credential:
+    if hasOpnix
+    then opnixConfig.secretPaths.${credential} or "${opnixConfig.outputDir}/${credential}"
+    else "/var/lib/opnix/secrets/${credential}";
+
+  # D-226: PID 1 reads each opnix file into $CREDENTIALS_DIRECTORY (LoadCredential=)
+  # and this script exports the same five env names the code reads today. A
+  # missing or empty credential leaves its name unset, so run_scheduled's
+  # preflight fails closed with secrets_missing and still writes last-run.json
+  # (D-202). It never prints a value, and it is not part of packages.default.
+  withSecrets = pkgs.writeShellApplication {
+    name = "vicmap-with-secrets";
+    text = ''
+      credentials=''${CREDENTIALS_DIRECTORY:-}
+      ${lib.concatMapStringsSep "\n" (secret: ''
+        if [ -n "$credentials" ] && [ -s "$credentials/${secret.credential}" ]; then
+          ${secret.env}=$(< "$credentials/${secret.credential}")
+          export ${secret.env}
+        fi
+      '') secretMap}
+      exec "$@"
+    '';
+  };
+  withSecretsBin = "${withSecrets}/bin/vicmap-with-secrets";
+  launcher = lib.optional cfg.opnix.enable withSecretsBin;
+
+  # CRED-01 concurrency: opnix restarts or reorders units named in its lists, and
+  # a restart would kill a running cycle. The unit must be in none of them.
+  isOurUnit = name: name == "vicmap-database" || name == "vicmap-database.service";
+  opnixServiceNames = services:
+    if builtins.isList services then services else builtins.attrNames services;
+  inOpnixIntegration =
+    hasOpnix && builtins.any isOurUnit opnixConfig.systemdIntegration.services;
+  inOpnixSecrets =
+    hasOpnix
+    && builtins.any (secret: builtins.any isOurUnit (opnixServiceNames secret.services))
+      (builtins.attrValues opnixConfig.secrets);
+  unknownReferences =
+    lib.subtractLists (map (secret: secret.credential) secretMap)
+      (builtins.attrNames cfg.opnix.references);
+
   ordering =
     [ "network-online.target" ]
+    ++ lib.optional cfg.opnix.enable "opnix-secrets.service"
     ++ lib.optional config.services.postgresql.enable "postgresql.target"
     ++ lib.optional cfg.tailscale.enable "tailscaled.service";
 in
@@ -193,6 +247,28 @@ in
       '';
     };
 
+    opnix = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Take the five secrets from opnix files through LoadCredential= instead
+          of environmentFile (D-226). Set exactly one of the two. The host must
+          import opnix's NixOS module and enable services.onepassword-secrets;
+          this module never imports it.
+        '';
+      };
+
+      references = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        description = ''
+          The op:// reference of each credential, keyed by credential ID. Every
+          default comes from nix/secrets.nix and overriding one keeps the rest
+          (the scoped app registration may live in another 1Password item, D-227).
+        '';
+      };
+    };
+
     scheduleCheck = lib.mkOption {
       type = lib.types.package;
       internal = true;
@@ -233,7 +309,8 @@ in
     };
   };
 
-  config = lib.mkIf cfg.enable {
+  config = lib.mkMerge [
+    (lib.mkIf cfg.enable {
     # D-211 / D-221: repository defaults as leaf-level mkDefault, so one
     # overridden key keeps every other; drop_dir follows dropDir.
     services.vicmap-database.settings = lib.mkMerge [
@@ -293,6 +370,46 @@ in
           + "/run/user: ProtectHome=true hides them from the unit.";
       }
       {
+        assertion = (envFile != null) != cfg.opnix.enable;
+        message =
+          "services.vicmap-database: set exactly one secret source, either "
+          + "environmentFile or opnix.enable (both or neither were set).";
+      }
+      {
+        assertion = !cfg.opnix.enable || hasOpnix;
+        message =
+          "services.vicmap-database: opnix.enable needs opnix's NixOS module: "
+          + "import it in the host (this module never imports it).";
+      }
+      {
+        assertion = !cfg.opnix.enable || !hasOpnix || opnixConfig.enable;
+        message =
+          "services.vicmap-database: opnix.enable needs "
+          + "services.onepassword-secrets.enable = true, or no credential file exists.";
+      }
+      {
+        assertion = !inOpnixIntegration;
+        message =
+          "services.vicmap-database: vicmap-database must not be in "
+          + "services.onepassword-secrets.systemdIntegration.services: a secret "
+          + "rotation would restart or stop a running cycle.";
+      }
+      {
+        assertion = !inOpnixSecrets;
+        message =
+          "services.vicmap-database: vicmap-database must not be in any "
+          + "services.onepassword-secrets.secrets.<name>.services: a secret "
+          + "rotation would restart or stop a running cycle.";
+      }
+      {
+        assertion = unknownReferences == [ ];
+        message =
+          "services.vicmap-database: opnix.references has unknown credential IDs: "
+          + lib.concatStringsSep ", " unknownReferences
+          + ". The credentials are "
+          + lib.concatStringsSep ", " (map (secret: secret.credential) secretMap) + ".";
+      }
+      {
         assertion = cfg.package ? passthru.clis;
         message =
           "services.vicmap-database: package must provide passthru.clis (the list "
@@ -306,6 +423,12 @@ in
           + "set dropDir, not settings.operator_zips.drop_dir.";
       }
     ];
+
+    # CRED-01: every default reference is a leaf-level mkDefault, so overriding one
+    # credential keeps the other four.
+    services.vicmap-database.opnix.references = lib.listToAttrs (map
+      (secret: lib.nameValuePair secret.credential (lib.mkDefault secret.reference))
+      secretMap);
 
     # MOD-03: the TOML stays an immutable store file; the unit reads it through
     # the tmpfiles L+ symlink below.
@@ -368,6 +491,13 @@ in
       # running without secrets (preflight is only the backstop).
       // lib.optionalAttrs (cfg.environmentFile != null) {
         EnvironmentFile = cfg.environmentFile;
+      }
+      # D-226: PID 1 reads the opnix files; vicmap-with-secrets exports them.
+      # Keyed by credential, so the order cannot misalign a name and a file.
+      // lib.optionalAttrs cfg.opnix.enable {
+        LoadCredential = map
+          (secret: "${secret.credential}:${credentialPath secret.credential}")
+          secretMap;
       };
 
     # RUN-05 / D-217: the wrapper renders the sandbox above as -p arguments.
@@ -377,7 +507,7 @@ in
       package = cfg.package;
       clis = cfg.package.passthru.clis or [ ];
       runArgs = toRunArgs cfg.sandbox;
-      launcher = [ ];
+      inherit launcher;
     };
     environment.systemPackages = [ (import ./operator-wrapper.nix cfg.wrapperArgs) ];
 
@@ -448,7 +578,9 @@ in
       serviceConfig = cfg.sandbox // {
         Type = "oneshot";
         # The symlink path, never the store target (D-213, D-219).
-        ExecStart = "${cfg.package}/bin/vicmap-run-scheduled --config ${configPath}";
+        ExecStart =
+          lib.concatMapStrings (command: "${command} ") launcher
+          + "${cfg.package}/bin/vicmap-run-scheduled --config ${configPath}";
         # Type=oneshot has no start timeout by default, so set it (D-224).
         TimeoutStartSec = cfg.scheduler.timeout;
         SyslogIdentifier = "vicmap-database";
@@ -470,5 +602,19 @@ in
         Unit = "vicmap-database.service";
       };
     };
-  };
+  })
+
+    # CRED-01 / D-226: the opnix path asks opnix for the five secrets. Defined
+    # only when the host imported opnix's module: an undeclared option is an
+    # evaluation error even under mkIf, so the attrset itself is conditional.
+    # The assertions explain a missing module.
+    (lib.optionalAttrs hasOpnix {
+      services.onepassword-secrets.secrets = lib.mkIf (cfg.enable && cfg.opnix.enable)
+        (lib.listToAttrs (map
+          (secret: lib.nameValuePair secret.credential {
+            reference = cfg.opnix.references.${secret.credential};
+          })
+          secretMap));
+    })
+  ];
 }

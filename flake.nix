@@ -25,25 +25,12 @@
         
         buildOpnix = opnix.packages.${pkgs.stdenv.hostPlatform.system}.default;
 
+        # The dev shell's opnix env call and the NixOS module read the same secret
+        # map (nix/secrets.nix), so the names and op:// references cannot drift.
         opnixEnvConfig = {
           format = "shell";
-          vars = [
-            { name = "O365_AUTH_ID";     reference = "op://nixos-services/vicmap_database_365_credentials/username"; }
-            { name = "O365_AUTH_SECRET"; reference = "op://nixos-services/vicmap_database_365_credentials/password"; }
-            { name = "TENANT_ID";        reference = "op://nixos-services/vicmap_database_365_credentials/tenant_id"; }
-            # D-58/T-03-03: the vicmap_loader role's PostgreSQL password. Only an op://
-            # reference lives here; the value comes from 1Password through opnix exactly
-            # as O365_AUTH_SECRET does above. Never read from vicmap.toml, never appears
-            # in argv. Operator must create this item (03-01-PLAN.md user_setup) --
-            # see 03-01-USER-SETUP.md.
-            { name = "VICMAP_DB_PASSWORD"; reference = "op://nixos-services/vicmap_loader_credentials/password"; }
-            # D-74: the vicmap_reader role's own PostgreSQL password, sourced from
-            # 1Password through opnix exactly as VICMAP_DB_PASSWORD above -- never
-            # from vicmap.toml, never in argv. Operator must create this item
-            # (04-02-PLAN.md user_setup) before the reader-login verification
-            # (04-05) can run.
-            { name = "VICMAP_READER_PASSWORD"; reference = "op://nixos-services/vicmap_reader_credentials/password"; }
-          ];
+          vars = map (secret: { name = secret.env; reference = secret.reference; })
+            (import ./nix/secrets.nix);
         };
 
         # D-50 correction (03-RESEARCH.md Common Pitfall 1): the named `proj-data`

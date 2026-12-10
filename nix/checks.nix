@@ -213,6 +213,30 @@ let
     print(config.load_config(config_path).output_dir)
   '';
 
+  # CRED-01: the opnix path with the real opnix NixOS module (evaluated only,
+  # never built: it builds its own package from a second nixpkgs import).
+  opnixModule = inputs.opnix.nixosModules.default;
+  opnixOnly = extra: evalFixture ([
+    { services.vicmap-database = { environmentFile = lib.mkForce null; opnix.enable = true; }; }
+  ] ++ extra);
+  withOpnix = extra: opnixOnly ([
+    opnixModule
+    { services.onepassword-secrets.enable = true; }
+  ] ++ extra);
+  opnixFixture = withOpnix [ ];
+  opnixOverrideFixture = withOpnix [
+    { services.vicmap-database.opnix.references.vicmapDatabaseO365AuthId = "op://other-vault/scoped-app/username"; }
+  ];
+  # The contract, written out literally so it is independent of nix/secrets.nix.
+  expectedCredentials = [
+    "vicmapDatabaseO365AuthId"
+    "vicmapDatabaseO365AuthSecret"
+    "vicmapDatabaseTenantId"
+    "vicmapDatabaseDbPassword"
+    "vicmapDatabaseReaderPassword"
+  ];
+  secretMap = import ./secrets.nix;
+
   # RUN-05: the operator wrapper, rebuilt around a recording systemd-run. The stub
   # writes its argv NUL-separated to $STUB_LOG and exits with ${STUB_EXIT:-0}.
   recordingStub = pkgs.writeShellScript "recording-systemd-run" ''
@@ -239,7 +263,108 @@ let
   };
   wrapperFixtures = [
     (wrapperFixtureOf "environmentFile" [ "User" "UMask" "ProtectSystem" "EnvironmentFile" ] defaultFixture)
+    (wrapperFixtureOf "opnix" [ "User" "UMask" "ProtectSystem" "LoadCredential" ] opnixFixture)
   ];
+
+  # CRED-01 oracle: the env names come from REQUIRED_SECRET_ENV_VARS parsed with
+  # ast (nothing from the Nix code), and the export script is run for real on a
+  # fake credentials directory.
+  opnixContractScript = pkgs.writeText "opnix-contract.py" ''
+    import ast
+    import json
+    import os
+    import re
+    import subprocess
+    import sys
+    import tempfile
+
+    scheduled_py, secrets_json, script, env_bin, true_bin = sys.argv[1:6]
+    problems = []
+
+    # The credential-to-env pairing, written out literally.
+    pairs = {
+        "vicmapDatabaseO365AuthId": "O365_AUTH_ID",
+        "vicmapDatabaseO365AuthSecret": "O365_AUTH_SECRET",
+        "vicmapDatabaseTenantId": "TENANT_ID",
+        "vicmapDatabaseDbPassword": "VICMAP_DB_PASSWORD",
+        "vicmapDatabaseReaderPassword": "VICMAP_READER_PASSWORD",
+    }
+
+    tree = ast.parse(open(scheduled_py).read())
+    required = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "REQUIRED_SECRET_ENV_VARS" for t in node.targets
+        ):
+            required = [element.value for element in node.value.elts]
+    if required is None or len(required) != 5:
+        sys.exit("could not parse REQUIRED_SECRET_ENV_VARS from scheduled.py: %r" % (required,))
+
+    nix_pairs = {entry["credential"]: entry["env"] for entry in json.load(open(secrets_json))}
+    if nix_pairs != pairs:
+        problems.append("nix/secrets.nix pairs %r, expected %r" % (nix_pairs, pairs))
+    if set(nix_pairs.values()) != set(required):
+        problems.append("nix/secrets.nix env names %r != REQUIRED_SECRET_ENV_VARS %r" % (sorted(nix_pairs.values()), sorted(required)))
+
+    text = open(script).read()
+    exported = re.findall(r"^\s*export ([A-Z][A-Z0-9_]*)\s*$", text, re.M)
+    if sorted(exported) != sorted(required):
+        problems.append("export script exports %r, expected REQUIRED_SECRET_ENV_VARS %r" % (sorted(exported), sorted(required)))
+
+
+    def run_script(directory, command):
+        env = {"PATH": os.environ["PATH"]}
+        if directory is not None:
+            env["CREDENTIALS_DIRECTORY"] = directory
+        return subprocess.run([script] + command, env=env, capture_output=True, text=True)
+
+
+    def environ_of(directory):
+        done = run_script(directory, [env_bin, "-0"])
+        if done.returncode != 0:
+            problems.append("script exited %s: %r" % (done.returncode, done.stderr))
+            return {}
+        return dict(item.split("=", 1) for item in done.stdout.split("\0") if "=" in item)
+
+
+    # Planted, distinct values, so a misaligned pair shows as the wrong value.
+    # Two non-empty (one with trailing newlines), one empty, one missing, one with spaces.
+    values = {
+        "vicmapDatabaseO365AuthId": "planted-id-value\n",
+        "vicmapDatabaseO365AuthSecret": "planted-secret value\n\n",
+        "vicmapDatabaseTenantId": "",
+        "vicmapDatabaseReaderPassword": "  planted-reader  ",
+    }
+    directory = tempfile.mkdtemp()
+    for credential, value in values.items():
+        with open(os.path.join(directory, credential), "w") as handle:
+            handle.write(value)
+    seen = environ_of(directory)
+    for credential, env_name in pairs.items():
+        if credential in values and values[credential] != "":
+            expected = values[credential].rstrip("\n")
+            if seen.get(env_name) != expected:
+                problems.append("%s: exported %r, expected %r" % (env_name, seen.get(env_name), expected))
+        elif env_name in seen:
+            problems.append("%s is set although %s is missing or empty" % (env_name, credential))
+
+    # With no credentials directory at all, nothing is exported and the script still runs.
+    seen = environ_of(None)
+    for env_name in required:
+        if env_name in seen:
+            problems.append("%s is set without a credentials directory" % env_name)
+
+    # It never prints a value: running a silent command leaves stdout and stderr empty.
+    done = run_script(directory, [true_bin])
+    if done.stdout != "" or done.stderr != "" or done.returncode != 0:
+        problems.append("script output on a silent command: %r %r exit %s" % (done.stdout, done.stderr, done.returncode))
+
+    if problems:
+        sys.stderr.write("opnix-contract: problems found:\n  " + "\n  ".join(problems) + "\n")
+        sys.exit(1)
+    print("opnix-contract: %d env names, pairing and export behaviour ok" % len(required))
+  '';
+
 
   # The oracle for the wrapper: it drives the real script with the stub standing
   # in for systemd-run and reads the unit file as plain text.
@@ -461,6 +586,72 @@ in
       cat $out
     '';
 
+  # CRED-01 / D-226: the real opnix module's contract with the unit, evaluated
+  # only, plus the export script's behaviour and the env-name oracle.
+  opnix-contract =
+    let
+      fx = opnixFixture;
+      config = fx.services.vicmap-database;
+      opnixCfg = fx.services.onepassword-secrets;
+      serviceConfig = (unitOf fx).serviceConfig;
+      launcher = config.wrapperArgs.launcher;
+      execStart =
+        "${builtins.head launcher} ${config.package}/bin/vicmap-run-scheduled "
+        + "--config /var/lib/vicmap-database/vicmap.toml";
+      namesIn = services: if builtins.isList services then services else builtins.attrNames services;
+      ours = name: name == "vicmap-database" || name == "vicmap-database.service";
+      overridden = opnixOverrideFixture.services.onepassword-secrets.secrets;
+      problems =
+        expect "the real opnix module is missing"
+          (opnixCfg.enable && opnixCfg.secretPaths != { })
+        ++ expect "LoadCredential is not exactly the five credential:path strings"
+          ((serviceConfig.LoadCredential or null)
+            == map (credential: "${credential}:${opnixCfg.secretPaths.${credential}}") expectedCredentials)
+        ++ lib.concatMap
+          (credential: expect "${credential} does not match the opnix name rule"
+            (builtins.match "^[a-z][a-zA-Z0-9]*$" credential != null))
+          expectedCredentials
+        ++ expect "EnvironmentFile is present" (!(serviceConfig ? EnvironmentFile))
+        ++ expect "the launcher is not the single vicmap-with-secrets script"
+          (builtins.length launcher == 1 && lib.hasSuffix "/bin/vicmap-with-secrets" (builtins.head launcher))
+        ++ expect "ExecStart is ${execStart}, got ${serviceConfig.ExecStart}" (serviceConfig.ExecStart == execStart)
+        ++ lib.concatMap
+          (entry: expect "secrets.${entry.credential}.reference differs from nix/secrets.nix"
+            (opnixCfg.secrets.${entry.credential}.reference == entry.reference))
+          secretMap
+        ++ expect "opnix-secrets.service is missing from after" (has (unitOf fx).after "opnix-secrets.service")
+        ++ expect "opnix-secrets.service is missing from wants" (has (unitOf fx).wants "opnix-secrets.service")
+        ++ expect "vicmap-database is in systemdIntegration.services"
+          (!(builtins.any ours opnixCfg.systemdIntegration.services))
+        ++ lib.concatMap
+          (name: expect "vicmap-database is in secrets.${name}.services"
+            (!(builtins.any ours (namesIn opnixCfg.secrets.${name}.services))))
+          (builtins.attrNames opnixCfg.secrets)
+        ++ expect "opnix fixture has failed assertions" (failedMessages fx == [ ])
+        ++ expect "the override reference did not reach the opnix secret"
+          (overridden.vicmapDatabaseO365AuthId.reference == "op://other-vault/scoped-app/username")
+        ++ expect "the override changed another credential"
+          (overridden.vicmapDatabaseO365AuthSecret.reference
+            == "op://nixos-services/vicmap_database_365_credentials/password")
+        ++ expect "references override fixture has failed assertions" (failedMessages opnixOverrideFixture == [ ]);
+    in
+    pkgs.runCommand "vicmap-opnix-contract"
+      {
+        nativeBuildInputs = [ pkgs.python3 ];
+        PROBLEMS = lib.concatStringsSep "\n" problems;
+      }
+      ''
+        if [ -n "$PROBLEMS" ]; then
+          echo "opnix-contract: problems found:" >&2
+          printf '%s\n' "$PROBLEMS" >&2
+          exit 1
+        fi
+        python3 ${opnixContractScript} ${../vicmap_acquire/scheduled.py} \
+          ${pkgs.writeText "secrets.json" (builtins.toJSON secretMap)} \
+          ${builtins.head launcher} ${pkgs.coreutils}/bin/env ${pkgs.coreutils}/bin/true > $out
+        cat $out
+      '';
+
   # MOD-05 / T-12-08: the rendered unit file is parsed and scored by systemd
   # itself, offline, and its load-bearing lines are pinned.
   unit-verify = pkgs.runCommand "vicmap-unit-verify"
@@ -616,6 +807,27 @@ in
           (!(builtins.any (m: lib.hasInfix marker m) (failedMessages fixture)));
       refusedDrop = value: refused "dropDir ${value}" "dropDir" (withDropDir value);
       refusedEnv = label: value: refused "environmentFile ${label}" "environmentFile" (withEnvFile value);
+      # CRED-01: the secret-source rules. Each fixture changes one thing.
+      noSource = evalFixture [ { services.vicmap-database.environmentFile = lib.mkForce null; } ];
+      bothSources = evalFixture [ { services.vicmap-database.opnix.enable = true; } ];
+      opnixWithoutModule = opnixOnly [ ];
+      opnixModuleDisabled = opnixOnly [ opnixModule ];
+      inIntegration = withOpnix [ { services.onepassword-secrets.systemdIntegration.services = [ "vicmap-database" ]; } ];
+      inSecretList = withOpnix [
+        { services.onepassword-secrets.secrets.other = { reference = "op://v/i/f"; services = [ "vicmap-database" ]; }; }
+      ];
+      inSecretAttrs = withOpnix [
+        { services.onepassword-secrets.secrets.other = { reference = "op://v/i/f"; services = { vicmap-database = { }; }; }; }
+      ];
+      inSecretUnitName = withOpnix [
+        { services.onepassword-secrets.secrets.other = { reference = "op://v/i/f"; services = [ "vicmap-database.service" ]; }; }
+      ];
+      unknownReference = withOpnix [ { services.vicmap-database.opnix.references.nonesuch = "op://x/y/z"; } ];
+      sourceRule = label: fixture:
+        refused label "exactly one secret source" fixture
+        ++ expect "${label}: the message does not name both options"
+          (builtins.any (m: lib.hasInfix "environmentFile" m && lib.hasInfix "opnix.enable" m && lib.hasInfix "exactly one" m)
+            (failedMessages fixture));
     in
     failIfAny "vicmap-module-assertions" (
       accepted "default fixture" defaultFixture
@@ -642,6 +854,18 @@ in
       ]
       ++ refused "operator_zips.drop_dir mismatch" "operator_zips.drop_dir"
         (withSettings { operator_zips.drop_dir = "/elsewhere"; })
+      ++ accepted "opnix fixture" opnixFixture
+      ++ accepted "opnix references override" opnixOverrideFixture
+      ++ sourceRule "both sources" bothSources
+      ++ sourceRule "neither source" noSource
+      ++ refused "opnix.enable without the opnix module" "import it in the host" opnixWithoutModule
+      ++ refused "opnix.enable with services.onepassword-secrets disabled"
+        "services.onepassword-secrets.enable" opnixModuleDisabled
+      ++ refused "unit in systemdIntegration.services" "systemdIntegration.services" inIntegration
+      ++ refused "unit in a secret's services (list)" "secrets.<name>.services" inSecretList
+      ++ refused "unit in a secret's services (attrset)" "secrets.<name>.services" inSecretAttrs
+      ++ refused "unit.service in a secret's services" "secrets.<name>.services" inSecretUnitName
+      ++ refused "unknown opnix.references key" "opnix.references" unknownReference
     );
 
   # D-223: the schedule options are validated by systemd itself. Both derivations
