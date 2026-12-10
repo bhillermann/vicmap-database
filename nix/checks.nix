@@ -237,6 +237,153 @@ let
   ];
   secretMap = import ./secrets.nix;
 
+  # PKG-03 / SC3 (store side): planted markers in every accepted input, and a
+  # mutant that leaks. A pure evaluation cannot see runtime file contents, so the
+  # scan is structural: where may each marker appear, and where must it not.
+  plantedPath = "/run/keys/PLANTED-MARKER-PATH";
+  plantedP1 = evalFixture [ { services.vicmap-database.environmentFile = lib.mkForce plantedPath; } ];
+  plantedP2 = withOpnix [
+    {
+      services.vicmap-database.opnix.references =
+        lib.genAttrs expectedCredentials (credential: "op://planted-vault/PLANTED-REF-MARKER/${credential}");
+    }
+  ];
+  plantedMutant = evalFixture [
+    {
+      services.vicmap-database.environmentFile = lib.mkForce plantedPath;
+      systemd.services.vicmap-database.environment.O365_AUTH_SECRET = "PLANTED-VALUE-MARKER";
+    }
+  ];
+  plantedEntry = name: expect: fixture:
+    let
+      vicmap = fixture.services.vicmap-database;
+      launcher = vicmap.wrapperArgs.launcher;
+    in
+    {
+      inherit name expect;
+      service = "${unitDirOf fixture}/vicmap-database.service";
+      timer = "${fixture.systemd.units."vicmap-database.timer".unit}/vicmap-database.timer";
+      config = "${vicmap.configFile}";
+      wrapper = "${shippedWrapperOf fixture}/bin/vicmap-database";
+      export = if launcher == [ ] then "" else builtins.head launcher;
+      closure = "${pkgs.closureInfo { rootPaths = [ vicmap.package vicmap.configFile ]; }}/store-paths";
+    };
+
+  plantedScript = pkgs.writeText "planted-secret.py" ''
+    import json
+    import re
+    import subprocess
+    import sys
+
+    config = json.load(open(sys.argv[1]))
+    path_marker = "PLANTED-MARKER-PATH"
+    ref_marker = "PLANTED-REF-MARKER"
+    value_marker = "PLANTED-VALUE-MARKER"
+    names = config["envNames"]
+    closure_cache = {}
+
+
+    def read(path):
+        with open(path, errors="replace") as handle:
+            return handle.read()
+
+
+    def closure_hits(store_paths_file):
+        # Every file of the closure, binary files included: names only.
+        if store_paths_file not in closure_cache:
+            paths = open(store_paths_file).read().split()
+            hits = []
+            for start in range(0, len(paths), 100):
+                done = subprocess.run(
+                    ["grep", "-rlaF", "-e", path_marker, "-e", ref_marker, "-e", value_marker, "-e", "op://"]
+                    + paths[start:start + 100],
+                    capture_output=True,
+                    text=True,
+                )
+                if done.returncode not in (0, 1):
+                    sys.exit("grep over the closure failed: " + done.stderr)
+                hits.extend(done.stdout.split())
+            closure_cache[store_paths_file] = (len(paths), hits)
+        return closure_cache[store_paths_file]
+
+
+    def scan(entry):
+        found = []
+        service = read(entry["service"])
+        timer = read(entry["timer"])
+        toml = read(entry["config"])
+        wrapper = read(entry["wrapper"])
+        export = read(entry["export"]) if entry["export"] else ""
+        label = entry["name"]
+
+        # The environment file path is allowed on the EnvironmentFile= line only.
+        for line in service.splitlines():
+            if path_marker in line and not line.startswith("EnvironmentFile="):
+                found.append("%s: environment file marker on a unit line other than EnvironmentFile=" % label)
+        if path_marker in timer:
+            found.append("%s: environment file marker in the timer" % label)
+        for argument in re.sub(r"EnvironmentFile=[^\s\"]*" + path_marker + r"[^\s\"]*", "", wrapper).split():
+            if path_marker in argument:
+                found.append("%s: environment file marker in the wrapper outside an EnvironmentFile= argument" % label)
+        for what, text in (("rendered TOML", toml), ("export script", export)):
+            if path_marker in text:
+                found.append("%s: environment file marker in the %s" % (label, what))
+
+        # An op:// reference never reaches a rendered text.
+        for what, text in (
+            ("unit", service), ("timer", timer), ("rendered TOML", toml),
+            ("wrapper", wrapper), ("export script", export),
+        ):
+            if ref_marker in text or "op://" in text:
+                found.append("%s: op:// reference in the %s" % (label, what))
+
+        # No secret env name in the unit or the wrapper; in the export script only
+        # as its file-read assignment or its export.
+        for name in names:
+            for what, text in (("unit", service), ("wrapper", wrapper)):
+                if name in text:
+                    found.append("%s: secret name %s in the %s" % (label, name, what))
+            for line in export.splitlines():
+                if name in line and not (
+                    re.fullmatch(r"\s*" + name + r"=\$\(< \"[^\"]*\"\)", line)
+                    or re.fullmatch(r"\s*export " + name, line)
+                ):
+                    found.append("%s: secret name %s on an unexpected export script line" % (label, name))
+
+        # A planted value appears nowhere scanned.
+        for what, text in (
+            ("unit", service), ("timer", timer), ("rendered TOML", toml),
+            ("wrapper", wrapper), ("export script", export),
+        ):
+            if value_marker in text:
+                found.append("%s: planted value in the %s" % (label, what))
+
+        count, hits = closure_hits(entry["closure"])
+        if count < 100:
+            found.append("%s: closure has only %d paths (vacuous scan)" % (label, count))
+        for hit in hits:
+            found.append("%s: marker or op:// reference in closure file %s" % (label, hit))
+        return found
+
+
+    wrong = []
+    outcomes = []
+    for entry in config["fixtures"]:
+        found = scan(entry)
+        outcome = "fail" if found else "pass"
+        outcomes.append("%s %s" % (entry["name"], outcome))
+        if outcome != entry["expect"]:
+            wrong.append("%s: scan %sed, expected it to %s: %s" % (entry["name"], outcome, entry["expect"], found))
+        elif found:
+            print("%s violations, as the negative control requires:" % entry["name"])
+            for item in found:
+                print("  " + item)
+    if wrong:
+        sys.stderr.write("planted-secret: problems found:\n  " + "\n  ".join(wrong) + "\n")
+        sys.exit(1)
+    print("\n".join(outcomes))
+  '';
+
   # RUN-05: the operator wrapper, rebuilt around a recording systemd-run. The stub
   # writes its argv NUL-separated to $STUB_LOG and exits with ${STUB_EXIT:-0}.
   recordingStub = pkgs.writeShellScript "recording-systemd-run" ''
@@ -585,6 +732,88 @@ in
         ${shippedWrapperOf defaultFixture}/bin/vicmap-database > $out
       cat $out
     '';
+
+  # PKG-03 / SC3 (store side): P1 (environmentFile) and P2 (opnix) must scan clean
+  # and the mutant M, which puts a value in the unit's environment, must not.
+  planted-secret = pkgs.runCommand "vicmap-planted-secret"
+    { nativeBuildInputs = [ pkgs.python3 pkgs.gnugrep ]; }
+    ''
+      python3 ${plantedScript} ${pkgs.writeText "planted-secret.json" (builtins.toJSON {
+        envNames = map (entry: entry.env) secretMap;
+        fixtures = [
+          (plantedEntry "P1" "pass" plantedP1)
+          (plantedEntry "P2" "pass" plantedP2)
+          (plantedEntry "M" "fail" plantedMutant)
+        ];
+      })} > $out
+      cat $out
+    '';
+
+  # PKG-03: the packaged CLI and interpreter run from an empty environment in a
+  # fresh directory outside the repository. The probe is the one from
+  # tests/test_packaged_smoke.py.
+  smoke-env-i =
+    let
+      probe = pkgs.writeText "smoke-probe.py" ''
+        import importlib, json, os, shutil, subprocess
+        proj_data = os.environ.get("PROJ_DATA", "")
+        ogr = subprocess.run(["ogrinfo", "--version"], capture_output=True, text=True)
+        imports = {}
+        for name in ("pyogrio", "pyproj", "psycopg", "O365", "html5lib"):
+            try:
+                importlib.import_module(name)
+                imports[name] = "ok"
+            except Exception as error:
+                imports[name] = repr(error)
+        print(json.dumps({
+            "ogrinfo": shutil.which("ogrinfo"),
+            "proj_data": proj_data,
+            "proj_db": os.path.isfile(os.path.join(proj_data, "proj.db")),
+            "grid": os.path.isfile(os.path.join(proj_data, "au_icsm_GDA94_GDA2020_conformal_and_distortion.tif")),
+            "ogrinfo_returncode": ogr.returncode,
+            "ogrinfo_version": ogr.stdout.strip(),
+            "imports": imports,
+            "pythonpath": os.environ.get("PYTHONPATH"),
+        }))
+      '';
+      verdict = pkgs.writeText "smoke-verdict.py" ''
+        import json
+        import sys
+
+        probe = json.load(sys.stdin)
+        problems = []
+        if probe["ogrinfo_returncode"] != 0:
+            problems.append("ogrinfo exited %s" % probe["ogrinfo_returncode"])
+        if probe["proj_db"] is not True:
+            problems.append("proj.db is not in PROJ_DATA %s" % probe["proj_data"])
+        if probe["grid"] is not True:
+            problems.append("the ICSM grid is not in PROJ_DATA %s" % probe["proj_data"])
+        for name, state in probe["imports"].items():
+            if state != "ok":
+                problems.append("import %s: %s" % (name, state))
+        if len(probe["imports"]) != 5:
+            problems.append("expected 5 imports, got %r" % sorted(probe["imports"]))
+        if probe["pythonpath"] is not None:
+            problems.append("PYTHONPATH leaked: %r" % probe["pythonpath"])
+        if problems:
+            sys.exit("smoke-env-i: problems found:\n  " + "\n  ".join(problems))
+        print("smoke-env-i: ogrinfo %s, proj.db and grid present, 5 imports ok" % probe["ogrinfo_version"])
+      '';
+    in
+    pkgs.runCommand "vicmap-smoke-env-i" { nativeBuildInputs = [ pkgs.python3 ]; }
+      ''
+        set -eu
+        work=$(mktemp -d)
+        cd "$work"
+        help=$(env -i ${package}/bin/vicmap-run-scheduled --help)
+        case "$help" in
+          *--config*) ;;
+          *) echo "smoke-env-i: --help output lacks --config" >&2; exit 1 ;;
+        esac
+        env -i ${package}/bin/vicmap-python -c "$(cat ${probe})" > probe.json
+        python3 ${verdict} < probe.json > $out
+        cat $out
+      '';
 
   # CRED-01 / D-226: the real opnix module's contract with the unit, evaluated
   # only, plus the export script's behaviour and the env-name oracle.
