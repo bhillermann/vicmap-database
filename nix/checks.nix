@@ -56,6 +56,9 @@ let
     { services.vicmap-database.settings.scheduled.keep_superseded = 2; }
   ];
 
+  # The directory holding the rendered vicmap-database.service for a fixture.
+  unitDirOf = fixture: fixture.systemd.units."vicmap-database.service".unit;
+
   configOf = fixture: fixture.services.vicmap-database.configFile;
   package = defaultFixture.services.vicmap-database.package;
 
@@ -195,6 +198,61 @@ in
       check default ${configOf defaultFixture}
       check override ${configOf loaderOverrideFixture}
       touch $out
+    '';
+
+  # MOD-05 / T-12-08: the rendered unit file is parsed and scored by systemd
+  # itself, offline, and its load-bearing lines are pinned.
+  unit-verify = pkgs.runCommand "vicmap-unit-verify"
+    { nativeBuildInputs = [ pkgs.systemd pkgs.gnugrep ]; }
+    ''
+      set -u
+      unitdir=${unitDirOf defaultFixture}
+      unit=$unitdir/vicmap-database.service
+      test -f "$unit" || { echo "no unit file at $unit" >&2; exit 1; }
+
+      # The build sandbox has no /run, which the system scope mkdirs and
+      # cannot create; the user scope uses XDG_RUNTIME_DIR instead. It parses
+      # the same unit text and scores a little stricter (3.0 here against 2.8
+      # in the system scope on the host), so it is the conservative gate.
+      # Ordering units are absent from the sandbox: give verify the shipped
+      # ones so only a real parse problem is reported.
+      export SYSTEMD_UNIT_PATH=$unitdir:${pkgs.systemd}/example/systemd/system
+      export XDG_RUNTIME_DIR=$PWD/xdg; mkdir -m 0700 $XDG_RUNTIME_DIR
+      problems=0
+      if ! systemd-analyze --user verify --man=no "$unit" 2> verify.err; then
+        echo "systemd-analyze verify failed:" >&2; cat verify.err >&2; problems=1
+      fi
+      if grep -E "Unknown key name|Unknown lvalue|Failed to parse|Unknown section" verify.err; then
+        echo "verify reported an unknown or unparsable key" >&2; problems=1
+      fi
+
+      mkdir -p $out
+      if ! systemd-analyze --user security --offline=true --threshold=35 "$unit" > $out/security.txt 2>&1; then
+        echo "systemd-analyze security is above the threshold of 3.5:" >&2
+        cat $out/security.txt >&2; problems=1
+      fi
+      grep "Overall exposure level" $out/security.txt | tee $out/exposure.txt
+
+      for line in \
+        Type=oneshot TimeoutStartSec=4h X-RestartIfChanged=false X-StopIfChanged=false \
+        LogRateLimitIntervalSec=0 UMask=0027 ProtectSystem=strict NoNewPrivileges=true \
+        CapabilityBoundingSet= RestrictAddressFamilies=AF_UNIX \
+        RestrictAddressFamilies=AF_INET RestrictAddressFamilies=AF_INET6; do
+        if ! grep -qxF -- "$line" "$unit"; then
+          echo "missing unit line: $line" >&2; problems=1
+        fi
+      done
+      for prefix in MemoryDenyWriteExecute= SystemCallFilter= DynamicUser=; do
+        if grep -q "^$prefix" "$unit"; then
+          echo "forbidden unit line: $prefix" >&2; problems=1
+        fi
+      done
+      # Exactly the three families, no fourth (D-228).
+      count=$(grep -c "^RestrictAddressFamilies=" "$unit" || true)
+      if [ "$count" != 3 ]; then
+        echo "expected 3 RestrictAddressFamilies lines, got $count" >&2; problems=1
+      fi
+      exit $problems
     '';
 }
 // import ./vm-test.nix { inherit pkgs lib self; }

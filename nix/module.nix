@@ -146,6 +146,46 @@ in
         # Absolute: systemd-run -p rejects %S here (12-RESEARCH Pattern 1).
         WorkingDirectory = stateDir;
         Environment = [ "PYTHONUNBUFFERED=1" ];
+
+        # Hardening (12-RESEARCH Pattern 6; scored 2.8 OK offline). It lives
+        # only here, so the unit and the 12-04 wrapper cannot drift (D-217).
+        # SCHED-F2: MemoryDenyWriteExecute and SystemCallFilter stay off until a
+        # VM probe proves GDAL, PROJ, pyogrio and psycopg under them; never
+        # DynamicUser (the state directory persists).
+        NoNewPrivileges = true;
+        CapabilityBoundingSet = "";
+        PrivateTmp = true;
+        PrivateDevices = true;
+        ProtectSystem = "strict"; # StateDirectory stays writable
+        ProtectHome = true;
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectKernelLogs = true;
+        ProtectControlGroups = true;
+        ProtectClock = true;
+        ProtectHostname = true;
+        ProtectProc = "invisible";
+        ProcSubset = "pid";
+        # D-228: TCP to 127.0.0.1 plus Graph and S3 egress; AF_NETLINK only if
+        # the SC5 live run proves it is needed.
+        RestrictAddressFamilies = [ "AF_UNIX" "AF_INET" "AF_INET6" ];
+        RestrictNamespaces = true;
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
+        LockPersonality = true;
+        RemoveIPC = true;
+        SystemCallArchitectures = "native";
+        # A polite neighbour (Claude's discretion); live wall time against the
+        # measured 55m41s decides whether idle IO is too slow.
+        Nice = 10;
+        IOSchedulingClass = "idle";
+        # MOD-05: journald must not drop evidence from a long cycle.
+        LogRateLimitIntervalSec = 0;
+      }
+      # A drop folder outside the state dir is not writable under
+      # ProtectSystem=strict unless named (D-221).
+      // lib.optionalAttrs (!(lib.hasPrefix "${stateDir}/" cfg.dropDir)) {
+        ReadWritePaths = [ cfg.dropDir ];
       }
       # No leading dash: a missing file fails the unit loudly rather than
       # running without secrets (preflight is only the backstop).
