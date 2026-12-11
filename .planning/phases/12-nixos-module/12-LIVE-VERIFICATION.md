@@ -236,34 +236,64 @@ They do not decide SC5; record what you see in section 6.
 
 ## 5. Acceptance table (SC5)
 
-Claude fills Observed and Result from the operator's paste only (Task 3).
+Filled by Claude on 2026-12-11 from the operator's pasted evidence only (plan
+12-06 Task 3). Times are the server's local time (AEDT, UTC+11) unless marked
+UTC. Order IDs, counts and exit statuses are copied from the paste; nothing else.
 
 | Check | Expected | Observed | Result |
 |-------|----------|----------|--------|
-| SC5-1 unit result and journal | `systemctl show` `Result=success` (or `ExecMainStatus=0`) with a completed outcome, and exactly one `run_finished` line since the start | | |
-| SC5-2 last-run.json | `schema_version` 1, owner `vicmap-database`, `finished_at` after the start time | | |
-| SC5-3 inbox read with the scoped credential | `failure_codes` holds no mailbox, Graph or authentication code (`graph_auth_failed`, `mailbox_access_failed`, `graph_scan_failed`) and no `secrets_missing` | | |
-| SC5-4 the nine expired orders | none of 1MJGW0, 9MR244, AOO7CK, JDOV8L, L6FDRA, NV0EFW, RJQ9XM, RWF5Z3, ZALMZM is an `awaiting_operator_zip` standing action and `drop/` no longer holds their zips; `ls` before the start showed nine | | |
-| SC5-5 wrapper | `show-audit` and `prune-artifacts` exit with the CLI's own status; `show-audit --conf /etc/passwd` exits 2 | | |
-| SC5-6 no root-owned files | `find /var/lib/vicmap-database -user root ! -type l` prints nothing | | |
-| SC5-7 operator reads without sudo | `last-run.json` and `standing.json` read as the operator's own login | | |
-| SC5-8 old credential not in use | the sha256 12-hex prefix of the server's client ID differs from the old tenant-wide client ID's | | |
+| SC5-1 unit result and journal | `systemctl show` `Result=success` (or `ExecMainStatus=0`) with a completed outcome, and exactly one `run_finished` line since the start | `Result=success`, `ExecMainStatus=0`, start 2026-12-11 11:49:03, exit 12:15:07. `run_finished` count 1: `exit_code` 0, `outcome` `completed_with_standing_actions`, `failed_order_count` 0, `failure_codes` empty, `standing_codes` `unclassified_mail`; steps retention ok, batch ok, completion standing, staging_prune ok | PASS |
+| SC5-2 last-run.json | `schema_version` 1, owner `vicmap-database`, `finished_at` after the start time | `schema_version` 1; owner:group:mode `vicmap-database:vicmap-database:644`; `started_at` 2026-12-11T00:49:03Z, `finished_at` 2026-12-11T01:15:07Z (UTC; 26m04s after the start); `exit_code` 0, `last_success` equal to `finished_at` | PASS |
+| SC5-3 inbox read with the scoped credential | `failure_codes` holds no mailbox, Graph or authentication code (`graph_auth_failed`, `mailbox_access_failed`, `graph_scan_failed`) and no `secrets_missing` | `failure_codes` empty in both `run_finished` and `last-run.json`; every step's `codes` empty except the completion step's `unclassified_mail` (a standing mailbox-scan condition, not a Graph or authentication code). The batch step ended `ok` and the audit lists 22 orders published by email download on 2026-12-11 in this run, so the inbox was read and downloaded from with the credential the unit loaded | PASS |
+| SC5-4 the nine expired orders | none of 1MJGW0, 9MR244, AOO7CK, JDOV8L, L6FDRA, NV0EFW, RJQ9XM, RWF5Z3, ZALMZM is an `awaiting_operator_zip` standing action and `drop/` no longer holds their zips; `ls` before the start showed nine | Before the start (11:46) `drop/` held nine `Order_*.zip` files for exactly those nine IDs, all mode 644, group `vicmap-database`. After the run `drop/` is empty. `standing_order_ids` is empty and the only standing code is `unclassified_mail`. `show-audit` lists all nine as `operator_zip` origin, `skipped_published` with reason `already_published` | PASS |
+| SC5-5 wrapper | `show-audit` and `prune-artifacts` exit with the CLI's own status; `show-audit --conf /etc/passwd` exits 2 | `show-audit` exit 0; `prune-artifacts` exit 0 (list mode: `reviewed_count` 24, `candidate_count` 0, `deleted_count` 0, `anomaly_count` 0); `show-audit --conf /etc/passwd` refused by the wrapper, exit 2 | PASS |
+| SC5-6 no root-owned files | `find /var/lib/vicmap-database -user root ! -type l` prints nothing | no output | PASS |
+| SC5-7 operator reads without sudo | `last-run.json` and `standing.json` read as the operator's own login | both read with `cat` as the operator's login, no sudo; `standing.json` holds one condition, `unclassified_mail`, key `scan`, first seen 2026-12-11T00:49:03Z (UTC) | PASS |
+| SC5-8 old credential not in use | the sha256 12-hex prefix of the server's client ID differs from the old tenant-wide client ID's | server `vicmapDatabaseO365AuthId` `765632e16fed`; old tenant-wide item `716af9f14044`; the prefixes differ. (An earlier attempt printed `e3b0c44298fc`, the hash of empty input, because `op` was not installed on the server; discarded and redone.) | PASS |
+
+Scope of SC5-8: it proves the deployed client ID is not the old tenant-wide one.
+It does not by itself prove the Exchange RBAC scoping of the new credential;
+SC5-3 shows the inbox was read successfully with it, and Phase 13 owns the
+formal 202/403 acceptance of the scoping (D-227).
 
 Further observations (do not decide SC5):
 
 | Observation | Expected | Observed |
 |-------------|----------|----------|
-| Wall time (E9) | near 55m41s, under 4h | |
-| Catch-up at activation (A7) | none: `inactive` and zero `run_finished` lines before the hand start | |
-| AF_NETLINK / name resolution (A4) | no network or name-resolution failure code | |
-| IOSchedulingClass=idle (A6) | wall time not much above 75 minutes | |
-| OBS-1 address families on the transient unit | `AF_INET ok`, AF_NETLINK refused (errno 97) | |
-| OBS-2 opnix rotation during the run | `InvocationID` unchanged (or skipped) | |
+| Wall time (E9) | near 55m41s, under 4h | 26m04s (11:49:03 to 12:15:07), about 47% of the 55m41s baseline and well inside the 4h cap (D-224). The run published 22 orders by email download; the byte volume was not recorded, so the comparison with the 4.97 GB baseline cycle is indicative |
+| Catch-up at activation (A7) | none: `inactive` and zero `run_finished` lines before the hand start | None. The operator confirms `list-timers` showed the next elapse at the coming 02:00 and no run fired at activation. The `is-active` and journal-count outputs were not pasted, so this rests on the operator's confirmation. A7 holds: `Persistent=true` did not fire on first activation |
+| AF_NETLINK / name resolution (A4) | no network or name-resolution failure code | None: `failure_codes` empty. The unit's `RestrictAddressFamilies` is `AF_UNIX AF_INET AF_INET6` (no `AF_NETLINK`) and both the Graph read and the 22 downloads succeeded. A4 holds on the real host |
+| IOSchedulingClass=idle (A6) | wall time not much above 75 minutes | `IOSchedulingClass=idle` is in the deployed unit; wall time 26m04s, far below 75 minutes. A6 holds |
+| OBS-1 address families on the transient unit | `AF_INET ok`, AF_NETLINK refused (errno 97) | `AF_INET ok`; the AF_NETLINK socket raised `OSError: [Errno 97] Address family not supported by protocol`, exit 1. The wrapper's context applies the same restriction as the unit |
+| OBS-2 opnix rotation during the run | `InvocationID` unchanged (or skipped) | PARTIAL. Done after the run had ended (unit `inactive`/`dead`): the `InvocationID` was identical before and after `sudo systemctl restart opnix-secrets.service`, and the state stayed `inactive`/`dead` both times. This shows the opnix restart does not start or otherwise affect the unit. It does NOT observe rotation during a running cycle, which remains unobserved on real hardware (the VM proved the contract in 12-05) |
+
+Also visible in the deployed unit (`systemctl cat`, relevant lines): five
+`LoadCredential=` lines from the opnix secrets directory, `After=`/`Wants=`
+`opnix-secrets.service`, `ProcSubset=pid`, and no `EnvironmentFile=`.
 
 ## 6. Gaps and sign-off
 
-Filled in by Task 3. Every FAIL row gets an entry here with the evidence and the
-suspected cause; a fix becomes a gap-closure plan (`/gsd-plan-phase --gaps`), and
-`nix/` is not edited in plan 12-06.
+**Gaps:** none. All eight SC5 rows are PASS, so there is no gap-closure plan to
+raise from this run, and `nix/` was not edited in plan 12-06.
 
-_Not yet run._
+**Follow-up to note (not an SC5 failure):** the run ended
+`completed_with_standing_actions` because the completion scan raised the
+standing condition `unclassified_mail` (first seen 2026-12-11T00:49:03Z UTC,
+`escalated` false, no order ID). It is a mailbox-scan condition, not a Graph or
+authentication failure. The operator should look at what the scan could not
+classify; per the standing-action policy a standing condition that is not
+resolved escalates after `standing_escalation_days = 14`. The mail contents are
+not part of this record.
+
+**SC5 verdict:** PASS (8 of 8). On the real work server the wrapper ran the CLIs
+as the service user against the state dir and config (exit statuses passed
+through, `--conf` refused with 2), left no root-owned files, and the
+hand-started unit completed (`Result=success`, one `run_finished` line,
+`last-run.json` written by `vicmap-database` and read by the operator without
+sudo), reading the inbox with a credential that is not the old tenant-wide one.
+
+Sign-off, 2026-12-11: the operator deployed the module to the work server,
+seeded `drop/` with the nine expired orders' zips before the first start,
+hand-started the unit and pasted the evidence; the operator confirmed the
+timer's next elapse and that no catch-up run fired at activation. Claude
+recorded the rows above from that paste only.
