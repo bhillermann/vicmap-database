@@ -2,20 +2,20 @@
 gsd_state_version: "1.0"
 milestone: v0.3
 milestone_name: Scheduling
-current_phase: 12
-current_phase_name: NixOS Module
-status: verifying
-stopped_at: Completed 12-06-PLAN.md
-last_updated: "2026-12-11T02:31:35.432Z"
-last_activity: 2026-12-10
-last_activity_desc: Phase 12 execution started
-state_head: d15f4dfeda10781cf2488b9dc14933c1e4f8d5bc
+current_phase: 13 — Scoped Credential and Failure Email
+current_phase_name: Scoped Credential and Failure Email
+status: planning
+stopped_at: Phase 12 complete, ready to plan Phase 13
+last_updated: "2026-12-11T02:42:56.903Z"
+last_activity: 2026-12-11
+last_activity_desc: Phase 12 complete, transitioned to Phase 13
+state_head: 35a9ad051cb4439f7865471d8b2ca6419b4576b1
 progress:
   total_phases: 5
-  completed_phases: 1
+  completed_phases: 2
   total_plans: 16
   completed_plans: 16
-  percent: 20
+  percent: 40
 ---
 
 # Session State
@@ -30,8 +30,8 @@ See: .planning/PROJECT.md (updated 2026-12-07)
 ## Position
 
 **Milestone:** v0.3 Scheduling
-**Current phase:** 12
-**Status:** Phase complete — ready for verification
+**Current phase:** 13 — Scoped Credential and Failure Email
+**Status:** Ready to plan
 
 ## Session Log
 
@@ -48,17 +48,17 @@ See: .planning/PROJECT.md (updated 2026-12-07)
 ## Current Position
 
 Phase: 12 (NixOS Module) — EXECUTING
-Plan: 6 of 6
+Plan: Not started
 Status: Phase complete — ready for verification
-Last activity: 2026-12-10 — Phase 12 execution started
+Last activity: 2026-12-11 — Phase 12 complete, transitioned to Phase 13
 
-Progress: [██░░░░░░░░] 20%
+Progress: [████░░░░░░] 40%
 
 
 ## Session
 
 **Last session:** 2026-12-11T02:31:35.345Z
-**Stopped at:** Completed 12-06-PLAN.md
+**Stopped at:** Phase 12 complete, ready to plan Phase 13
 **Resume file:** None
 
 Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention now also covers `runs/` under RET-04 and D-216, so they become would_delete once 14 days old)

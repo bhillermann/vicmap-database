@@ -36,7 +36,7 @@
 **Milestone Goal:** The repo can be added as a flake input on the server, where `services.vicmap-database` options produce a hardened systemd timer. The timer runs retention, the batch, the completion check and the staging prune unattended, and failures arrive by email.
 
 - [x] **Phase 11: Packaged Scheduled Run** - One packaged `run_scheduled` command runs retention, the batch, the completion check and the staging prune outside the dev shell, with a documented exit contract, `last-run.json` and a `run_finished` event (completed 2026-12-07)
-- [ ] **Phase 12: NixOS Module** - `services.vicmap-database` produces a hardened timer and oneshot service under a static user, with TOML settings, secrets kept out of the store, an operator wrapper, offline flake checks and a VM test
+- [x] **Phase 12: NixOS Module** - `services.vicmap-database` produces a hardened timer and oneshot service under a static user, with TOML settings, secrets kept out of the store, an operator wrapper, offline flake checks and a VM test (completed 2026-12-11)
 - [ ] **Phase 13: Scoped Credential and Failure Email** - A project-owned app registration scoped to `automations@` by Exchange RBAC sends exactly one safe, closed-vocabulary failure email per failed run
 - [ ] **Phase 14: Database Server Readiness** - The batch refuses to load into a database whose disk cannot hold the order (same-host or remote), and a fresh server can be provisioned idempotently
 - [ ] **Phase 15: Operator-Resolved Orders** - Operator can mark inventory orders resolved (auditable, evidence-bound, report-only), so a resolved standing action stops failing the scheduled run
@@ -93,7 +93,7 @@ Plans:
   4. `nix flake check` passes offline (module evaluation, rendered TOML validated by the real config loaders, `systemd-analyze calendar`, planted-secret grep, `env -i` smoke run of a packaged CLI). A NixOS VM test boots the module, starts the timer and the unit, and proves the service user, the state layout and the hardening
   5. On the real server, the `vicmap-database` wrapper runs any CLI as the service user against the service's state directory and config, shares the run lock and leaves no root-owned files. A hand-started `systemctl start vicmap-database` completes with journal output and `last-run.json`, reading the inbox with the new scoped credential
 
-**Plans**: 6/6 plans executed
+**Plans**: 6/6 plans complete
 
 Plans:
 **Wave 1**
@@ -165,7 +165,7 @@ Phases execute in numeric order: 11 → 12 → 13 → 14 → 15
 | Phase | Milestone | Plans Complete | Status | Completed |
 |-------|-----------|----------------|--------|-----------|
 | 11. Packaged Scheduled Run | v0.3 | 10/10 | Complete    | 2026-12-07 |
-| 12. NixOS Module | v0.3 | 6/6 | In Progress | - |
+| 12. NixOS Module | v0.3 | 6/6 | Complete    | 2026-12-11 |
 | 13. Scoped Credential and Failure Email | v0.3 | 0/TBD | Not started | - |
 | 14. Database Server Readiness | v0.3 | 0/TBD | Not started | - |
 | 15. Operator-Resolved Orders | v0.3 | 0/TBD | Not started | - |
