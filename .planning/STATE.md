@@ -22,10 +22,10 @@ progress:
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-12-07)
+See: .planning/PROJECT.md (updated 2026-12-11)
 
 **Core value:** Vicmap updates must reach the correct PostGIS layers automatically without exposing users to partial, invalid, or duplicate data loads.
-**Current focus:** Phase 12 — NixOS Module
+**Current focus:** Phase 13 — Scoped Credential and Failure Email
 
 ## Position
 
@@ -47,12 +47,12 @@ See: .planning/PROJECT.md (updated 2026-12-07)
 
 ## Current Position
 
-Phase: 12 (NixOS Module) — EXECUTING
+Phase: 13 (Scoped Credential and Failure Email) — Ready to plan
 Plan: Not started
-Status: Phase complete — ready for verification
+Status: Ready to plan
 Last activity: 2026-12-11 — Phase 12 complete, transitioned to Phase 13
 
-Progress: [████░░░░░░] 40%
+Progress: [████░░░░░░] 40% of v0.3 phases (2/5); 16/16 planned plans complete
 
 
 ## Session
@@ -369,8 +369,10 @@ None.
 - [Phase 6] D-112 accepted residual risk: a forged legacy-shape Authentication-Results header can count on an inbound path where Exchange adds no header of its own (all 413 observed messages carry exactly one Exchange-stamped header).
 - [Phase 6] IN-01: the `newer_unauthenticated_message` note is sender-influenceable. In Phase 9 it must mean "needs operator review", never a permanent download refusal; any hold must clear on operator acknowledgement or a newer authenticated delivery.
 - [Phase 8] Review IN-06: the "kept drop file is a run failure" rule (`zip_drop_file_not_removed`, exit 1) lives only in ingest_zip.py's renderer; Phase 9's batch must apply it when it calls `process_drop_folder`, and give a re-saved-file case a hint that does not say "remove by hand".
-- [v0.3] Exchange RBAC for Applications on the new app registration needs an Exchange admin and 30 min to 2 h to propagate. Phase 12's first live run (Mail.Read) and Phase 13's acceptance test depend on it; start at kickoff
+- [v0.3] Exchange RBAC for the new app registration (`vicmap_database_365_credentials`): Phase 12's live run read the inbox with it on 2026-12-11. Phase 13 must still prove the scoping (CRED-02); SC5-8 only showed the deployed client ID is not the old tenant-wide one
 - [Phase 11] Review WR-01 (re-review 2026-12-07, advisory): on `RunLockUnavailable` the cycle still reads and writes `last-run.json` without holding `.scheduled.lock`, and can advance `last_success`. Narrow trigger (non-EAGAIN flock errno while another cycle holds the lock); untested. Triage before Phase 13 relies on `last-run.json`
+- [Phase 12] Review WR-01..WR-03 (advisory, dispositions open in 12-REVIEW-DISPOSITION.md): the settings secret denylist is name-only and misses some names and URL passwords; `randomizedDelaySec` isn't validated; `dropDir` assertions miss /tmp, /proc, /nix and state-file collisions
+- [Phase 12] Live run left an `unclassified_mail` standing condition (completion scan): the operator should check the inbox. Opnix rotation during a running cycle is still unobserved (OBS-2 partial)
 - [v0.3] Failure-only email cannot detect a timer that never fired; `last_success` (RUN-03) is the hook for external monitoring. Accepted gap
 
 ## Accumulated Context
@@ -387,8 +389,9 @@ None.
 ## Operator Next Steps
 
 
-- Start the Exchange RBAC for Applications work for the new app registration now (30 min to 2 h propagation; needed before Phase 12's first live run)
-- Plan Phase 11 with /gsd-discuss-phase 11, then /gsd-plan-phase 11
+- Check the inbox for the mail behind the `unclassified_mail` standing condition (Phase 12 live run, 2026-12-11)
+- Triage Phase 12 review WR-01..WR-03 (fix now with /gsd-code-review 12 --fix, or defer)
+- Plan Phase 13 with /gsd-discuss-phase 13, then /gsd-plan-phase 13
 
 
 ## Deferred Items

@@ -53,11 +53,11 @@ Vicmap updates must reach the correct PostGIS layers automatically without expos
 - ✓ One batch command loads every eligible order with failure isolation, a single-run lock, cross-order collision hard-stops, durable idempotent audit records, and per-order layers, tables, load status and collisions in the report (BATCH-01..07, OPS-01, OPS-02, RPT-01b, RPT-02b) — v0.2 (Phase 9)
 - ✓ Operator can confirm baseline completion: every downloadable or expired order published and readable by `vicmap_reader`, proven by a real reader login (RPT-04) — v0.2 (Phase 10)
 - ✓ One packaged command (`packages.default`) runs a complete unattended cycle (artifact and report retention, batch, completion check, staging prune) from any directory, with a documented exit contract, a single `run_finished` journal line and a machine-readable `last-run.json` written only by the `.scheduled.lock` holder (PKG-01/02, RUN-01..04, RET-01..04) — v0.3 (Phase 11)
+- ✓ Repo installs as a flake input: `nixosModules.default` with `services.vicmap-database` options gives a hardened oneshot unit plus timer running as a static service user. Settings render to an immutable store TOML, and evaluation refuses secret-bearing settings. Secrets come from an `environmentFile` or from opnix through `LoadCredential=`. `sudo vicmap-database <cmd>` runs hand commands in the unit's own sandbox. Proven by 12 offline flake checks and NixOS VM tests, and live on the work server on 2026-12-11 (SC5 8/8 PASS, 26m04s) (PKG-03, RUN-05, MOD-01..05, MOD-07, CRED-01) — v0.3 (Phase 12)
 
 ### Active
 
-- [ ] Install via flake input and a NixOS module with `services.vicmap-database` options — v0.3
-- [ ] Run on a systemd timer (batch, then completion check, then pruning) with journal logging and failure-only email (OPS-05) — v0.3
+- [ ] Failure-only email (OPS-05) and the RBAC-scoped Graph credential (CRED-02, MOD-06) — v0.3 (Phase 13). The timer and journal logging shipped in Phase 12.
 - [ ] Superseded-zip retention, DB-server disk check, operator-resolved orders, DB bootstrap (999.6, 999.5, 999.3, 999.2) — v0.3
 
 ### Out of Scope
@@ -120,6 +120,9 @@ Known issues and debt:
 | D-99: the batch ignores `allowed_order_ids`; genuine DataShare orders load automatically, with no first-seen approval hold | Authentication, the sender allowlist, the ownership guard and clean-order rules already bound trust; an approval step would block unattended runs | ✓ Good — operator-confirmed 2026-11-27; a first-seen hold could return with OPS-05 |
 | Adopt the pre-marker `vmadd_address` by an operator-confirmed action, not automatically (D-113, D-128) | Ownership must never be inferred from a table name | ✓ Good — Phase 7, adopted under `OK0VUZ`; later publishes keep the owner |
 | Only the `.scheduled.lock` holder writes `last-run.json`; a prune step's closing line must echo the mode and policy the cycle requested (D-200 amended, G-11-2a/2b) | A stood-down run masked a prior failure and could roll back `last_success`; a dropped `--yes` let a no-op prune pass as `completed` | ✓ Good — Phase 11 gap closure (11-08..11-10); differential oracle extended with an echo-back mutant |
+| D-226: opnix secrets reach the unit only through `LoadCredential=` and a launcher that reads `$CREDENTIALS_DIRECTORY`; exactly one secret source per host, enforced by assertion | Secret values never enter the store, `Environment=`, argv or the journal; an empty or missing credential fails closed | ✓ Good — Phase 12; VM planted-value scans clean, live run used the scoped item |
+| D-218: operator hand runs go through `sudo vicmap-database <cmd>` → `systemd-run` with the unit's own sandbox, and the wrapper always supplies `--config` | One sandbox definition, so a hand run can't escape the hardening or point at another config | ✓ Good — Phase 12; VM identity parity, live `--conf` refusal exit 2 |
+| D-230: a `.batch.lock` stand-down leaves `last-run.json` and `standing.json` as it found them | A stand-down overwrote a prior failure record, masking it | ✓ Good — Phase 12 |
 | Prove completion by a real `vicmap_reader` login per table (select, GiST probe, denied insert, reltuples within 5%), never by the ledger alone (D-184..D-187) | A ledger row can say "published" while grants or tables are broken | ✓ Good — Phase 10; 28/28 live on dev and work server; review fixes made unclassified mail and reader faults fail closed |
 
 ## Evolution
@@ -140,4 +143,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-12-07 after Phase 11*
+*Last updated: 2026-12-11 after Phase 12*
