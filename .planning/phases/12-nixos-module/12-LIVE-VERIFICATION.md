@@ -63,14 +63,13 @@ In the host's NixOS configuration:
     # enforces it).
     opnix.enable = true;
 
-    # D-227: point the three O365 credentials at the CRED-02 SCOPED registration.
-    # The old tenant-wide item (vicmap_database_365_credentials) must NOT appear
-    # here. The loader and reader references are left at their defaults.
-    opnix.references = {
-      vicmapDatabaseO365AuthId     = "op://nixos-services/<scoped item>/<client id field>";
-      vicmapDatabaseO365AuthSecret = "op://nixos-services/<scoped item>/<client secret field>";
-      vicmapDatabaseTenantId       = "op://nixos-services/<scoped item>/<tenant id field>";
-    };
+    # D-227: the three O365 credentials must come from the CRED-02 SCOPED
+    # registration, item `vicmap_database_365_credentials`. The module's defaults
+    # (nix/secrets.nix) already point there, so no `opnix.references` override
+    # is needed. The old tenant-wide item (`o365_app_credentials`) must NOT be
+    # referenced. The loader and reader references are left at their defaults.
+    # Override only if the scoped item lives elsewhere on this host:
+    # opnix.references.vicmapDatabaseO365AuthId = "op://nixos-services/vicmap_database_365_credentials/username";
 
     # D-222: read last-run.json and standing.json and write drop/ without sudo.
     operators = [ "<the operator's login>" ];
@@ -170,9 +169,9 @@ first 02:00 elapse (D-225); a daytime deploy leaves hours of margin.
      ```
      and, as the operator wherever the old item is readable, the same prefix of
      the OLD tenant-wide client ID (the `username` field of
-     `vicmap_database_365_credentials`):
+     `o365_app_credentials`; `vicmap_database_365_credentials` is the NEW scoped item):
      ```
-     op read "op://nixos-services/vicmap_database_365_credentials/username" | tr -d '\n' | sha256sum | cut -c1-12
+     op read "op://nixos-services/o365_app_credentials/username" | tr -d '\n' | sha256sum | cut -c1-12
      ```
      The two prefixes must differ. If the server path differs on this host,
      use the credential path `systemctl cat vicmap-database` shows in its
