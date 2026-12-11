@@ -3,9 +3,9 @@ phase: "12"
 slug: "nixos-module"
 # status lifecycle: draft (seeded by plan-phase) → validated (set by validate-phase §6)
 # audit-milestone §5.5 distinguishes NOT-VALIDATED (draft) from PARTIAL (validated + nyquist_compliant: false) (#2117)
-status: draft
-nyquist_compliant: false
-wave_0_complete: false
+status: validated
+nyquist_compliant: true
+wave_0_complete: true
 created: "2026-12-08"
 ---
 
@@ -40,26 +40,27 @@ created: "2026-12-08"
 
 | Task ID | Plan | Wave | Requirement | Threat Ref | Secure Behavior | Test Type | Automated Command | File Exists | Status |
 |---------|------|------|-------------|------------|-----------------|-----------|-------------------|-------------|--------|
-| 12-TBD | TBD | TBD | PKG-03 | — | `env -i` smoke runs from non-repo cwd | check | `nix flake check` | ❌ W0 | ⬜ pending |
-| 12-TBD | TBD | TBD | RUN-05 | — | wrapper refuses `--config` family incl. abbreviations | check + VM | `nix build .#checks.x86_64-linux.operator-wrapper --no-link` | ❌ W0 | ⬜ pending |
-| 12-TBD | TBD | TBD | MOD-01 | — | N/A | eval + check | `nix build .#checks.x86_64-linux.module-eval --no-link` | ❌ W0 | ⬜ pending |
-| 12-TBD | TBD | TBD | MOD-02 | — | static user, `0750` state, `2770` drop | VM | `nix build .#checks.x86_64-linux.vm --no-link` | ❌ W0 | ⬜ pending |
-| 12-TBD | TBD | TBD | MOD-03 | — | N/A | eval + Python | `nix build .#checks.x86_64-linux.settings-merge --no-link` | ❌ W0 | ⬜ pending |
-| 12-TBD | TBD | TBD | MOD-04 | — | secret-looking key / store-path envFile rejected | eval | `nix build .#checks.x86_64-linux.module-assertions --no-link` | ❌ W0 | ⬜ pending |
-| 12-TBD | TBD | TBD | MOD-05 | — | hardening block, security threshold | check + VM | `nix build .#checks.x86_64-linux.unit-verify --no-link` | ❌ W0 | ⬜ pending |
-| 12-TBD | TBD | TBD | MOD-07 | — | N/A | VM | `nix build .#checks.x86_64-linux.vm --no-link` | ❌ W0 | ⬜ pending |
-| 12-TBD | TBD | TBD | CRED-01 | — | secret never in closure/argv/config | eval + VM | `nix build .#checks.x86_64-linux.planted-secret --no-link` | ❌ W0 | ⬜ pending |
+| 12-04-T3 | 12-04 | 3 | PKG-03 | — | `env -i` smoke runs from non-repo cwd | check | `nix build .#checks.x86_64-linux.smoke-env-i --no-link` | ✅ | ✅ green |
+| 12-04-T1 | 12-04 | 3 | RUN-05 | — | wrapper refuses `--config` family incl. abbreviations; shares unit context and locks | check + VM | `nix build .#checks.x86_64-linux.operator-wrapper --no-link`; `nix build .#checks.x86_64-linux.vm --no-link` | ✅ | ✅ green |
+| 12-02-T1, 12-03-T2 | 12-02, 12-03 | 1, 2 | MOD-01 | — | N/A | eval + check | `nix build .#checks.x86_64-linux.module-eval --no-link` | ✅ | ✅ green |
+| 12-03-T1, 12-05-T1 | 12-03, 12-05 | 2, 4 | MOD-02 | — | static user, `0750` state, `2770` drop | VM | `nix build .#checks.x86_64-linux.vm --no-link` | ✅ | ✅ green |
+| 12-02-T2 | 12-02 | 1 | MOD-03 | — | N/A | eval + Python loaders | `nix build .#checks.x86_64-linux.settings-merge --no-link`; `nix build .#checks.x86_64-linux.toml-loaders --no-link` | ✅ | ✅ green |
+| 12-03-T3, 12-04-T2 | 12-03, 12-04 | 2, 3 | MOD-04 | — | secret-looking key / store-path envFile / unknown opnix ref rejected | eval | `nix build .#checks.x86_64-linux.module-assertions --no-link` | ✅ | ✅ green |
+| 12-03-T1, 12-03-T2 | 12-03 | 2 | MOD-05 | — | hardening block, exposure ≤ 3.5, valid calendar | check + VM | `nix build .#checks.x86_64-linux.unit-verify --no-link`; `nix build .#checks.x86_64-linux.calendar --no-link` | ✅ | ✅ green |
+| 12-05-T1..T3 | 12-05 | 4 | MOD-07 | — | real GDAL/PROJ/psycopg under sandbox; both secret sources | VM | `nix build .#checks.x86_64-linux.vm --no-link`; `nix build .#checks.x86_64-linux.vm-opnix --no-link` | ✅ | ✅ green |
+| 12-04-T2, 12-04-T3, 12-05-T3 | 12-04, 12-05 | 3, 4 | CRED-01 | — | secret never in closure/argv/config/journal | eval + VM | `nix build .#checks.x86_64-linux.planted-secret --no-link`; `nix build .#checks.x86_64-linux.opnix-contract --no-link`; `nix build .#checks.x86_64-linux.vm-opnix --no-link` | ✅ | ✅ green |
+| 12-01-T1, 12-01-T2 | 12-01 | 1 | (D-230, D-232 prerequisites) | — | stand-down leaves state as found; report/standing files 0640 | unittest | `python -m unittest tests.test_run_scheduled tests.test_report_modes tests.test_scheduled_state` | ✅ | ✅ green |
 
 *Status: ⬜ pending · ✅ green · ❌ red · ⚠️ flaky*
-*Task IDs are filled in once plans exist; see 12-RESEARCH.md § Validation Architecture for the full map.*
+*Measured 2026-12-11 at HEAD: all 12 checks built with exit 0 (`nix build` over every `.#checks.x86_64-linux.*`); full suite `python -m unittest discover -s tests -t .` ran 2637 tests OK.*
 
 ---
 
 ## Wave 0 Requirements
 
-- [ ] `nix/module.nix`, `nix/operator-wrapper.nix`, `nix/checks.nix`, `nix/vm-test.nix` — new
-- [ ] `flake.nix` — `flake.nixosModules.default`, `perSystem.checks` (linux-only)
-- [ ] Python — D-230 stand-down state gate and extended 11-08 tests
+- [x] `nix/module.nix`, `nix/operator-wrapper.nix`, `nix/checks.nix`, `nix/vm-test.nix` — new
+- [x] `flake.nix` — `flake.nixosModules.default`, `perSystem.checks` (linux-only)
+- [x] Python — D-230 stand-down state gate and extended 11-08 tests
 
 ---
 
@@ -67,17 +68,25 @@ created: "2026-12-08"
 
 | Behavior | Requirement | Why Manual | Test Instructions |
 |----------|-------------|------------|-------------------|
-| Hand-started `systemctl start vicmap-database` on the real server completes with journal output and `last-run.json`, using the new scoped credential | RUN-05, CRED-01 (SC5) | Needs the real server, real opnix and the live tenant | Deploy, run `sudo systemctl start vicmap-database`, inspect `journalctl -u vicmap-database` and `/var/lib/vicmap-database/last-run.json` |
+| Hand-started `systemctl start vicmap-database` on the real server completes with journal output and `last-run.json`, using the new scoped credential | RUN-05, CRED-01 (SC5) | Needs the real server, real opnix and the live tenant | Done 2026-12-11: SC5-1..SC5-8 all PASS — see `12-LIVE-VERIFICATION.md` |
 
 ---
 
 ## Validation Sign-Off
 
-- [ ] All tasks have `<automated>` verify or Wave 0 dependencies
-- [ ] Sampling continuity: no 3 consecutive tasks without automated verify
-- [ ] Wave 0 covers all MISSING references
-- [ ] No watch-mode flags
-- [ ] Feedback latency < 30s (non-VM)
-- [ ] `nyquist_compliant: true` set in frontmatter
+- [x] All tasks have `<automated>` verify or Wave 0 dependencies
+- [x] Sampling continuity: no 3 consecutive tasks without automated verify
+- [x] Wave 0 covers all MISSING references
+- [x] No watch-mode flags
+- [x] Feedback latency < 30s (non-VM)
+- [x] `nyquist_compliant: true` set in frontmatter
 
-**Approval:** pending
+**Approval:** validated 2026-12-11 (validate-phase audit: 0 gaps)
+
+## Validation Audit 2026-12-11
+
+| Metric | Count |
+|---|---|
+| Gaps found | 0 |
+| Resolved | 0 |
+| Escalated | 0 |
