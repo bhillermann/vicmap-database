@@ -20,21 +20,21 @@ Requirements for this milestone. Each maps to roadmap phases.
 - [x] **RUN-02**: The scheduled run exits non-zero when any step hard-fails. Standing operator conditions (an order awaiting an operator zip, or a resolved order) and an overlapping run that finds `batch_lock_held` follow a documented exit contract and do not count as hard failures
 - [x] **RUN-03**: Each scheduled run that holds the scheduled lock writes an atomic `last-run.json` holding the step outcomes and only closed-vocabulary failure codes and validated order IDs, plus a `last_success` timestamp that external monitoring can read for staleness; a run that stands down because another run holds that lock writes no state file and leaves the holder's record in place
 - [x] **RUN-04**: Each scheduled run emits one closed-vocabulary `run_finished` journal event summarising its outcome, with no secrets, hosts, paths, URLs or mail metadata
-- [ ] **RUN-05**: The operator can run any CLI by hand through a `vicmap-database` wrapper that runs as the service user against the service's state directory and config, sharing the run lock, so hand runs never leave root-owned files
+- [x] **RUN-05**: The operator can run any CLI by hand through a `vicmap-database` wrapper that runs as the service user against the service's state directory and config, sharing the run lock, so hand runs never leave root-owned files
 
 ### NixOS Module
 
-- [ ] **MOD-01**: The operator can enable `services.vicmap-database` from the module, and a systemd timer runs the scheduled run on `scheduler.onCalendar` (a raw OnCalendar string) with `Persistent` configurable
-- [ ] **MOD-02**: The operator can set `scheduler.user`. By default the module creates a static `vicmap-database` system user, and state lives under `StateDirectory=/var/lib/vicmap-database`, holding artifacts, runs, reports and an operator-writable drop folder
+- [x] **MOD-01**: The operator can enable `services.vicmap-database` from the module, and a systemd timer runs the scheduled run on `scheduler.onCalendar` (a raw OnCalendar string) with `Persistent` configurable
+- [x] **MOD-02**: The operator can set `scheduler.user`. By default the module creates a static `vicmap-database` system user, and state lives under `StateDirectory=/var/lib/vicmap-database`, holding artifacts, runs, reports and an operator-writable drop folder
 - [x] **MOD-03**: The operator can configure the app through `services.vicmap-database.settings`, rendered to TOML with defaults mirroring today's `vicmap.toml`. Overriding one key keeps every other default. The rendered TOML stays immutable in the Nix store, and the service reads it through a declarative symlink `/var/lib/vicmap-database/vicmap.toml` → store file (tmpfiles `L+`). Relative state dirs therefore resolve under the state dir, never into the store, and a regression test pins that the config root is the symlink's directory, not its target's
 - [x] **MOD-04**: The module rejects at evaluation any secret-looking key in `settings` and any `environmentFile` that is a Nix store path, so no credential reaches `/nix/store` or argv
-- [ ] **MOD-05**: The service unit is a hardened `Type=oneshot` with an explicit `TimeoutStartSec`, `restartIfChanged = false` (a rebuild never kills a running batch), ordering after network-online, secrets and (optionally) Tailscale, and unthrottled journal logging
+- [x] **MOD-05**: The service unit is a hardened `Type=oneshot` with an explicit `TimeoutStartSec`, `restartIfChanged = false` (a rebuild never kills a running batch), ordering after network-online, secrets and (optionally) Tailscale, and unthrottled journal logging
 - [ ] **MOD-06**: The service retries a failed run a bounded number of times (`Restart=on-failure` with a start limit), and the failure notification still fires once retries are exhausted, proven by a VM test
 - [x] **MOD-07**: A NixOS VM test boots the module, starts the timer and unit, and proves the unit runs as the service user with the state layout and hardening in place
 
 ### Credentials
 
-- [ ] **CRED-01**: The service takes its secrets from `environmentFile` (default) or, when `opnix.enable` is set, from opnix secret files passed through `LoadCredential=`, exporting the same env var names the code reads today. The unit is not listed in opnix's restart-on-change services
+- [x] **CRED-01**: The service takes its secrets from `environmentFile` (default) or, when `opnix.enable` is set, from opnix secret files passed through `LoadCredential=`, exporting the same env var names the code reads today. The unit is not listed in opnix's restart-on-change services
 - [ ] **CRED-02**: The project uses a new dedicated app registration whose Mail.Read and Mail.Send are scoped to `automations@` by Exchange RBAC for Applications, with no Entra Mail.Read/Mail.Send consent. A live acceptance test after propagation shows read and send as `automations@` succeed and read and send as another mailbox are refused (403). The old tenant-wide credential is no longer used by this project
 
 ### Notification
@@ -107,15 +107,15 @@ Which phases cover which requirements. Updated during roadmap creation.
 | RUN-02 | Phase 11 | Complete |
 | RUN-03 | Phase 11 | Complete |
 | RUN-04 | Phase 11 | Complete |
-| RUN-05 | Phase 12 | Pending |
-| MOD-01 | Phase 12 | Pending |
-| MOD-02 | Phase 12 | Pending |
+| RUN-05 | Phase 12 | Complete |
+| MOD-01 | Phase 12 | Complete |
+| MOD-02 | Phase 12 | Complete |
 | MOD-03 | Phase 12 | Complete |
 | MOD-04 | Phase 12 | Complete |
-| MOD-05 | Phase 12 | Pending |
+| MOD-05 | Phase 12 | Complete |
 | MOD-06 | Phase 13 | Pending |
 | MOD-07 | Phase 12 | Complete |
-| CRED-01 | Phase 12 | Pending |
+| CRED-01 | Phase 12 | Complete |
 | CRED-02 | Phase 13 | Pending |
 | OPS-05 | Phase 13 | Pending |
 | NOTIF-01 | Phase 13 | Pending |

@@ -4,17 +4,17 @@ milestone: v0.3
 milestone_name: Scheduling
 current_phase: 12
 current_phase_name: NixOS Module
-status: executing
-stopped_at: Completed 12-05-PLAN.md
-last_updated: "2026-12-10T04:20:48.802Z"
+status: verifying
+stopped_at: Completed 12-06-PLAN.md
+last_updated: "2026-12-11T02:31:35.432Z"
 last_activity: 2026-12-10
 last_activity_desc: Phase 12 execution started
-state_head: 82967b4a3c024020805f170e10dd8c879a557873
+state_head: d15f4dfeda10781cf2488b9dc14933c1e4f8d5bc
 progress:
   total_phases: 5
   completed_phases: 1
   total_plans: 16
-  completed_plans: 15
+  completed_plans: 16
   percent: 20
 ---
 
@@ -31,7 +31,7 @@ See: .planning/PROJECT.md (updated 2026-12-07)
 
 **Milestone:** v0.3 Scheduling
 **Current phase:** 12
-**Status:** Ready to execute
+**Status:** Phase complete — ready for verification
 
 ## Session Log
 
@@ -49,7 +49,7 @@ See: .planning/PROJECT.md (updated 2026-12-07)
 
 Phase: 12 (NixOS Module) — EXECUTING
 Plan: 6 of 6
-Status: Ready to execute
+Status: Phase complete — ready for verification
 Last activity: 2026-12-10 — Phase 12 execution started
 
 Progress: [██░░░░░░░░] 20%
@@ -57,8 +57,8 @@ Progress: [██░░░░░░░░] 20%
 
 ## Session
 
-**Last session:** 2026-12-10T04:20:48.727Z
-**Stopped at:** Completed 12-05-PLAN.md
+**Last session:** 2026-12-11T02:31:35.345Z
+**Stopped at:** Completed 12-06-PLAN.md
 **Resume file:** None
 
 Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention now also covers `runs/` under RET-04 and D-216, so they become would_delete once 14 days old)
@@ -150,6 +150,7 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 | Phase 12 P03 | 8 min | 3 tasks | 2 files |
 | Phase 12 P04 | 13 min | 3 tasks | 5 files |
 | Phase 12 P05 | 16 min | 3 tasks | 3 files |
+| Phase 12 P06 | operator-gated | 3 tasks | 1 files |
 
 ## Decisions
 
@@ -353,6 +354,9 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 - [Phase 12]: 12-05: pyproj probe sets its data dir from PROJ_DATA explicitly (pyproj reads its bundled dir ahead of PROJ_DATA; WINDOWS #3); a probe fact, not a sandbox defect
 - [Phase 12]: 12-05: LoadCredential of a missing opnix file fails the unit at credential setup (ExecMainStatus 243); an empty file reaches preflight_failed with secrets_missing (research A3 settled)
 - [Phase 12]: 12-05: SCHED-F2 evidence: GDAL, pyogrio, PROJ and psycopg all pass under MemoryDenyWriteExecute and SystemCallFilter @system-service ~@privileged; module still sets neither, decide after the live ogr2ogr run
+- [Phase 12]: SC5 decided PASS 8/8; unclassified_mail standing condition is a completion-scan condition, not a Graph/auth failure
+- [Phase 12]: SC5-8 proves the deployed client ID differs from the old tenant-wide one, not the RBAC scoping (Phase 13 owns 202/403)
+- [Phase 12]: OBS-2 recorded partial: opnix rotation during a running cycle remains unobserved on real hardware
 
 ### Pending Todos
 
