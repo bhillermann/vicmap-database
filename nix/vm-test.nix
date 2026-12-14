@@ -651,6 +651,24 @@ in
         "s3.ap-southeast-2.amazonaws.com"
       ];
 
+      # D-245: two test-only commands, reached only through the runtime drop-in
+      # the script writes, never by the module. Both record each start.
+      environment.systemPackages = [
+        # Exits 143 on SIGTERM, as run_scheduled does after forwarding it.
+        (pkgs.writeShellScriptBin "vicmap-test-hang-term" ''
+          echo start >> /var/lib/vicmap-database/hang-starts
+          trap 'exit 143' TERM
+          sleep 1000 &
+          wait $!
+        '')
+        # Ignores SIGTERM, so only SIGKILL after TimeoutStopSec ends it.
+        (pkgs.writeShellScriptBin "vicmap-test-hang-ignore" ''
+          echo start >> /var/lib/vicmap-database/hang-starts
+          trap "" TERM
+          while true; do sleep 1; done
+        '')
+      ];
+
       virtualisation.memorySize = 2048;
     };
 
@@ -731,6 +749,67 @@ in
       props = show("vicmap-database.service", "InvocationID", "NRestarts")
       print("scenario A last-run invocation_id:", last_run.get("invocation_id"))
       print("scenario A service InvocationID/NRestarts:", props)
+
+      # Between scenarios: clear the failed state and the start-limit counter, forget
+      # the hang starts, and replace only ExecStart and the timeouts through a
+      # runtime drop-in. Restart*, StartLimit* and OnFailure stay the module's.
+      dropin_dir = "/run/systemd/system/vicmap-database.service.d"
+
+      def scenario(exec_start, timeout_start, extra=""):
+          machine.succeed(
+              "systemctl reset-failed vicmap-database.service vicmap-database-notify.service;"
+              f" rm -f {state}/hang-starts; mkdir -p {dropin_dir}"
+          )
+          machine.succeed(
+              f"printf '[Service]\\nExecStart=\\nExecStart={exec_start}\\n"
+              f"TimeoutStartSec={timeout_start}\\n{extra}' > {dropin_dir}/50-test.conf"
+          )
+          machine.succeed("systemctl daemon-reload")
+
+      def hang_starts():
+          return int(machine.succeed(f"cat {state}/hang-starts | wc -l").strip())
+
+      # Scenario B (D-245, D-241): a hang that exits 143 on SIGTERM is never retried.
+      scenario("/run/current-system/sw/bin/vicmap-test-hang-term", "10s")
+      machine.succeed("systemctl start --no-block vicmap-database.service")
+      machine.wait_until_succeeds("test \"$(journalctl -u vicmap-database-notify.service -o cat --no-pager"
+                                  " | grep -cF '\"event\":\"notify_finished\"')\" = 2", timeout=300)
+      machine.sleep(10)
+      assert len(notify_lines()) == 2, notify_lines()
+      assert hang_starts() == 1, hang_starts()
+      service = show("vicmap-database.service", "Result", "ExecMainCode", "ExecMainStatus")
+      print("scenario B service:", service)
+      assert service["Result"] == "timeout", service
+      timeout_notice = notify_lines()[1]
+      print("scenario B notify_finished:", timeout_notice)
+      assert timeout_notice["systemd_result"] == "timeout", timeout_notice
+      assert timeout_notice["record_state"] == "stale", timeout_notice
+
+      # Scenario C (D-245): a hang that ignores SIGTERM is SIGKILLed and not retried.
+      scenario("/run/current-system/sw/bin/vicmap-test-hang-ignore", "10s", "TimeoutStopSec=3s\\n")
+      machine.succeed("systemctl start --no-block vicmap-database.service")
+      machine.wait_until_succeeds("test \"$(journalctl -u vicmap-database-notify.service -o cat --no-pager"
+                                  " | grep -cF '\"event\":\"notify_finished\"')\" = 3", timeout=300)
+      machine.sleep(10)
+      assert len(notify_lines()) == 3, notify_lines()
+      assert hang_starts() == 1, hang_starts()
+      service = show("vicmap-database.service", "Result", "ExecMainCode", "ExecMainStatus")
+      print("scenario C service:", service)
+      assert service["Result"] == "timeout", service
+      killed_notice = notify_lines()[2]
+      print("scenario C notify_finished:", killed_notice)
+      assert killed_notice["systemd_result"] == "timeout", killed_notice
+      assert killed_notice["record_state"] == "stale", killed_notice
+
+      # Scenario D (OPS-05): a run that succeeds starts no notify unit.
+      scenario("/run/current-system/sw/bin/true", "10s")
+      machine.succeed("systemctl start vicmap-database.service")
+      assert show("vicmap-database.service", "Result")["Result"] == "success"
+      machine.sleep(10)
+      assert len(notify_lines()) == 3, notify_lines()
+      print("scenario D notify count unchanged:", len(notify_lines()))
+
+      machine.succeed(f"rm -f {dropin_dir}/50-test.conf; systemctl daemon-reload")
     '';
   };
 }
