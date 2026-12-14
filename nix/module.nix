@@ -57,7 +57,9 @@ let
   # WR-01: a credential can also hide in a value, as userinfo in a URL such as
   # postgres://user:pw@host/db. Dotted paths of every string leaf that looks like
   # that; the path only, never the value.
-  urlCredentialPattern = "[a-zA-Z][a-zA-Z0-9+.-]*://[^/@[:space:]]+:[^/@[:space:]]+@.*";
+  # WR-05: the user part may be empty (redis://:pw@host), and the userinfo
+  # stops at ? and # so a query or fragment holding an @ is not read as one.
+  urlCredentialPattern = "[a-zA-Z][a-zA-Z0-9+.-]*://[^/@?#[:space:]]*:[^/@?#[:space:]]+@.*";
   urlCredentialPaths = path: value:
     if builtins.isAttrs value then
       lib.concatLists (lib.mapAttrsToList

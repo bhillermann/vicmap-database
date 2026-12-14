@@ -1077,10 +1077,14 @@ in
       ++ planted "database.dsn" "database.dsn" { database.dsn = marker; }
       ++ planted "database.conninfo" "database.conninfo" { database.conninfo = marker; }
       ++ planted "url credential in a value" "database.url" { database.url = "postgres://loader:${marker}@db.invalid/vicmap"; }
+      ++ planted "url credential, empty user" "database.url" { database.url = "redis://:${marker}@db.invalid"; }
       ++ accepted "non-secret key names" (withSettings {
         database.primary_key = "pfi";
         database.sslrootcert = "/etc/ssl/certs/ca.pem";
         download.mirror = "https://example.invalid/data";
+        # WR-05: an @ after a ? or # is a query or fragment, not userinfo.
+        download.contact = "https://example.invalid:8080?contact=a@b";
+        download.fragment = "https://example.invalid/#a@b";
       })
       ++ refusedEnv "store path" "${pkgs.writeText "e" "x"}"
       ++ refusedEnv "relative" "relative/env"
