@@ -1062,6 +1062,8 @@ in
     failIfAny "vicmap-module-assertions" (
       accepted "default fixture" defaultFixture
       ++ accepted "dropDir /srv/vicmap-drop" (withDropDir "/srv/vicmap-drop")
+      ++ accepted "dropDir /srv/nixos-drop (not under /nix)" (withDropDir "/srv/nixos-drop")
+      ++ accepted "dropDir under the state dir" (withDropDir "/var/lib/vicmap-database/drop")
       ++ expect "double import does not evaluate"
         (builtins.tryEval (builtins.deepSeq (anyFailed doubleImportFixture) true)).success
       ++ accepted "double import" doubleImportFixture
@@ -1092,6 +1094,16 @@ in
         "/srv/a/../b"
         "/srv/x/"
         "/home/alice/drop"
+        "/tmp/drop"
+        "/var/tmp/drop"
+        "/proc/drop"
+        "/sys/drop"
+        "/dev/drop"
+        "/nix/drop"
+        "/var/lib/vicmap-database/vicmap.toml"
+        "/var/lib/vicmap-database/last-run.json"
+        "/var/lib/vicmap-database/standing.json"
+        "/var/lib/vicmap-database/.scheduled.lock"
       ]
       ++ refused "operator_zips.drop_dir mismatch" "operator_zips.drop_dir"
         (withSettings { operator_zips.drop_dir = "/elsewhere"; })

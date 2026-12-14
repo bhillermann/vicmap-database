@@ -80,7 +80,16 @@ let
     dropIsAbsolute
     && builtins.all (part: part != "" && part != "." && part != "..") (builtins.tail dropParts);
   pipelineDirs = map (name: "${stateDir}/${name}") [ "artifacts" "runs" "reports" ];
-  hiddenFromService = [ "/home" "/root" "/run/user" ];
+  # Paths the unit's sandbox hides or makes unusable: ProtectHome hides the
+  # first three, PrivateTmp gives the unit its own empty /tmp and /var/tmp, and
+  # /proc, /sys, /dev and /nix are read-only or private to the unit (WR-03).
+  hiddenFromService = [ "/home" "/root" "/run/user" "/tmp" "/var/tmp" "/proc" "/sys" "/dev" "/nix" ];
+  # The files the scheduled run and tmpfiles own directly under the state
+  # directory (the config root). A dropDir equal to or inside one of them would
+  # collide with its tmpfiles rule or its writer (WR-03). The names are
+  # scheduled_state.py's LAST_RUN_FILE_NAME and STANDING_FILE_NAME and
+  # scheduled.py's SCHEDULED_LOCK_FILE_NAME, plus the config symlink.
+  stateFiles = map (name: "${stateDir}/${name}") [ "vicmap.toml" "last-run.json" "standing.json" ".scheduled.lock" ];
   envFile = cfg.environmentFile;
 
   # D-217: render the shared sandbox attrset into systemd-run arguments with
@@ -400,8 +409,19 @@ in
           !(dropIsClean
             && builtins.any (dir: within dir cfg.dropDir) hiddenFromService);
         message =
-          "services.vicmap-database: dropDir must not be under /home, /root or "
-          + "/run/user: ProtectHome=true hides them from the unit.";
+          "services.vicmap-database: dropDir must not be under /home, /root, "
+          + "/run/user, /tmp, /var/tmp, /proc, /sys, /dev or /nix: the unit's "
+          + "sandbox hides them (ProtectHome=true, PrivateTmp=true) or makes "
+          + "them read-only or private.";
+      }
+      {
+        assertion =
+          !(dropIsClean
+            && builtins.any (file: within file cfg.dropDir) stateFiles);
+        message =
+          "services.vicmap-database: dropDir must not be vicmap.toml, last-run.json, "
+          + "standing.json or .scheduled.lock under ${stateDir}: the service "
+          + "owns those files.";
       }
       {
         assertion = (envFile != null) != cfg.opnix.enable;
