@@ -570,7 +570,8 @@ in
           # Keep only the deterministic lines: "Next elapse" changes with time.
           systemd-analyze calendar ${lib.escapeShellArg cfg.scheduler.onCalendar} > calendar.txt
           systemd-analyze timespan ${lib.escapeShellArg cfg.scheduler.timeout} > timespan.txt
-          { grep -F "Normalized form" calendar.txt; grep -F "Original" timespan.txt; } > $out
+          systemd-analyze timespan ${lib.escapeShellArg cfg.scheduler.randomizedDelaySec} > delay.txt
+          { grep -F "Normalized form" calendar.txt; grep -F "Original" timespan.txt; grep -F "Original" delay.txt; } > $out
         '';
     system.checks = [ cfg.scheduleCheck ];
 

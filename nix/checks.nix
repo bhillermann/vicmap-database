@@ -105,6 +105,7 @@ let
     }
   ];
   outsideDropFixture = evalFixture [ { services.vicmap-database.dropDir = "/srv/vicmap-drop"; } ];
+  delayFixture = evalFixture [ { services.vicmap-database.scheduler.randomizedDelaySec = "30min"; } ];
   emptyCalendarFixture = evalFixture [ { services.vicmap-database.scheduler.onCalendar = ""; } ];
 
   # MOD-04 fixtures. A planted value must never surface in a message.
@@ -1116,12 +1117,16 @@ in
       TZ = "UTC";
       DEFAULT_CHECK = defaultFixture.services.vicmap-database.scheduleCheck;
       CUSTOM_CHECK = calendarFixture.services.vicmap-database.scheduleCheck;
+      DELAY_CHECK = delayFixture.services.vicmap-database.scheduleCheck;
     }
     ''
       set -u
       fail() { echo "calendar: $1" >&2; exit 1; }
       grep -q "Normalized form: \*-\*-\* 02:00:00" "$DEFAULT_CHECK" || fail "default check output lacks the normalized form"
       grep -q "Mon..Fri" "$CUSTOM_CHECK" || grep -q "Mon" "$CUSTOM_CHECK" || fail "custom check output lacks the weekdays"
+      # WR-02: randomizedDelaySec goes through the same timespan parser.
+      grep -q "30min" "$DELAY_CHECK" || fail "delay check output lacks the custom randomizedDelaySec"
+      if systemd-analyze timespan abc >/dev/null 2>&1; then fail "timespan 'abc' exited zero"; fi
       if systemd-analyze calendar nonsense >/dev/null 2>&1; then fail "calendar nonsense exited zero"; fi
       if systemd-analyze calendar "" >/dev/null 2>&1; then fail "calendar with an empty argument exited zero"; fi
       if systemd-analyze timespan "four hours" >/dev/null 2>&1; then fail "timespan 'four hours' exited zero"; fi
