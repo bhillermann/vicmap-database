@@ -94,9 +94,36 @@ let
   # directory (the config root). A dropDir equal to or inside one of them would
   # collide with its tmpfiles rule or its writer (WR-03). The names are
   # scheduled_state.py's LAST_RUN_FILE_NAME and STANDING_FILE_NAME and
-  # scheduled.py's SCHEDULED_LOCK_FILE_NAME, plus the config symlink.
-  stateFiles = map (name: "${stateDir}/${name}") [ "vicmap.toml" "last-run.json" "standing.json" ".scheduled.lock" ];
+  # scheduled.py's SCHEDULED_LOCK_FILE_NAME, plus the config symlink and the
+  # failure notifier's de-dup state (notify_failure.py's NOTIFY_STATE_FILE_NAME).
+  stateFiles = map (name: "${stateDir}/${name}") [ "vicmap.toml" "last-run.json" "standing.json" ".scheduled.lock" "notify-state.json" ];
   envFile = cfg.environmentFile;
+
+  # NOTIF-02 / D-236: the loader's recipient rule (vicmap_acquire/config.py
+  # _NOTIFY_RECIPIENT) as an anchored POSIX ERE for builtins.match. Plain
+  # addresses only: no display name, no space, no CR or LF, one @, a dotted
+  # domain. The messages below name indices, never an address.
+  notifyRecipientPattern =
+    "[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(\\.[A-Za-z0-9-]{1,63})+";
+  notifyLabelPattern = "[a-z0-9-]{1,32}";
+  recipients = cfg.notify.recipients;
+  lowerRecipients = map lib.toLower recipients;
+  # The mailbox the notifier sends as: a failure email to it could loop.
+  sendingMailbox = lib.toLower (cfg.settings.mailbox.address or "");
+  # The length test comes first so the regex never runs on a very long string.
+  badRecipientIndices = builtins.filter
+    (index:
+      let recipient = builtins.elemAt recipients index; in
+      builtins.stringLength recipient > 254
+      || builtins.match notifyRecipientPattern recipient == null)
+    (lib.range 0 (builtins.length recipients - 1));
+  # What the module renders into settings.notify; the assertion below refuses any
+  # other value, so a hand-set table cannot drift from the notify options.
+  derivedNotify = {
+    inherit recipients;
+    label = cfg.notify.label;
+    renotify_days = cfg.notify.renotifyDays;
+  };
 
   # D-217: render the shared sandbox attrset into systemd-run arguments with
   # the value rules NixOS uses for unit files (nixos/lib/systemd-lib.nix
@@ -428,13 +455,7 @@ in
       { operator_zips.drop_dir = lib.mkDefault cfg.dropDir; }
       # Normal priority (13-RESEARCH Pitfall 7): the repository vicmap.toml keeps
       # the [notify] table commented out.
-      (lib.mkIf cfg.notify.enable {
-        notify = {
-          recipients = cfg.notify.recipients;
-          label = cfg.notify.label;
-          renotify_days = cfg.notify.renotifyDays;
-        };
-      })
+      (lib.mkIf cfg.notify.enable { notify = derivedNotify; })
     ];
 
     # MOD-04 / D-221: evaluation refuses secret-bearing configuration. Messages
@@ -507,8 +528,8 @@ in
             && builtins.any (file: within file cfg.dropDir) stateFiles);
         message =
           "services.vicmap-database: dropDir must not be vicmap.toml, last-run.json, "
-          + "standing.json or .scheduled.lock under ${stateDir}: the service "
-          + "owns those files.";
+          + "standing.json, .scheduled.lock or notify-state.json under ${stateDir}: "
+          + "the service and the failure notifier own those files.";
       }
       {
         assertion = (envFile != null) != cfg.opnix.enable;
@@ -555,6 +576,46 @@ in
         message =
           "services.vicmap-database: package must provide passthru.clis (the list "
           + "of CLI names the vicmap-database wrapper dispatches, D-220).";
+      }
+      {
+        assertion = !cfg.notify.enable || (1 <= builtins.length recipients && builtins.length recipients <= 10);
+        message =
+          "services.vicmap-database: notify.recipients must list 1 to 10 addresses "
+          + "when notify.enable is set.";
+      }
+      {
+        assertion = badRecipientIndices == [ ];
+        message =
+          "services.vicmap-database: "
+          + lib.concatMapStringsSep ", " (index: "notify.recipients[${toString index}]") badRecipientIndices
+          + " is not a plain address: only user@domain.tld is accepted (no display "
+          + "name, spaces or line breaks, at most 254 characters).";
+      }
+      {
+        assertion = lib.unique lowerRecipients == lowerRecipients;
+        message =
+          "services.vicmap-database: notify.recipients lists the same address twice "
+          + "(addresses are compared without regard to letter case).";
+      }
+      {
+        assertion = !(builtins.elem sendingMailbox lowerRecipients);
+        message =
+          "services.vicmap-database: notify.recipients must not include the "
+          + "settings.mailbox.address mailbox (in any letter case): the failure "
+          + "email is sent from it, so mailing it could loop (NOTIF-02).";
+      }
+      {
+        assertion = builtins.match notifyLabelPattern cfg.notify.label != null;
+        message =
+          "services.vicmap-database: notify.label must be 1 to 32 characters of "
+          + "a-z, 0-9 and - (D-236).";
+      }
+      {
+        assertion = (cfg.settings.notify or null) == (if cfg.notify.enable then derivedNotify else null);
+        message =
+          "services.vicmap-database: settings.notify is rendered from the notify.* "
+          + "options; set notify.enable, notify.recipients, notify.label and "
+          + "notify.renotifyDays, not settings.notify.";
       }
       {
         assertion = (cfg.settings.operator_zips.drop_dir or cfg.dropDir) == cfg.dropDir;

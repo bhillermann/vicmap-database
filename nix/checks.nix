@@ -108,6 +108,20 @@ let
   delayFixture = evalFixture [ { services.vicmap-database.scheduler.randomizedDelaySec = "30min"; } ];
   emptyCalendarFixture = evalFixture [ { services.vicmap-database.scheduler.onCalendar = ""; } ];
 
+  # NOTIF-02 / MOD-06 fixtures (13-05). notify is never enabled in baseFixture:
+  # settings-merge compares the default render with the repository vicmap.toml,
+  # which keeps its [notify] table commented (13-RESEARCH Pitfall 7).
+  notifyFixture = evalFixture [
+    { services.vicmap-database.notify = { enable = true; recipients = [ "operator@example.invalid" ]; label = "work"; }; }
+  ];
+  retriesZeroFixture = evalFixture [ { services.vicmap-database.scheduler.retries = 0; } ];
+  # 5 attempts of at most 4h + 10min = 20h50min, inside a 1d window.
+  retriesFixture = evalFixture [
+    { services.vicmap-database.scheduler = { retries = 4; retryDelay = "10min"; retryWindow = "1d"; }; }
+  ];
+  withNotify = extra: evalFixture [ { services.vicmap-database.notify = { enable = true; } // extra; } ];
+  notifyUnitOf = fixture: fixture.systemd.services.vicmap-database-notify;
+
   # MOD-04 fixtures. A planted value must never surface in a message.
   marker = "PLANTED-VALUE-MARKER";
   withSettings = settings: evalFixture [ { services.vicmap-database.settings = settings; } ];
@@ -977,7 +991,65 @@ in
         ++ expect "config symlink does not point at configFile"
           ((tmpfilesOf def)."/var/lib/vicmap-database/vicmap.toml"."L+".argument == toString (configOf def))
         ++ expect "dropDir inside the state dir got ReadWritePaths" (!(defUnit.serviceConfig ? ReadWritePaths))
-        ++ expect "default fixture has failed assertions" (failedMessages def == [ ]);
+        ++ expect "default fixture has failed assertions" (failedMessages def == [ ])
+        # D-244 / D-245: the default retry directives, and no notification unit.
+        ++ expect "default Restart is not on-failure" (defUnit.serviceConfig.Restart == "on-failure")
+        ++ expect "default RestartMode is not direct" (defUnit.serviceConfig.RestartMode == "direct")
+        ++ expect "default RestartSec is not 30min" (defUnit.serviceConfig.RestartSec == "30min")
+        ++ expect "default RestartPreventExitStatus is not 143 SIGTERM SIGKILL"
+          (defUnit.serviceConfig.RestartPreventExitStatus == "143 SIGTERM SIGKILL")
+        ++ expect "default StartLimitBurst is not 3" (defUnit.unitConfig.StartLimitBurst == 3)
+        ++ expect "default StartLimitIntervalSec is not 16h" (defUnit.unitConfig.StartLimitIntervalSec == "16h")
+        ++ expect "default unit has an OnFailure" (defUnit.onFailure == [ ])
+        ++ expect "default fixture defines the notify unit" (!(def.systemd.services ? vicmap-database-notify))
+        ++ expect "default fixture renders a notify table" (!(def.services.vicmap-database.settings ? notify));
+
+      # retries = 0 renders none of the retry keys (a hand start behaves as before).
+      zero = retriesZeroFixture;
+      zeroUnit = unitOf zero;
+      retryProblems =
+        lib.concatMap
+          (key: expect "retries = 0: serviceConfig sets ${key}" (!(zeroUnit.serviceConfig ? ${key})))
+          [ "Restart" "RestartMode" "RestartSec" "RestartPreventExitStatus" ]
+        ++ lib.concatMap
+          (key: expect "retries = 0: unitConfig sets ${key}" (!(zeroUnit.unitConfig ? ${key})))
+          [ "StartLimitBurst" "StartLimitIntervalSec" ]
+        ++ expect "retries = 0 fixture has failed assertions" (failedMessages zero == [ ])
+        ++ expect "retries 4: StartLimitBurst is not 5" ((unitOf retriesFixture).unitConfig.StartLimitBurst == 5)
+        ++ expect "retries 4: RestartSec is not 10min" ((unitOf retriesFixture).serviceConfig.RestartSec == "10min")
+        ++ expect "retries 4: StartLimitIntervalSec is not 1d"
+          ((unitOf retriesFixture).unitConfig.StartLimitIntervalSec == "1d")
+        ++ expect "retries 4 fixture has failed assertions" (failedMessages retriesFixture == [ ]);
+
+      # NOTIF-02: the notify unit is the shared sandbox plus exactly four own keys.
+      nf = notifyFixture;
+      nu = notifyUnitOf nf;
+      notifyOwnKeys = [ "Type" "ExecStart" "TimeoutStartSec" "SyslogIdentifier" ];
+      notifyProblems =
+        expect "notify: the scheduled unit does not name the notify unit in OnFailure"
+          ((unitOf nf).onFailure == [ "vicmap-database-notify.service" ])
+        ++ expect "notify unit Type is not oneshot" (nu.serviceConfig.Type == "oneshot")
+        ++ expect "notify unit ExecStart is not the packaged notifier on the config symlink"
+          (nu.serviceConfig.ExecStart
+            == "${package}/bin/vicmap-notify-failure --config /var/lib/vicmap-database/vicmap.toml")
+        ++ expect "notify unit TimeoutStartSec is not 2min" (nu.serviceConfig.TimeoutStartSec == "2min")
+        ++ expect "notify unit SyslogIdentifier is wrong"
+          (nu.serviceConfig.SyslogIdentifier == "vicmap-database-notify")
+        ++ expect "notify unit has an OnFailure (a loop)" (nu.onFailure == [ ])
+        ++ expect "notify unit is wanted by something" (nu.wantedBy == [ ])
+        ++ expect "notify unit restartIfChanged is not false" (nu.restartIfChanged == false)
+        ++ expect "notify unit has a Restart key" (!(nu.serviceConfig ? Restart))
+        ++ expect "notify unit has a timer shortcut" (nu.startAt == [ ])
+        ++ expect "notify unit lacks network-online.target in after" (has nu.after "network-online.target")
+        ++ expect "notify unit orders after postgresql.target" (!(has nu.after "postgresql.target"))
+        ++ expect "notify unit serviceConfig is not the shared sandbox plus its own four keys"
+          (builtins.removeAttrs nu.serviceConfig notifyOwnKeys == nf.services.vicmap-database.sandbox)
+        ++ expect "notify unit lacks one of its own keys"
+          (builtins.all (key: nu.serviceConfig ? ${key}) notifyOwnKeys)
+        ++ expect "notify: settings.notify is not the rendered table"
+          (nf.services.vicmap-database.settings.notify
+            == { recipients = [ "operator@example.invalid" ]; label = "work"; renotify_days = 3; })
+        ++ expect "notify fixture has failed assertions" (failedMessages notifyFixture == [ ]);
 
       pg = postgresFixture;
       ts = tailscaleFixture;
@@ -987,6 +1059,8 @@ in
     in
     failIfAny "vicmap-module-eval" (
       defaultProblems
+      ++ retryProblems
+      ++ notifyProblems
       ++ expect "persistent = false did not give Persistent false"
         ((timerOf persistentFixture).timerConfig.Persistent == false)
       ++ expect "custom OnCalendar did not arrive unchanged"
@@ -1053,6 +1127,20 @@ in
         { services.onepassword-secrets.secrets.other = { reference = "op://v/i/f"; services = [ "vicmap-database.service" ]; }; }
       ];
       unknownReference = withOpnix [ { services.vicmap-database.opnix.references.nonesuch = "op://x/y/z"; } ];
+      # NOTIF-02 / D-236: notify fixtures. A refusal must name the option or an
+      # index and never carry the planted address (messages carry no values).
+      validRecipient = [ "operator@example.invalid" ];
+      distinctRecipients = count: map (n: "user${toString n}@example.invalid") (lib.range 1 count);
+      allMessages = fixture: map (a: a.message) (anyFailed fixture);
+      valueFree = label: fixture:
+        expect "${label}: a message carries an address"
+          (!(builtins.any (m: lib.hasInfix "example.invalid" m || lib.hasInfix "vegetationlink" m || lib.hasInfix "Work" m)
+            (allMessages fixture)));
+      refusedRecipients = label: needle: recipients:
+        let fixture = withNotify { inherit recipients; }; in
+        refused "recipients ${label}" needle fixture ++ valueFree "recipients ${label}" fixture;
+      refusedLabel = label: value:
+        refused "label ${label}" "notify.label" (withNotify { recipients = validRecipient; label = value; });
       sourceRule = label: fixture:
         refused label "exactly one secret source" fixture
         ++ expect "${label}: the message does not name both options"
@@ -1125,6 +1213,42 @@ in
       ++ refused "unit in a secret's services (attrset)" "secrets.<name>.services" inSecretAttrs
       ++ refused "unit.service in a secret's services" "secrets.<name>.services" inSecretUnitName
       ++ refused "unknown opnix.references key" "opnix.references" unknownReference
+      # NOTIF-02 / D-236 / MOD-06: the notify rules and the retry fixtures.
+      ++ accepted "notify fixture" notifyFixture
+      ++ accepted "retries = 0 fixture" retriesZeroFixture
+      ++ accepted "retries 4 fixture" retriesFixture
+      ++ accepted "ten distinct recipients" (withNotify { recipients = distinctRecipients 10; })
+      ++ refused "no recipients" "1 to 10" (withNotify { recipients = [ ]; })
+      ++ refused "eleven recipients" "1 to 10" (withNotify { recipients = distinctRecipients 11; })
+      ++ refusedRecipients "display name" "notify.recipients[0]" [ "Op <op@example.invalid>" ]
+      ++ refusedRecipients "no dot in the domain" "notify.recipients[0]" [ "op@example" ]
+      ++ refusedRecipients "line break" "notify.recipients[0]" [ "op@example.invalid\nBcc: x@example.invalid" ]
+      ++ refusedRecipients "over 254 characters" "notify.recipients[0]"
+        [ "${lib.concatStrings (lib.replicate 60 "a")}@${lib.concatStrings (lib.replicate 63 "b")}.${lib.concatStrings (lib.replicate 63 "c")}.${lib.concatStrings (lib.replicate 63 "d")}.example.invalid" ]
+      ++ refusedRecipients "second entry bad" "notify.recipients[1]" [ "a@example.invalid" "nope" ]
+      ++ refusedRecipients "duplicate differing in case" "notify.recipients"
+        [ "a@example.invalid" "A@Example.invalid" ]
+      ++ refusedRecipients "the sending mailbox" "settings.mailbox.address" [ "automations@vegetationlink.com.au" ]
+      ++ refusedRecipients "the sending mailbox in another case" "settings.mailbox.address"
+        [ "Automations@VegetationLink.com.au" ]
+      ++ refusedRecipients "the sending mailbox among others" "settings.mailbox.address"
+        [ "a@example.invalid" "AUTOMATIONS@vegetationlink.com.au" ]
+      ++ refusedLabel "capital" "Work"
+      ++ refusedLabel "underscore" "a_b"
+      ++ refusedLabel "empty" ""
+      ++ refusedLabel "33 characters" (lib.concatStrings (lib.replicate 33 "a"))
+      ++ accepted "label of 32 characters"
+        (withNotify { recipients = validRecipient; label = lib.concatStrings (lib.replicate 32 "a"); })
+      ++ refused "settings.notify with notify.enable false" "settings.notify"
+        (withSettings { notify = { recipients = validRecipient; label = "work"; renotify_days = 3; }; })
+      ++ refused "settings.notify.extra with notify.enable" "settings.notify"
+        (evalFixture [
+          {
+            services.vicmap-database.notify = { enable = true; recipients = validRecipient; };
+            services.vicmap-database.settings.notify.extra = "x";
+          }
+        ])
+      ++ refusedDrop "/var/lib/vicmap-database/notify-state.json"
     );
 
   # D-223: the schedule options are validated by systemd itself. Both derivations
