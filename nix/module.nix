@@ -417,6 +417,19 @@ in
       '';
     };
 
+    retryWindowCheck = lib.mkOption {
+      type = lib.types.package;
+      internal = true;
+      readOnly = true;
+      description = ''
+        A script taking retries, timeout, retryDelay and retryWindow that exits 1
+        unless the window exceeds (retries + 1) x (timeout + retryDelay). It
+        compares integer microseconds from systemd-analyze timespan, so the
+        parser is systemd's own and nothing is converted through a float (MOD-06,
+        13-RESEARCH Pitfall 2). scheduleCheck runs it.
+      '';
+    };
+
     configFile = lib.mkOption {
       type = lib.types.package;
       internal = true;
@@ -728,6 +741,52 @@ in
 
     # D-223: systemd's own parser is the only definition of a valid calendar or
     # timespan (it also reads server local time), so ask it at build time.
+    #
+    # MOD-06 / D-244 (13-RESEARCH Pitfall 2): with retries on, the start limit
+    # window must outlast the whole retry chain, or the burst never fills and the
+    # failure email is never sent. The check runs here, in system.checks, so the
+    # operator's own build fails; with retries = 0 there is no chain to bound.
+    services.vicmap-database.retryWindowCheck = pkgs.writeShellApplication {
+      name = "vicmap-retry-window-check";
+      runtimeInputs = [ pkgs.systemd pkgs.gawk ];
+      text = ''
+        retries=$1
+        timeout=$2
+        delay=$3
+        window=$4
+
+        # systemd's own parser is the only definition of a timespan (D-223): its
+        # line "μs: <digits>" is the exact integer microsecond value.
+        micros() {
+          local value
+          value=$(systemd-analyze timespan "$1" | awk '$1 ~ /s:$/ && $2 ~ /^[0-9]+$/ { print $2 }')
+          if [ -z "$value" ]; then
+            echo "services.vicmap-database: systemd-analyze gave no microsecond value for a scheduler timespan" >&2
+            exit 2
+          fi
+          # 64-bit shell arithmetic: refuse what cannot be compared exactly
+          # (infinity is 2^64 - 1 microseconds) instead of letting it wrap.
+          if [ "''${#value}" -gt 17 ]; then
+            echo "services.vicmap-database: a scheduler timespan is too large to compare (use a finite value below 3000 years)" >&2
+            exit 1
+          fi
+          printf '%s' "$value"
+        }
+
+        timeout_us=$(micros "$timeout")
+        delay_us=$(micros "$delay")
+        window_us=$(micros "$window")
+        bound=$(( (retries + 1) * (timeout_us + delay_us) ))
+
+        if [ "$window_us" -le "$bound" ]; then
+          echo "services.vicmap-database: scheduler.retryWindow must exceed (scheduler.retries + 1) x (scheduler.timeout + scheduler.retryDelay)" >&2
+          echo "  retryWindow = $window_us us; bound = ($retries + 1) x ($timeout_us us + $delay_us us) = $bound us" >&2
+          exit 1
+        fi
+        echo "retries=$retries timeout_us=$timeout_us retry_delay_us=$delay_us window_us=$window_us bound_us=$bound"
+      '';
+    };
+
     services.vicmap-database.scheduleCheck =
       pkgs.runCommand "vicmap-database-schedule-check"
         {
@@ -739,7 +798,19 @@ in
           systemd-analyze calendar ${lib.escapeShellArg cfg.scheduler.onCalendar} > calendar.txt
           systemd-analyze timespan ${lib.escapeShellArg cfg.scheduler.timeout} > timespan.txt
           systemd-analyze timespan ${lib.escapeShellArg cfg.scheduler.randomizedDelaySec} > delay.txt
-          { grep -F "Normalized form" calendar.txt; grep -F "Original" timespan.txt; grep -F "Original" delay.txt; } > $out
+          ${lib.optionalString (cfg.scheduler.retries > 0) ''
+            systemd-analyze timespan ${lib.escapeShellArg cfg.scheduler.retryDelay} > retry-delay.txt
+            systemd-analyze timespan ${lib.escapeShellArg cfg.scheduler.retryWindow} > retry-window.txt
+            ${cfg.retryWindowCheck}/bin/vicmap-retry-window-check ${toString cfg.scheduler.retries} \
+              ${lib.escapeShellArg cfg.scheduler.timeout} ${lib.escapeShellArg cfg.scheduler.retryDelay} \
+              ${lib.escapeShellArg cfg.scheduler.retryWindow} > retry-window-check.txt
+          ''}
+          {
+            grep -F "Normalized form" calendar.txt; grep -F "Original" timespan.txt; grep -F "Original" delay.txt
+            ${lib.optionalString (cfg.scheduler.retries > 0) ''
+              grep -F "Original" retry-delay.txt; grep -F "Original" retry-window.txt
+            ''}
+          } > $out
         '';
     system.checks = [ cfg.scheduleCheck ];
 

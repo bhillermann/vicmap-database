@@ -105,7 +105,7 @@ let
     }
   ];
   outsideDropFixture = evalFixture [ { services.vicmap-database.dropDir = "/srv/vicmap-drop"; } ];
-  delayFixture = evalFixture [ { services.vicmap-database.scheduler.randomizedDelaySec = "30min"; } ];
+  delayFixture = evalFixture [ { services.vicmap-database.scheduler.randomizedDelaySec = "45min"; } ];
   emptyCalendarFixture = evalFixture [ { services.vicmap-database.scheduler.onCalendar = ""; } ];
 
   # NOTIF-02 / MOD-06 fixtures (13-05). notify is never enabled in baseFixture:
@@ -1399,6 +1399,12 @@ in
       DEFAULT_CHECK = defaultFixture.services.vicmap-database.scheduleCheck;
       CUSTOM_CHECK = calendarFixture.services.vicmap-database.scheduleCheck;
       DELAY_CHECK = delayFixture.services.vicmap-database.scheduleCheck;
+      # MOD-06 (D-244): the retry window check. RETRY_CHECK is the script; the two
+      # fixtures below must build (retries = 0 runs no window check at all, and
+      # retries 4 with 10min and 1d fits: 5 x 4h10min = 20h50min < 24h).
+      RETRY_CHECK = defaultFixture.services.vicmap-database.retryWindowCheck;
+      ZERO_CHECK = retriesZeroFixture.services.vicmap-database.scheduleCheck;
+      RETRIES_CHECK = retriesFixture.services.vicmap-database.scheduleCheck;
     }
     ''
       set -u
@@ -1406,11 +1412,44 @@ in
       grep -q "Normalized form: \*-\*-\* 02:00:00" "$DEFAULT_CHECK" || fail "default check output lacks the normalized form"
       grep -q "Normalized form: Mon\.\.Fri \*-\*-\* 03:30:00$" "$CUSTOM_CHECK" || fail "custom check output lacks the weekdays"
       # WR-02: randomizedDelaySec goes through the same timespan parser.
-      grep -q "30min" "$DELAY_CHECK" || fail "delay check output lacks the custom randomizedDelaySec"
+      # 45min appears nowhere else in the output (the default retryDelay is 30min).
+      grep -q "45min" "$DELAY_CHECK" || fail "delay check output lacks the custom randomizedDelaySec"
+      grep -q "Original: 16h" "$DEFAULT_CHECK" || fail "default check output lacks the retry window"
+      grep -q "Original: 30min" "$DEFAULT_CHECK" || fail "default check output lacks the retry delay"
+      test -f "$ZERO_CHECK" || fail "retries = 0 schedule check did not build"
+      if grep -q "Original: 16h" "$ZERO_CHECK"; then fail "retries = 0 still timespan-checked the retry window"; fi
+      grep -q "Original: 1d" "$RETRIES_CHECK" || fail "retries 4 check output lacks its 1d window"
       if systemd-analyze timespan abc >/dev/null 2>&1; then fail "timespan 'abc' exited zero"; fi
       if systemd-analyze calendar nonsense >/dev/null 2>&1; then fail "calendar nonsense exited zero"; fi
       if systemd-analyze calendar "" >/dev/null 2>&1; then fail "calendar with an empty argument exited zero"; fi
       if systemd-analyze timespan "four hours" >/dev/null 2>&1; then fail "timespan 'four hours' exited zero"; fi
+
+      # MOD-06 boundaries. The bound for (2, 4h, 30min) is 3 x 4h30min = 13h30min.
+      retry_check=$RETRY_CHECK/bin/vicmap-retry-window-check
+      window_ok() { "$retry_check" "$@" >/dev/null 2>&1; }
+      window_ok 2 4h 30min 16h || fail "a 16h window was refused for retries 2 (13h30min chain)"
+      if window_ok 2 4h 30min "13h 30min"; then fail "a window exactly equal to the bound was accepted"; fi
+      window_ok 2 4h 30min "13h 30min 1us" || fail "a window one microsecond over the bound was refused"
+      if window_ok 2 4h 30min 5s; then fail "a 5s window was accepted"; fi
+      if window_ok 5 4h 30min 16h; then fail "retries 5 (27h chain) in the default 16h window was accepted"; fi
+      window_ok 2 120s 2s 15min || fail "the VM configuration (2 x 122s inside 15min) was refused"
+      message=$("$retry_check" 2 4h 30min "13h 30min" 2>&1 >/dev/null) && fail "the bound case exited zero"
+      case "$message" in
+        *scheduler.retryWindow*) ;;
+        *) fail "the refusal does not name scheduler.retryWindow: $message" ;;
+      esac
+      # Integer precision: 3 x 1000y is 94672800000000000 us, above 2^53, where a
+      # float cannot tell this bound from one microsecond more.
+      if window_ok 2 1000y 0 94672800000000000us; then fail "a window equal to a 17-digit bound was accepted"; fi
+      window_ok 2 1000y 0 94672800000000001us || fail "a window one microsecond over a 17-digit bound was refused"
+      # What cannot be compared exactly is refused, not wrapped.
+      if window_ok 2 infinity 30min 16h; then fail "an infinite timeout was accepted"; fi
+
+      # D-238: the journal pointer's time format is one systemd's own parser reads.
+      systemd-analyze timestamp "2026-12-14 02:00:00 UTC" >/dev/null 2>&1 || fail "the journal pointer's timestamp format does not parse"
+      if systemd-analyze timestamp "2026-12-14T02:00:00.000000+00:00 garbage" >/dev/null 2>&1; then
+        fail "timestamp parser accepted trailing garbage"
+      fi
       touch $out
     '';
 }
