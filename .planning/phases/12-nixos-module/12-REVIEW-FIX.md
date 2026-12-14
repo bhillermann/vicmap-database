@@ -41,7 +41,7 @@ Fixes were made in an isolated worktree and fast-forwarded onto `main`. Info fin
 
 **Verification:** `nix-instantiate --parse` on both files. `nix eval git+file://<worktree>#checks.x86_64-linux.module-assertions.PROBLEMS` returned `""`, so every expectation passes. I reverted `module.nix` temporarily and re-evaluated. The four new planted fixtures then failed, so they exercise the fix.
 
-### WR-02: `scheduler.randomizedDelaySec` is not validated
+### WR-02: `scheduler.randomizedDelaySec` is not validated, although the module claims the schedule options are
 
 **Files modified:** `nix/module.nix`, `nix/checks.nix`
 **Commit:** 2b81c8a
@@ -49,7 +49,7 @@ Fixes were made in an isolated worktree and fast-forwarded onto `main`. Info fin
 
 **Verification:** both files parse, and `checks.x86_64-linux.calendar.drvPath` evaluates. I did not build the check derivations, because that would substitute a large closure (systemd). I confirmed the parser behaviour with the local `systemd-analyze` instead. `abc` and the empty string exit 1, `0`, `30min` and `5min` exit 0, and `30min` prints `Original: 30min`. The review's example `"1 hr 30"` is accepted by systemd (a bare `30` is read as seconds), so only values such as `abc` and the empty string are newly rejected. An empty `randomizedDelaySec` now fails the build, where before it was passed through.
 
-### WR-03: The `dropDir` assertions miss unserveable and colliding paths
+### WR-03: The `dropDir` assertions miss paths the sandbox cannot serve and paths that collide with state files
 
 **Files modified:** `nix/module.nix`, `nix/checks.nix`
 **Commit:** cbf5a71
