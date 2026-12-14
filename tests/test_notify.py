@@ -732,7 +732,7 @@ class TrustDecisionTest(unittest.TestCase):
 
     def test_an_order_id_that_is_not_six_characters_makes_the_record_untrusted(self):
         # Pitfall 10: evidence accepts [A-Za-z0-9]+, real IDs are [A-Z0-9]{6}.
-        for bad in ("ABC1234", "abc123", "0K0VUZX", "AB12", "a"):
+        for bad in ("ABC1234", "abc123", "0K0VUZX", "AB12", "Z9"):
             standing = (
                 {
                     "code": "awaiting_operator_zip",

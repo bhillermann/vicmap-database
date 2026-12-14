@@ -40,7 +40,7 @@ from O365 import Account
 from O365.utils.token import MemoryTokenBackend
 
 from vicmap_acquire import evidence, scheduled_state
-from vicmap_acquire.config import NotifyConfig
+from vicmap_acquire.config import _NOTIFY_LABEL, NotifyConfig
 from vicmap_acquire.graph import (
     GraphAuthenticationFailed,
     _is_nonblank,
@@ -64,6 +64,15 @@ _SIGNAL_NAMES = frozenset(
     ).split()
 )
 _DECIMAL_STATUS = re.compile(r"0|[1-9][0-9]{0,2}")
+# Research Pitfall 10: evidence accepts any [A-Za-z0-9]+ order ID, but a real
+# one is exactly six characters (subjects.py), so the notifier is stricter.
+_STRICT_ORDER_ID = re.compile(r"[A-Z0-9]{6}")
+# NOTIF-01: how many failed orders the body lists before it summarises.
+MAX_LISTED_ORDER_IDS = 50
+# NOTIF-01: the body is bounded in lines and line length (subject included in
+# the length bound), so a hostile or buggy record cannot make a huge email.
+MAX_BODY_LINES = 200
+MAX_LINE_CHARS = 160
 
 _GRAPH_SCOPES = ["https://graph.microsoft.com/.default"]
 _REQUEST_TIMEOUT_SECONDS = 30
@@ -135,17 +144,29 @@ def read_monitor(environ: Mapping[str, str]) -> SystemdReport:
     return SystemdReport(result, exit_code, exit_status, invocation_id)
 
 
+def _order_ids_are_strict(record: LastRunRecord) -> bool:
+    """Every order ID in the record is exactly ``[A-Z0-9]{6}``."""
+
+    ids = list(record.failed_order_ids)
+    ids.extend(order_id for _c, order_id, _f, _e in record.standing_actions if order_id)
+    for step in record.steps:
+        ids.extend(step["order_ids"])  # type: ignore[arg-type]
+    return all(_STRICT_ORDER_ID.fullmatch(order_id) for order_id in ids)
+
+
 def assess(record: LastRunRecord | None, systemd: SystemdReport) -> Assessment:
     """Decide whose record this is (D-240 to D-243), in this order.
 
     No systemd result: ``unknown_result``, and nothing from the record. No
-    record: ``stale``. A record with no ``invocation_id`` or another one:
-    ``stale``, keeping only its ``last_success``. Otherwise ``fresh``.
+    record, or one with an order ID that is not six characters (the whole
+    record is untrusted, A6): ``stale`` with no ``last_success``. A record with
+    no ``invocation_id`` or another one: ``stale``, keeping only its
+    ``last_success``. Otherwise ``fresh``.
     """
 
     if systemd.result is None:
         return Assessment("unknown_result", None, None, systemd)
-    if record is None:
+    if record is None or not _order_ids_are_strict(record):
         return Assessment("stale", None, None, systemd)
     if record.invocation_id is None or record.invocation_id != systemd.invocation_id:
         return Assessment("stale", None, record.last_success, systemd)
@@ -225,8 +246,15 @@ def render(
     next plan appends after these lines.
     """
 
+    # Defence in depth: a NotifyConfig built without the loader (the oracle
+    # plants values in one) never puts an unvalidated label in the subject.
+    label = (
+        config.label
+        if isinstance(config.label, str) and _NOTIFY_LABEL.fullmatch(config.label)
+        else _DEFAULT_LABEL
+    )
     subject = (
-        f"[vicmap-database {config.label}] Scheduled run failed: "
+        f"[vicmap-database {label}] Scheduled run failed: "
         f"{_primary_code(assessment)}"
     )
     lines = [_HEADLINES[assessment.state], ""]
@@ -239,8 +267,55 @@ def render(
         if record.failure_codes or record.failed_order_ids:
             lines.extend(["", "Failures:"])
             lines.extend(f"- {code}" for code in record.failure_codes)
-            lines.extend(f"- order {order_id}" for order_id in record.failed_order_ids)
+            listed = record.failed_order_ids[:MAX_LISTED_ORDER_IDS]
+            lines.extend(f"- order {order_id}" for order_id in listed)
+            hidden = len(record.failed_order_ids) - len(listed)
+            if hidden:
+                lines.append(f"- and {hidden} more orders")
     return subject, "\n".join(lines) + "\n"
+
+
+def _is_printable_ascii(text: str, *, newlines: bool) -> bool:
+    return all(
+        " " <= character <= "~" or (newlines and character == "\n")
+        for character in text
+    )
+
+
+def _within_bounds(subject: str, body: str) -> bool:
+    """NOTIF-01: printable ASCII plus newline only, and bounded in lines and
+    line length, so a length in characters is a length in bytes."""
+
+    if not (
+        isinstance(subject, str)
+        and isinstance(body, str)
+        and subject
+        and body.endswith("\n")
+        and _is_printable_ascii(subject, newlines=False)
+        and _is_printable_ascii(body, newlines=True)
+    ):
+        return False
+    lines = body.split("\n")[:-1]
+    return (
+        len(subject) <= MAX_LINE_CHARS
+        and len(lines) <= MAX_BODY_LINES
+        and all(len(line) <= MAX_LINE_CHARS for line in lines)
+    )
+
+
+def _compose_assessment(
+    assessment: Assessment, config: NotifyConfig, now: datetime
+) -> tuple[Composition, bool]:
+    subject, body = render(assessment, config, now)
+    composition = Composition(
+        subject=subject,
+        body=body,
+        record_state=assessment.state,
+        systemd_result=assessment.systemd.result or "unknown",
+        fingerprint=fingerprint(assessment),
+        last_success=assessment.last_success,
+    )
+    return composition, _within_bounds(subject, body)
 
 
 def compose(
@@ -250,7 +325,12 @@ def compose(
     now: datetime,
 ) -> Composition:
     """Read, assess and render in one step. A record that does not parse reads
-    as missing, so it can only ever produce the generic ``stale`` email."""
+    as missing, so it can only ever produce the generic ``stale`` email.
+
+    The rendered text is checked against the NOTIF-01 bounds. A violation is a
+    bug in :func:`render`, and D-243 fails open: the composition is rebuilt from
+    no record and no ``MONITOR_*`` value, so an email still goes out.
+    """
 
     record = None
     if raw_record is not None:
@@ -259,15 +339,11 @@ def compose(
         except LastRunInvalid:
             record = None
     assessment = assess(record, read_monitor(environ))
-    subject, body = render(assessment, config, now)
-    return Composition(
-        subject=subject,
-        body=body,
-        record_state=assessment.state,
-        systemd_result=assessment.systemd.result or "unknown",
-        fingerprint=fingerprint(assessment),
-        last_success=assessment.last_success,
-    )
+    composition, bounded = _compose_assessment(assessment, config, now)
+    if bounded:
+        return composition
+    nothing = assess(None, SystemdReport(None, None, None, None))
+    return _compose_assessment(nothing, config, now)[0]
 
 
 def read_record_bytes(config_root: Path) -> bytes | None:
