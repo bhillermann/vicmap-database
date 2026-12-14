@@ -9,11 +9,11 @@ findings:
     title: "The secret-key denylist misses common credential key names"
   - id: WR-02
     severity: warning
-    disposition: open
+    disposition: fixed
     title: "`scheduler.randomizedDelaySec` is not validated, although the module claims the schedule options are"
   - id: WR-03
     severity: warning
-    disposition: open
+    disposition: fixed
     title: "The `dropDir` assertions miss paths the sandbox cannot serve and paths that collide with state files"
   - id: IN-01
     severity: info
@@ -31,9 +31,9 @@ findings:
     severity: info
     disposition: open
     title: "Report and standing files are now 0640 for every caller, not just the service"
-open: 6
+open: 4
 total: 7
-recorded: 2026-12-14T00:56:37.185Z
+recorded: 2026-12-14T00:56:44.924Z
 ---
 
 # Phase 12: Code Review Disposition
@@ -41,8 +41,8 @@ recorded: 2026-12-14T00:56:37.185Z
 | Finding | Severity | Disposition | Source |
 |---------|----------|-------------|--------|
 | WR-01 | warning | fixed | 12-REVIEW-FIX.md |
-| WR-02 | warning | open | - |
-| WR-03 | warning | open | - |
+| WR-02 | warning | fixed | 12-REVIEW-FIX.md |
+| WR-03 | warning | fixed | 12-REVIEW-FIX.md |
 | IN-01 | info | open | - |
 | IN-02 | info | open | - |
 | IN-03 | info | open | - |
