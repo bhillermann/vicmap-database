@@ -10,6 +10,8 @@ unit of the scheduled service. This module holds everything it decides:
   reported nothing (``unknown_result``) (D-240);
 * :func:`render` and :func:`compose` build the subject and body (D-236,
   D-241 to D-243);
+* :func:`decide_send` and ``notify-state.json`` (:func:`read_notify_state`,
+  :func:`write_notify_state`) de-duplicate repeated failures (D-246 to D-249);
 * :class:`GraphMailer` sends it, send-only, through the project-owned
   registration, with ``saveToSentItems=false`` (NOTIF-02).
 
@@ -49,8 +51,8 @@ from vicmap_acquire.graph import (
 )
 from vicmap_acquire.scheduled_state import LastRunInvalid, LastRunRecord
 
-# The unit the journal pointer of a later plan names; the notifier never reads
-# it from MONITOR_UNIT (NOTIF-01).
+# The unit the journal pointer names; the notifier never reads it from
+# MONITOR_UNIT (NOTIF-01).
 SERVICE_UNIT = "vicmap-database"
 _DEFAULT_LABEL = "vicmap-database"
 
@@ -537,6 +539,142 @@ def read_record_bytes(config_root: Path) -> bytes | None:
         return None
     except OSError:
         return b""
+
+
+# ------------------------------------------------------------ notify-state.json
+
+NOTIFY_STATE_FILE_NAME = "notify-state.json"
+NOTIFY_STATE_SCHEMA_VERSION = 1
+# D-232 precedent: 0640 so operators in the service group can read it without
+# sudo; it holds one fingerprint (a hash of closed codes) and a timestamp.
+NOTIFY_STATE_MODE = 0o640
+NOTIFY_STATE_KEYS = frozenset({"schema_version", "fingerprint", "sent_at"})
+# A state file is about 130 bytes; anything near this is not one.
+_MAX_NOTIFY_STATE_BYTES = 4096
+_FINGERPRINT = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True)
+class NotifyState:
+    """The last confirmed send: its fingerprint and when it was confirmed."""
+
+    fingerprint: str
+    sent_at: datetime
+
+
+class NotifyStateInvalid(RuntimeError):
+    """``notify-state.json`` exists but cannot be trusted. Closed fault: the
+    code is fixed and no path or file content rides along. The notifier treats
+    it as "no usable state" and sends (NOTIF-03)."""
+
+    code = "notify_state_invalid"
+
+    def __init__(self) -> None:
+        super().__init__(self.code)
+
+
+def read_notify_state(config_root: Path) -> NotifyState | None:
+    """Read ``config_root/notify-state.json``.
+
+    ``None`` when the file is absent. Anything else that is not exactly a valid
+    schema-version-1 file raises :class:`NotifyStateInvalid`: unreadable
+    (including a directory in its place), over the read bound, not UTF-8 JSON,
+    duplicate keys, non-finite constants, a key set other than
+    ``NOTIFY_STATE_KEYS``, a version that is not the integer 1, a fingerprint
+    that is not 64 lowercase hex characters, or a ``sent_at`` that is not a UTC
+    ISO timestamp. It never returns a partial state.
+    """
+
+    path = Path(config_root) / NOTIFY_STATE_FILE_NAME
+    try:
+        with open(path, "rb") as handle:
+            raw = handle.read(_MAX_NOTIFY_STATE_BYTES + 1)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise NotifyStateInvalid() from None
+    try:
+        if len(raw) > _MAX_NOTIFY_STATE_BYTES:
+            raise ValueError("notify state is too large")
+        document = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=scheduled_state._no_duplicate_json_keys,
+            parse_constant=scheduled_state._reject_constant,
+        )
+        if not isinstance(document, dict) or set(document) != NOTIFY_STATE_KEYS:
+            raise ValueError("notify state does not have the schema-version-1 keys")
+        version = document["schema_version"]
+        if type(version) is not int or version != NOTIFY_STATE_SCHEMA_VERSION:
+            raise ValueError("unsupported schema version")
+        fingerprint_value = document["fingerprint"]
+        if not isinstance(fingerprint_value, str) or not _FINGERPRINT.fullmatch(
+            fingerprint_value
+        ):
+            raise ValueError("fingerprint is not 64 lowercase hex characters")
+        sent_at = scheduled_state._parse_utc(document["sent_at"])
+    except (UnicodeError, ValueError, RecursionError):
+        raise NotifyStateInvalid() from None
+    return NotifyState(fingerprint_value, sent_at)
+
+
+def write_notify_state(config_root: Path, state: NotifyState) -> None:
+    """Replace ``config_root/notify-state.json`` (mode ``NOTIFY_STATE_MODE``,
+    atomic, durable). A state this module would refuse to read back raises
+    ``ValueError``; a filesystem fault raises ``StateWriteFailed``."""
+
+    if not isinstance(state.fingerprint, str) or not _FINGERPRINT.fullmatch(
+        state.fingerprint
+    ):
+        raise ValueError("fingerprint is not 64 lowercase hex characters")
+    payload = {
+        "schema_version": NOTIFY_STATE_SCHEMA_VERSION,
+        "fingerprint": state.fingerprint,
+        "sent_at": evidence._require_utc_timestamp(state.sent_at),
+    }
+    scheduled_state._write_json_atomic(
+        Path(config_root), NOTIFY_STATE_FILE_NAME, payload, mode=NOTIFY_STATE_MODE
+    )
+
+
+def decide_send(
+    *,
+    fingerprint: str,
+    last_success: datetime | None,
+    state: NotifyState | None,
+    state_unreadable: bool,
+    now: datetime,
+    renotify_days: int,
+) -> tuple[bool, str]:
+    """Decide whether this failure is emailed (D-246 to D-249, NOTIF-03).
+
+    Returns ``(send, reason)`` with a reason from the closed dedup set, applying
+    these rules in order at full precision (no rounding):
+
+    1. unreadable state: send, ``state_unreadable``;
+    2. no state: send, ``no_state``;
+    3. a ``sent_at`` later than ``now`` is untrustworthy (clock skew or a
+       tampered file), so it fails open: send, ``state_unreadable``;
+    4. another fingerprint: send, ``fingerprint_changed``;
+    5. a ``last_success`` strictly later than ``sent_at``: a healthy run
+       happened since, send, ``healthy_run_since`` (D-248);
+    6. ``now - sent_at`` of at least ``renotify_days``: send,
+       ``interval_elapsed``;
+    7. otherwise suppress, ``repeat_within_interval``.
+    """
+
+    if state_unreadable:
+        return True, "state_unreadable"
+    if state is None:
+        return True, "no_state"
+    if state.sent_at > now:
+        return True, "state_unreadable"
+    if state.fingerprint != fingerprint:
+        return True, "fingerprint_changed"
+    if last_success is not None and last_success > state.sent_at:
+        return True, "healthy_run_since"
+    if now - state.sent_at >= timedelta(days=renotify_days):
+        return True, "interval_elapsed"
+    return False, "repeat_within_interval"
 
 
 class GraphMailer:

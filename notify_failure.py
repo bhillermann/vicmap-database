@@ -15,12 +15,20 @@ a fixed pattern reach the subject or body.
 The three credential names are the ones the batch reads (``O365_AUTH_ID``,
 ``O365_AUTH_SECRET``, ``TENANT_ID``), from the same secret source.
 
-Exactly one ``notify_finished`` line is printed on stdout and the exit status
-is its outcome's: 0 when the message was sent, 1 when the configuration was
-invalid or Graph did not confirm the send (a ``notify_send_failed`` line). A
-failed send never changes the failed job's own status; this process is a
-separate unit with no ``OnFailure=`` of its own. The line carries no recipient,
-mailbox, label or URL.
+De-duplication (D-246 to D-249, NOTIF-03): a failure whose fingerprint equals
+the last confirmed send's is not emailed again until ``renotify_days`` have
+passed, unless a later healthy run (``last_success``) intervened. Only a
+confirmed send writes ``notify-state.json`` beside ``vicmap.toml``; a missing,
+unreadable, malformed or future-dated state file never silences an email.
+
+Exactly one ``notify_finished`` line is printed on stdout. The exit status is 0
+when the message was sent or suppressed as a repeat, and 1 when the
+configuration was invalid, Graph did not confirm the send (a
+``notify_send_failed`` line, nothing recorded) or the state file could not be
+written after a confirmed send (``notify_state_write_failed``). A failed send
+never changes the failed job's own status; this process is a separate unit with
+no ``OnFailure=`` of its own. The line carries no recipient, mailbox, label or
+URL.
 """
 
 from __future__ import annotations
@@ -38,6 +46,7 @@ from O365 import Account
 from vicmap_acquire import evidence, notify
 from vicmap_acquire.config import NotifyConfig, load_notify_config
 from vicmap_acquire.evidence import SuccessEvent
+from vicmap_acquire.scheduled_state import StateWriteFailed
 
 _CREDENTIAL_NAMES = ("O365_AUTH_ID", "O365_AUTH_SECRET", "TENANT_ID")
 
@@ -100,7 +109,37 @@ def main(
         return 1
 
     config_root = Path(args.config).parent.resolve()  # D-213
-    composition = _compose(config, config_root, env, now_clock())
+    # One reading serves the decision, the render and the recorded send time.
+    now = now_clock()
+    composition = _compose(config, config_root, env, now)
+
+    # D-249, NOTIF-03: any fault in the de-dup path sends rather than silences.
+    try:
+        try:
+            state = notify.read_notify_state(config_root)
+            state_unreadable = False
+        except notify.NotifyStateInvalid:
+            state, state_unreadable = None, True
+        send, dedup = notify.decide_send(
+            fingerprint=composition.fingerprint,
+            last_success=composition.last_success,
+            state=state,
+            state_unreadable=state_unreadable,
+            now=now,
+            renotify_days=config.renotify_days,
+        )
+    except Exception:
+        send, dedup = True, "state_unreadable"
+    if not send:
+        _emit(
+            out,
+            outcome="suppressed",
+            record_state=composition.record_state,
+            systemd_result=composition.systemd_result,
+            dedup=dedup,
+            failure_code=None,
+        )
+        return 0
 
     sent = False
     try:
@@ -114,13 +153,28 @@ def main(
         sent = False
 
     if not sent:
+        # D-249: a failed send records nothing, so the next failure sends.
         _emit(
             out,
             outcome="failed",
             record_state=composition.record_state,
             systemd_result=composition.systemd_result,
-            dedup="not_checked",
+            dedup=dedup,
             failure_code="notify_send_failed",
+        )
+        return 1
+    try:
+        notify.write_notify_state(
+            config_root, notify.NotifyState(composition.fingerprint, now)
+        )
+    except (StateWriteFailed, ValueError):
+        _emit(
+            out,
+            outcome="sent",
+            record_state=composition.record_state,
+            systemd_result=composition.systemd_result,
+            dedup=dedup,
+            failure_code="notify_state_write_failed",
         )
         return 1
     _emit(
@@ -128,7 +182,7 @@ def main(
         outcome="sent",
         record_state=composition.record_state,
         systemd_result=composition.systemd_result,
-        dedup="not_checked",
+        dedup=dedup,
         failure_code=None,
     )
     return 0

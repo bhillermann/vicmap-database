@@ -34,3 +34,7 @@ standing.json
 .scheduled.lock
 .last-run.*.tmp
 .standing.*.tmp
+
+# Phase 13 failure-notifier de-dup state at the config root (D-249).
+notify-state.json
+.notify-state.*.tmp
