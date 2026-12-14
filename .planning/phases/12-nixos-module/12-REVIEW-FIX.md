@@ -3,8 +3,8 @@ phase: 12-nixos-module
 fixed_at: 2026-12-14T00:00:00Z
 review_path: .planning/phases/12-nixos-module/12-REVIEW.md
 iteration: 1
-findings_in_scope: 3
-fixed: 3
+findings_in_scope: 6
+fixed: 6
 skipped: 0
 status: all_fixed
 ---
@@ -16,54 +16,54 @@ status: all_fixed
 **Iteration:** 1
 
 **Summary:**
-- Findings in scope: 3
-- Fixed: 3
+- Findings in scope: 6
+- Fixed: 6
 - Skipped: 0
 
-Fixes were made in an isolated worktree and fast-forwarded onto `main`. Info findings (IN-01 to IN-04) were out of scope.
+**Verification environment:** all checks ran in the isolated review-fix worktree
+(`.claude/worktrees/rf-12-*`), not the main checkout. The Nix evaluation used a
+`git+file:` ref of that worktree. The worktree is removed after the fast-forward,
+so the numbers are reproducible from the main checkout once `main` is advanced.
+No check derivation or VM test was built. pytest is not installed in the shared
+interpreter, so the Python tests were run with `python -m unittest`.
 
 ## Fixed Issues
 
-### WR-01: The secret-key denylist misses common credential key names
+### WR-04: `dropDir` is not checked for whitespace or `%`, which systemd treats as separators and specifiers
 
 **Files modified:** `nix/module.nix`, `nix/checks.nix`
-**Commit:** 7570901
-**Applied fix:** Changed `secretKeyPattern` so it also refuses `pwd`, `pw`, `dsn`, `conninfo`, `connection_string`, `bearer`, a bare `key` name, credential-prefixed keys (`access|signing|encryption|auth|license|shared|ssh|master|app|account|storage` followed by `key`), `cert` and `sas`. `pw`, `cert` and `sas` only count as whole `_`/`-` separated segments, and a bare `key` only counts as the whole name or after one of those prefixes. This differs from the review's suggested pattern, which would have refused `primary_key` and any key containing `cert`, such as `sslrootcert`. Added a second assertion that refuses any string leaf of `settings` shaped like `scheme://user:password@host`. It reports the dotted path only, never the value. Added planted fixtures for `database.pwd`, `database.dsn`, `database.conninfo` and a URL credential value, plus an accepted fixture for `primary_key`, `sslrootcert` and a credential-free URL.
+**Commit:** 4284614
+**Applied fix:** `dropIsClean` now also requires `builtins.match "[A-Za-z0-9._/+@=,-]+"`, and the assertion message lists the accepted characters. Planted fixtures `/srv/my drop` and `/srv/100%/drop` were added to `refusedDrop`. The existing accepted fixtures (`/srv/vicmap-drop`, `/srv/nixos-drop`, `/var/lib/vicmap-database/drop`) and the default `${stateDir}/drop` all fall inside the allowlist. `checks.x86_64-linux.module-assertions.PROBLEMS` evaluates to `""`.
 
-**False-positive check.** Keys checked against the new pattern, all unrefused:
-- All 54 key names in `vicmap.toml`, at every depth, including `allowed_senders`, `allowed_order_ids`, `trusted_authserv_ids`, `index_columns`, `keep_superseded`, `publish_schema` and `staging_schema`.
-- Every quoted lowercase identifier in `vicmap_acquire/config.py`, 43 names.
-- The keys the `checks.nix` fixtures set (`scheduled.keep_superseded`, `download.allowed_hosts`, `operator_zips.drop_dir`).
-- Probes: `primary_key`, `sslrootcert`, `keys`, `monkey`, `pwned`, `pwr` and `mailbox` are accepted.
-- Every string value in `vicmap.toml` was checked against the URL-credential pattern, with no hits. The S3 URL prefixes and the sender email do not match.
-
-`passport` is refused because it contains `pass`. That was already true of the old pattern.
-
-**Verification:** `nix-instantiate --parse` on both files. `nix eval git+file://<worktree>#checks.x86_64-linux.module-assertions.PROBLEMS` returned `""`, so every expectation passes. I reverted `module.nix` temporarily and re-evaluated. The four new planted fixtures then failed, so they exercise the fix.
-
-### WR-02: `scheduler.randomizedDelaySec` is not validated, although the module claims the schedule options are
+### WR-05: The URL-credential assertion misses password-only userinfo and false-positives on a `?` or `#` after the port
 
 **Files modified:** `nix/module.nix`, `nix/checks.nix`
-**Commit:** 2b81c8a
-**Applied fix:** `scheduleCheck` now runs `systemd-analyze timespan` on `randomizedDelaySec` and adds its `Original` line to `$out`. The `calendar` check gets a `delayFixture` (`30min`) whose output must contain `30min`, and a negative control that `timespan abc` exits non-zero.
+**Commit:** fd31031
+**Applied fix:** `urlCredentialPattern` is now `[a-zA-Z][a-zA-Z0-9+.-]*://[^/@?#[:space:]]*:[^/@?#[:space:]]+@.*`. Measured with `nix-instantiate --eval`: refused `redis://:pw@h`, `postgres://u:p@h/db`, `postgres://:pw@h/db`; accepted `https://h:8080?x=a@b`, `https://h/#a@b`, `https://example.invalid/data`. None of the 21 string values in `vicmap.toml` is refused. Added a planted fixture `database.url = "redis://:${marker}@db.invalid"` and two accepted fixtures (`download.contact` with a `?...@`, `download.fragment` with a `#...@`). `module-assertions.PROBLEMS` evaluates to `""`.
 
-**Verification:** both files parse, and `checks.x86_64-linux.calendar.drvPath` evaluates. I did not build the check derivations, because that would substitute a large closure (systemd). I confirmed the parser behaviour with the local `systemd-analyze` instead. `abc` and the empty string exit 1, `0`, `30min` and `5min` exit 0, and `30min` prints `Original: 30min`. The review's example `"1 hr 30"` is accepted by systemd (a bare `30` is read as seconds), so only values such as `abc` and the empty string are newly rejected. An empty `randomizedDelaySec` now fails the build, where before it was passed through.
+### IN-01: `write_standing` docstring still says mode 0600
 
-### WR-03: The `dropDir` assertions miss paths the sandbox cannot serve and paths that collide with state files
+**Files modified:** `vicmap_acquire/scheduled_state.py`
+**Commit:** dfd2d6f
+**Applied fix:** The docstring now reads "mode ``STANDING_MODE``, 0640". `python -m unittest tests.test_scheduled_state`: 60 tests OK.
 
-**Files modified:** `nix/module.nix`, `nix/checks.nix`
-**Commit:** cbf5a71
-**Applied fix:** Extended `hiddenFromService` with `/tmp`, `/var/tmp`, `/proc`, `/sys`, `/dev` and `/nix` and updated its message. Added a `stateFiles` list and a new assertion that refuses a `dropDir` equal to or inside `vicmap.toml`, `last-run.json`, `standing.json` or `.scheduled.lock` under the state directory. The names were confirmed in the source: `LAST_RUN_FILE_NAME` and `STANDING_FILE_NAME` in `vicmap_acquire/scheduled_state.py`, `SCHEDULED_LOCK_FILE_NAME` in `vicmap_acquire/scheduled.py`, and `vicmap.toml` from the module's own `configPath`. `.batch.lock` lives under `runs/`, which `pipelineDirs` already covers. Added the new `refusedDrop` entries to `module-assertions`, plus accepted fixtures for `/srv/nixos-drop` (prefix-lookalike of `/nix`) and `/var/lib/vicmap-database/drop`.
+### IN-02: The `calendar` check's weekday assertion is vacuous
 
-**Verification:** parse checks, and `module-assertions.PROBLEMS` evaluated to `""` after the change.
+**Files modified:** `nix/checks.nix`
+**Commit:** 37f5b8a
+**Applied fix:** Replaced the `Mon..Fri || Mon` alternation with one anchored grep, `Normalized form: Mon\.\.Fri \*-\*-\* 03:30:00$`. I did not use `grep -qx` with leading spaces because the indent of `systemd-analyze` output varies by version, and the default check already uses an unanchored-prefix match. Verified against real `systemd-analyze calendar` output: it matches `Mon..Fri *-*-* 03:30:00` and does not match `Tue *-*-* 03:30:00`. The check derivation itself was not built.
 
-## Verification environment
+### IN-03: The VM probe records unsalted SHA-256 of live secrets in a group-readable file
 
-All evaluation ran in the isolated worktree at `.claude/worktrees/rf-12-*`, which was removed afterwards. The evaluations used `git+file://` flake references, never `path:.`. No VM tests and no check derivations were built. The `calendar` derivation (WR-02) and the `module-assertions` derivation were evaluated but not built. The `module-assertions` data was verified through its `PROBLEMS` attribute, which is the exact string its build step tests. The `calendar` build-time greps for `30min` and the `abc` negative control have not been run as a build.
+**Files modified:** `nix/vm-probe.py`
+**Commit:** 6919606
+**Applied fix:** The module docstring states the probe is for the VM tests only and that the output file is mode 0600. The temp file is opened with `os.open(..., 0o600)` plus `fchmod`, and the conninfo gains `connect_timeout=10`. Hashes were not truncated, because the VM test compares them. Ran `--mode identity` under umask 022: output file mode 600, same keys as before. The VM tests read the output as root via `cat`, so the tighter mode does not affect them. The VM test itself was not run.
 
-## Skipped Issues
+### IN-04: Report and standing files are now 0640 for every caller, not just the service
 
-None.
+**Files modified:** `run_scheduled.py`
+**Commit:** b28b847
+**Applied fix:** Took the minimal option: added a "File modes (D-232)" paragraph to the `run_scheduled.py` module docstring saying that `last-run.json`, `standing.json` and report files are always 0640 regardless of umask, that this is accepted because the contents are closed-vocabulary, and what to do on a host with a shared primary group. No mode parameter was added. `python -m unittest tests.test_report_modes tests.test_scheduled_state tests.test_run_scheduled`: 153 tests OK.
 
 ---
 
