@@ -386,6 +386,34 @@ class TracerEndToEndTest(_CycleCase):
         for entry in document["steps"]:
             self.assertEqual(scheduled_state.STEP_ENTRY_KEYS, set(entry))
 
+    def test_last_run_json_carries_the_systemd_invocation_id(self):
+        # D-240: the notifier binds the record to MONITOR_INVOCATION_ID.
+        self.healthy_stubs()
+        invocation_id = "0123456789abcdef0123456789abcdef"
+
+        self.run_main(environ={**FAKE_ENVIRON, "INVOCATION_ID": invocation_id})
+
+        self.assertEqual(invocation_id, self.last_run()["invocation_id"])
+
+    def test_an_absent_or_malformed_invocation_id_is_written_as_null(self):
+        for value in (
+            None,
+            "",
+            "0123456789ABCDEF0123456789ABCDEF",
+            "0123456789abcdef0123456789abcde",
+            "0123456789abcdef0123456789abcdef\n",
+            "not-an-invocation-id",
+        ):
+            with self.subTest(value=value):
+                self.healthy_stubs()
+                environ = dict(FAKE_ENVIRON)
+                if value is not None:
+                    environ["INVOCATION_ID"] = value
+
+                self.run_main(environ=environ)
+
+                self.assertIsNone(self.last_run()["invocation_id"])
+
     def test_only_the_latest_run_is_kept(self):
         self.healthy_stubs()
 

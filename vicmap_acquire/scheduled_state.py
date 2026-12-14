@@ -12,6 +12,16 @@ and any monitor read it. Every value is a closed code, a regex-validated
 order ID, a count-free UTC timestamp or a report directory name: nothing a
 child process printed can cross over as free text (D-208, D-209).
 
+``invocation_id`` (D-240) is the one key added after Phase 11. It is additive
+under D-207, so there is no schema version bump: ``run_scheduled`` writes
+systemd's ``INVOCATION_ID`` (32 lowercase hex) there, or ``null`` when the
+variable is absent or malformed, and the notifier treats a record as
+belonging to the failed run only when it equals ``MONITOR_INVOCATION_ID``.
+Both readers accept the eleven-key file Phase 11 and 12 wrote
+(``LAST_RUN_LEGACY_KEYS``) as well as the twelve-key one, so the first failure
+after an upgrade still finds its ``last_success``; only the writer is strict
+about the new set.
+
 The file is written with the same atomic idiom as the reports: a temp file in
 the same directory, flushed, fsynced, renamed over the target, then the
 directory fsynced. A failed write raises :class:`StateWriteFailed`, a closed
@@ -42,8 +52,10 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -54,7 +66,8 @@ LAST_RUN_SCHEMA_VERSION = 1
 # Research A7: the content is closed vocabulary meant for monitors and the
 # Phase 13 notifier, which may run as another user.
 LAST_RUN_MODE = 0o644
-LAST_RUN_KEYS = frozenset(
+# The eleven keys Phase 11 and 12 wrote. Readers keep accepting this set (D-240).
+LAST_RUN_LEGACY_KEYS = frozenset(
     {
         "schema_version",
         "outcome",
@@ -69,6 +82,9 @@ LAST_RUN_KEYS = frozenset(
         "standing_actions",
     }
 )
+LAST_RUN_KEYS = LAST_RUN_LEGACY_KEYS | {"invocation_id"}
+# systemd's $INVOCATION_ID: 128 bits as 32 lowercase hex characters.
+INVOCATION_ID_PATTERN = re.compile(r"[0-9a-f]{32}")
 STEP_ENTRY_KEYS = frozenset({"step", "outcome", "codes", "order_ids", "report_directory"})
 STANDING_ACTION_KEYS = frozenset({"code", "order_id", "first_seen", "escalated"})
 
@@ -233,13 +249,21 @@ def build_last_run(
     failure_codes: Sequence[str],
     failed_order_ids: Sequence[str],
     standing_actions: Sequence[Mapping[str, object]],
+    invocation_id: str | None = None,
 ) -> dict[str, object]:
     """Validate everything against the evidence closed sets and return the
     schema-version-1 payload: exactly ``LAST_RUN_KEYS``.
 
     Steps are kept in the order given (STEPS order); codes and order IDs are
     sorted and de-duplicated; standing actions are kept in the order given.
+    ``invocation_id`` (D-240) is ``None`` or 32 lowercase hex characters.
     """
+
+    if invocation_id is not None and (
+        not isinstance(invocation_id, str)
+        or INVOCATION_ID_PATTERN.fullmatch(invocation_id) is None
+    ):
+        raise ValueError("invocation_id is not 32 lowercase hex characters")
 
     outcome = evidence._require_closed(
         outcome, evidence._SCHEDULED_OUTCOMES, "outcome"
@@ -276,6 +300,7 @@ def build_last_run(
             failed_order_ids, evidence._require_order_id
         ),
         "standing_actions": [_standing_action(entry) for entry in standing_actions],
+        "invocation_id": invocation_id,
     }
     names = [entry["step"] for entry in payload["steps"]]  # type: ignore[index]
     if len(set(names)) != len(names):
@@ -302,7 +327,8 @@ def read_last_success(config_root: Path) -> datetime | None:
     """The previous run's ``last_success``, or ``None``.
 
     ``None`` when the file is absent, unreadable, not valid UTF-8 JSON, not an
-    object whose key set equals ``LAST_RUN_KEYS``, carries a
+    object whose key set equals ``LAST_RUN_KEYS`` or ``LAST_RUN_LEGACY_KEYS``
+    (the eleven-key file an earlier release wrote, Pitfall 6), carries a
     ``schema_version`` other than 1, or its ``last_success`` is neither null
     nor a timezone-aware UTC ISO timestamp. It never raises for content: a
     corrupt file reads as stale, the safe direction (research Open Question 5).
@@ -317,7 +343,10 @@ def read_last_success(config_root: Path) -> datetime | None:
         document = json.loads(raw.decode("utf-8"))
     except (OSError, UnicodeError, ValueError, RecursionError):
         return None
-    if not isinstance(document, dict) or set(document) != LAST_RUN_KEYS:
+    if not isinstance(document, dict) or set(document) not in (
+        LAST_RUN_KEYS,
+        LAST_RUN_LEGACY_KEYS,
+    ):
         return None
     version = document["schema_version"]
     if isinstance(version, bool) or version != LAST_RUN_SCHEMA_VERSION:
@@ -332,6 +361,154 @@ def read_last_success(config_root: Path) -> datetime | None:
     if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
         return None
     return parsed.astimezone(timezone.utc)
+
+
+
+class LastRunInvalid(RuntimeError):
+    """``last-run.json`` bytes cannot be trusted. Closed fault: the code is
+    fixed and nothing from the file rides along."""
+
+    code = "last_run_invalid"
+
+    def __init__(self) -> None:
+        super().__init__(self.code)
+
+
+@dataclass(frozen=True)
+class LastRunRecord:
+    """One fully re-validated ``last-run.json`` (the notifier's view of it).
+
+    Timestamps are UTC datetimes. ``steps`` holds the validated step dicts;
+    ``standing_actions`` holds ``(code, order ID or None, first_seen or None,
+    escalated)``. ``invocation_id`` is ``None`` for an eleven-key legacy file
+    and for a run that was not started by systemd.
+    """
+
+    outcome: str
+    exit_code: int
+    started_at: datetime
+    finished_at: datetime
+    last_success: datetime | None
+    report_directory: str | None
+    steps: tuple[dict[str, object], ...]
+    failure_codes: tuple[str, ...]
+    failed_order_ids: tuple[str, ...]
+    standing_actions: tuple[tuple[str, str | None, datetime | None, bool], ...]
+    invocation_id: str | None
+
+
+def _parse_utc(value: object) -> datetime:
+    if not isinstance(value, str):
+        raise ValueError("timestamp must be a string")
+    parsed = datetime.fromisoformat(value)
+    if parsed.tzinfo is None or parsed.utcoffset() != timedelta(0):
+        raise ValueError("timestamp must be UTC")
+    return parsed.astimezone(timezone.utc)
+
+
+def parse_last_run(raw: bytes) -> LastRunRecord:
+    """Parse and fully re-validate the bytes of a ``last-run.json``.
+
+    One pass, no partial trust: the document must be bounded, pure ASCII,
+    UTF-8 JSON without duplicate keys or non-finite constants, an object whose
+    key set is ``LAST_RUN_KEYS`` or ``LAST_RUN_LEGACY_KEYS`` with an integer
+    ``schema_version`` of 1, and every value must survive being rebuilt through
+    :func:`build_last_run` into exactly the document it came from. Any fault
+    raises :class:`LastRunInvalid`, so a record is either entirely trusted or
+    not trusted at all (D-241: nothing is salvaged from a bad file).
+    """
+
+    try:
+        if not isinstance(raw, (bytes, bytearray)):
+            raise ValueError("raw record must be bytes")
+        if len(raw) > _MAX_READ_BYTES:
+            raise ValueError("last-run file is too large")
+        if not bytes(raw).isascii():
+            raise ValueError("last-run file is not pure ASCII")
+        document = json.loads(
+            bytes(raw).decode("utf-8"),
+            object_pairs_hook=_no_duplicate_json_keys,
+            parse_constant=_reject_constant,
+        )
+        if not isinstance(document, dict):
+            raise ValueError("last-run file is not an object")
+        keys = set(document)
+        if keys == LAST_RUN_KEYS:
+            legacy = False
+        elif keys == LAST_RUN_LEGACY_KEYS:
+            legacy = True
+        else:
+            raise ValueError("last-run file does not have the schema-version-1 keys")
+        version = document["schema_version"]
+        if (
+            isinstance(version, bool)
+            or not isinstance(version, int)
+            or version != LAST_RUN_SCHEMA_VERSION
+        ):
+            raise ValueError("unsupported schema version")
+        started_at = _parse_utc(document["started_at"])
+        finished_at = _parse_utc(document["finished_at"])
+        last_success = (
+            None
+            if document["last_success"] is None
+            else _parse_utc(document["last_success"])
+        )
+        entries = document["standing_actions"]
+        if not isinstance(entries, list):
+            raise ValueError("standing_actions must be a list")
+        standing_input: list[dict[str, object]] = []
+        for entry in entries:
+            if not isinstance(entry, dict) or set(entry) != STANDING_ACTION_KEYS:
+                raise ValueError("standing action does not have the schema-version-1 keys")
+            first_seen = entry["first_seen"]
+            standing_input.append(
+                {
+                    **entry,
+                    "first_seen": None if first_seen is None else _parse_utc(first_seen),
+                }
+            )
+        invocation_id = None if legacy else document["invocation_id"]
+        rebuilt = build_last_run(
+            outcome=document["outcome"],
+            exit_code=document["exit_code"],
+            started_at=started_at,
+            finished_at=finished_at,
+            last_success=last_success,
+            report_directory=document["report_directory"],
+            steps=document["steps"],
+            failure_codes=document["failure_codes"],
+            failed_order_ids=document["failed_order_ids"],
+            standing_actions=standing_input,
+            invocation_id=invocation_id,
+        )
+        expected = dict(document)
+        if legacy:
+            expected["invocation_id"] = None
+        if rebuilt != expected:
+            raise ValueError("last-run file is not in canonical form")
+        return LastRunRecord(
+            outcome=rebuilt["outcome"],  # type: ignore[arg-type]
+            exit_code=rebuilt["exit_code"],  # type: ignore[arg-type]
+            started_at=started_at,
+            finished_at=finished_at,
+            last_success=last_success,
+            report_directory=rebuilt["report_directory"],  # type: ignore[arg-type]
+            steps=tuple(rebuilt["steps"]),  # type: ignore[arg-type]
+            failure_codes=tuple(rebuilt["failure_codes"]),  # type: ignore[arg-type]
+            failed_order_ids=tuple(rebuilt["failed_order_ids"]),  # type: ignore[arg-type]
+            standing_actions=tuple(
+                (
+                    entry["code"],  # type: ignore[arg-type]
+                    entry["order_id"],  # type: ignore[arg-type]
+                    entry["first_seen"],  # type: ignore[arg-type]
+                    entry["escalated"],  # type: ignore[arg-type]
+                )
+                for entry in standing_input
+            ),
+            invocation_id=invocation_id,  # type: ignore[arg-type]
+        )
+    except (UnicodeError, ValueError, RecursionError, KeyError, TypeError):
+        raise LastRunInvalid() from None
 
 
 # ------------------------------------------------------------ standing.json

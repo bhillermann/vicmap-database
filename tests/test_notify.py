@@ -1,0 +1,593 @@
+"""Tests for the failure notifier: ``vicmap_acquire.notify`` and ``notify_failure``.
+
+No test reaches Microsoft Graph: ``notify_failure.main`` takes an
+``account_factory`` and these tests hand it a fake that records what a real
+O365 account would have been asked to do (the ``tests/test_graph.py`` style).
+Every config root is a temporary directory holding the repository's
+``vicmap.toml`` plus a ``[notify]`` table; every ``last-run.json`` is written
+through the real ``build_last_run`` and ``write_last_run``.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+import requests
+
+import notify_failure
+from vicmap_acquire import evidence, notify, scheduled_state
+from vicmap_acquire.config import load_config
+from vicmap_acquire.graph import GraphAuthenticationFailed
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+INVOCATION = "0123456789abcdef0123456789abcdef"
+OTHER_INVOCATION = "fedcba9876543210fedcba9876543210"
+STARTED = datetime(2026, 12, 4, 1, 2, 3, tzinfo=timezone.utc)
+FINISHED = datetime(2026, 12, 4, 1, 12, 3, tzinfo=timezone.utc)
+NOW = datetime(2026, 12, 4, 1, 12, 9, tzinfo=timezone.utc)
+STEP_NAMES = ("retention", "batch", "completion", "staging_prune")
+RECIPIENTS = ("operator@example.invalid", "second@example.invalid")
+CREDENTIALS = {
+    "O365_AUTH_ID": "placeholder-auth-id",
+    "O365_AUTH_SECRET": "placeholder-auth-secret",
+    "TENANT_ID": "placeholder-tenant",
+}
+MONITOR = {
+    "MONITOR_SERVICE_RESULT": "exit-code",
+    "MONITOR_EXIT_CODE": "exited",
+    "MONITOR_EXIT_STATUS": "1",
+    "MONITOR_INVOCATION_ID": INVOCATION,
+}
+
+
+def notify_table(
+    recipients=RECIPIENTS, label="work", renotify_days=3
+) -> str:
+    rendered = ", ".join(json.dumps(item) for item in recipients)
+    return (
+        "\n[notify]\n"
+        f"recipients = [{rendered}]\n"
+        f"label = {json.dumps(label)}\n"
+        f"renotify_days = {renotify_days}\n"
+    )
+
+
+def write_config(root: Path, table: str | None = None) -> Path:
+    text = (REPO_ROOT / "vicmap.toml").read_text(encoding="utf-8")
+    path = root / "vicmap.toml"
+    path.write_text(
+        text.rstrip("\n") + "\n" + (notify_table() if table is None else table),
+        encoding="utf-8",
+    )
+    return path
+
+
+def build_record(**overrides) -> dict:
+    fields = dict(
+        outcome="failed",
+        exit_code=1,
+        started_at=STARTED,
+        finished_at=FINISHED,
+        last_success=None,
+        report_directory="20261204T010203000000Z",
+        steps=[
+            {
+                "step": name,
+                "outcome": "not_run",
+                "codes": [],
+                "order_ids": [],
+                "report_directory": None,
+            }
+            for name in STEP_NAMES
+        ],
+        failure_codes=("held_for_review",),
+        failed_order_ids=("OK0VUZ",),
+        standing_actions=(),
+        invocation_id=INVOCATION,
+    )
+    fields.update(overrides)
+    return scheduled_state.build_last_run(**fields)
+
+
+class _FakeMessage:
+    def __init__(self, account, resource, send_result):
+        self.account = account
+        self.resource = resource
+        self.send_result = send_result
+        self.to = _FakeRecipients()
+        self.subject = None
+        self.body = None
+        self.body_type = None
+        self.send_calls = []
+
+    def send(self, save_to_sent_folder=True):
+        self.send_calls.append(save_to_sent_folder)
+        if isinstance(self.send_result, BaseException) and not isinstance(
+            self.send_result, RuntimeError
+        ):
+            raise self.send_result
+        return self.send_result
+
+
+class _FakeRecipients:
+    def __init__(self):
+        self.add_calls = []
+
+    def add(self, value):
+        self.add_calls.append(value)
+
+
+class _FakeAccount:
+    is_authenticated = False
+
+    def __init__(self, credentials, **kwargs):
+        self.credentials = credentials
+        self.kwargs = kwargs
+        self.authenticate_calls = []
+        self.messages = []
+        self.send_result = True
+
+    def authenticate(self, **kwargs):
+        self.authenticate_calls.append(kwargs)
+        self.is_authenticated = True
+        return True
+
+    def new_message(self, resource=None):
+        message = _FakeMessage(self, resource, self.send_result)
+        self.messages.append(message)
+        return message
+
+
+class _Factory:
+    """Records every account built and lets a test choose what ``send`` returns."""
+
+    def __init__(self, send_result=True):
+        self.send_result = send_result
+        self.accounts: list[_FakeAccount] = []
+
+    def __call__(self, credentials, **kwargs):
+        account = _FakeAccount(credentials, **kwargs)
+        account.send_result = self.send_result
+        self.accounts.append(account)
+        return account
+
+
+def run_main(config: Path, factory, *, environ=None, clock=None):
+    stdout = io.StringIO()
+    code = notify_failure.main(
+        ["--config", str(config)],
+        environ={**CREDENTIALS, **MONITOR} if environ is None else environ,
+        clock=(lambda: NOW) if clock is None else clock,
+        account_factory=factory,
+        stdout=stdout,
+    )
+    return code, stdout.getvalue()
+
+
+class NotifyTracerTest(unittest.TestCase):
+    """Task 1 tracer: a fresh failed record becomes exactly one Text email."""
+
+    def setUp(self) -> None:
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.root = Path(holder.name)
+        self.config = write_config(self.root)
+
+    def write_record(self, **overrides) -> None:
+        scheduled_state.write_last_run(self.root, build_record(**overrides))
+
+    def test_a_fresh_failed_record_sends_one_text_email_to_every_recipient(self):
+        self.write_record()
+        factory = _Factory()
+
+        code, stdout = run_main(self.config, factory)
+
+        self.assertEqual(0, code)
+        self.assertEqual(1, len(factory.accounts))
+        account = factory.accounts[0]
+        self.assertEqual(1, len(account.messages))
+        message = account.messages[0]
+        self.assertEqual([False], message.send_calls)
+        self.assertEqual("Text", message.body_type)
+        self.assertEqual([list(RECIPIENTS)], message.to.add_calls)
+        self.assertEqual(load_config(self.config).mailbox, message.resource)
+        self.assertEqual(
+            "[vicmap-database work] Scheduled run failed: held_for_review",
+            message.subject,
+        )
+        self.assertIn("systemd: exit-code, status 1\n", message.body)
+        self.assertIn("- order OK0VUZ\n", message.body)
+        self.assertIn("- held_for_review\n", message.body)
+        last = json.loads(stdout.splitlines()[-1])
+        self.assertEqual("notify_finished", last["event"])
+        self.assertEqual("sent", last["outcome"])
+        self.assertEqual("fresh", last["record_state"])
+        self.assertEqual("exit-code", last["systemd_result"])
+        self.assertEqual("not_applicable", last["failure_code"])
+        self.assertEqual(1, len(stdout.splitlines()))
+
+    def test_the_journal_line_carries_no_recipient_mailbox_label_or_url(self):
+        self.write_record()
+
+        _code, stdout = run_main(self.config, _Factory())
+
+        mailbox = load_config(self.config).mailbox
+        for secret in (*RECIPIENTS, mailbox, "work", "graph.microsoft.com", "@"):
+            with self.subTest(secret=secret):
+                self.assertNotIn(secret, stdout)
+
+    def test_the_factory_gets_the_credentials_retries_and_timeout(self):
+        self.write_record()
+        factory = _Factory()
+
+        run_main(self.config, factory)
+
+        account = factory.accounts[0]
+        self.assertEqual(
+            (CREDENTIALS["O365_AUTH_ID"], CREDENTIALS["O365_AUTH_SECRET"]),
+            account.credentials,
+        )
+        self.assertEqual("credentials", account.kwargs["auth_flow_type"])
+        self.assertEqual(CREDENTIALS["TENANT_ID"], account.kwargs["tenant_id"])
+        self.assertEqual(0, account.kwargs["request_retries"])
+        self.assertEqual(30, account.kwargs["timeout"])
+        self.assertEqual(
+            [{"requested_scopes": ["https://graph.microsoft.com/.default"]}],
+            account.authenticate_calls,
+        )
+
+    def test_a_send_that_returns_false_exits_1_with_notify_send_failed(self):
+        self.write_record()
+
+        code, stdout = run_main(self.config, _Factory(send_result=False))
+
+        self.assertEqual(1, code)
+        lines = stdout.splitlines()
+        self.assertEqual(1, len(lines))
+        last = json.loads(lines[-1])
+        self.assertEqual("failed", last["outcome"])
+        self.assertEqual("notify_send_failed", last["failure_code"])
+        self.assertEqual("fresh", last["record_state"])
+
+    def test_a_missing_notify_table_exits_1_with_notify_config_invalid(self):
+        config = write_config(self.root, table="")
+        factory = _Factory()
+
+        code, stdout = run_main(config, factory)
+
+        self.assertEqual(1, code)
+        self.assertEqual([], factory.accounts)
+        last = json.loads(stdout.splitlines()[-1])
+        self.assertEqual("failed", last["outcome"])
+        self.assertEqual("notify_config_invalid", last["failure_code"])
+        self.assertEqual("not_read", last["record_state"])
+        self.assertEqual("exit-code", last["systemd_result"])
+
+    def test_missing_credentials_count_as_a_failed_send(self):
+        self.write_record()
+        factory = _Factory()
+
+        code, stdout = run_main(
+            self.config, factory, environ={**MONITOR}
+        )
+
+        self.assertEqual(1, code)
+        self.assertEqual([], factory.accounts)
+        self.assertEqual(
+            "notify_send_failed", json.loads(stdout.splitlines()[-1])["failure_code"]
+        )
+
+    def test_a_factory_that_raises_counts_as_a_failed_send(self):
+        self.write_record()
+
+        def broken(*args, **kwargs):
+            raise OSError("boom with https://example.invalid/secret")
+
+        code, stdout = run_main(self.config, broken)
+
+        self.assertEqual(1, code)
+        self.assertNotIn("boom", stdout)
+        self.assertEqual(
+            "notify_send_failed", json.loads(stdout.splitlines()[-1])["failure_code"]
+        )
+
+    def test_a_stale_record_still_sends_a_did_not_finish_email(self):
+        self.write_record(invocation_id=OTHER_INVOCATION)
+        factory = _Factory()
+
+        code, stdout = run_main(self.config, factory)
+
+        self.assertEqual(0, code)
+        message = factory.accounts[0].messages[0]
+        self.assertIn("did not finish", message.body)
+        self.assertNotIn("held_for_review", message.body)
+        self.assertNotIn("OK0VUZ", message.body)
+        self.assertEqual("stale", json.loads(stdout.splitlines()[-1])["record_state"])
+
+    def test_absent_monitor_variables_send_a_result_unknown_email(self):
+        self.write_record()
+        factory = _Factory()
+
+        code, stdout = run_main(self.config, factory, environ={**CREDENTIALS})
+
+        self.assertEqual(0, code)
+        message = factory.accounts[0].messages[0]
+        self.assertEqual(
+            "[vicmap-database work] Scheduled run failed: result_unknown",
+            message.subject,
+        )
+        self.assertIn("systemd did not report a result", message.body)
+        last = json.loads(stdout.splitlines()[-1])
+        self.assertEqual("unknown_result", last["record_state"])
+        self.assertEqual("unknown", last["systemd_result"])
+
+
+class GraphMailerTest(unittest.TestCase):
+    def mailer(self, send_result=True, credentials=None):
+        factory = _Factory(send_result=send_result)
+        mailer = notify.GraphMailer(
+            CREDENTIALS if credentials is None else credentials,
+            "automations@example.invalid",
+            account_factory=factory,
+        )
+        return mailer, factory
+
+    def test_send_returning_true_gives_true(self):
+        mailer, factory = self.mailer(True)
+
+        self.assertIs(True, mailer.send(RECIPIENTS, "subject", "body"))
+
+        message = factory.accounts[0].messages[0]
+        self.assertEqual("automations@example.invalid", message.resource)
+        self.assertEqual([list(RECIPIENTS)], message.to.add_calls)
+        self.assertEqual("subject", message.subject)
+        self.assertEqual("body", message.body)
+        self.assertEqual("Text", message.body_type)
+        self.assertEqual([False], message.send_calls)
+
+    def test_anything_but_true_is_a_failed_send(self):
+        failures = {
+            "False": False,
+            "None": None,
+            "RuntimeError instance": RuntimeError("Not possible to send"),
+            "raised HTTPError": requests.HTTPError("503 Server Error"),
+            "raised OSError": OSError("network down"),
+            "truthy non-bool": 1,
+            "truthy string": "sent",
+        }
+        for name, result in failures.items():
+            with self.subTest(name):
+                mailer, _factory = self.mailer(result)
+                self.assertIs(False, mailer.send(RECIPIENTS, "subject", "body"))
+
+    def test_a_failed_authentication_is_a_failed_send(self):
+        mailer, factory = self.mailer(True)
+        factory.accounts[0].authenticate = lambda **kwargs: False
+
+        self.assertIs(False, mailer.send(RECIPIENTS, "subject", "body"))
+        self.assertEqual([], factory.accounts[0].messages)
+
+    def test_an_authenticated_account_is_not_authenticated_again(self):
+        mailer, factory = self.mailer(True)
+        factory.accounts[0].is_authenticated = True
+
+        self.assertIs(True, mailer.send(RECIPIENTS, "subject", "body"))
+        self.assertEqual([], factory.accounts[0].authenticate_calls)
+
+    def test_the_factory_gets_zero_retries_a_timeout_and_the_credentials_flow(self):
+        _mailer, factory = self.mailer()
+
+        kwargs = factory.accounts[0].kwargs
+        self.assertEqual(0, kwargs["request_retries"])
+        self.assertEqual(30, kwargs["timeout"])
+        self.assertEqual("credentials", kwargs["auth_flow_type"])
+
+    def test_a_blank_credential_raises_before_the_factory_is_called(self):
+        for name in CREDENTIALS:
+            for blank in ("", "   ", None):
+                with self.subTest(name=name, blank=blank):
+                    factory = _Factory()
+                    with self.assertRaises(GraphAuthenticationFailed):
+                        notify.GraphMailer(
+                            {**CREDENTIALS, name: blank},
+                            "automations@example.invalid",
+                            account_factory=factory,
+                        )
+                    self.assertEqual([], factory.accounts)
+
+    def test_a_blank_mailbox_or_non_mapping_credentials_raise(self):
+        factory = _Factory()
+        with self.assertRaises(GraphAuthenticationFailed):
+            notify.GraphMailer(CREDENTIALS, " ", account_factory=factory)
+        with self.assertRaises(GraphAuthenticationFailed):
+            notify.GraphMailer(("id", "secret"), "a@example.invalid", account_factory=factory)
+        self.assertEqual([], factory.accounts)
+
+    def test_a_factory_failure_is_an_authentication_failure_without_detail(self):
+        def broken(*args, **kwargs):
+            raise ValueError("secret detail https://example.invalid")
+
+        with self.assertRaises(GraphAuthenticationFailed) as caught:
+            notify.GraphMailer(CREDENTIALS, "a@example.invalid", account_factory=broken)
+        self.assertNotIn("secret detail", str(caught.exception))
+        self.assertIsNone(caught.exception.__cause__)
+
+    def test_provider_logging_is_muted_before_the_account_exists(self):
+        import logging
+
+        logging.getLogger("O365").setLevel(logging.DEBUG)
+        logging.getLogger("O365").propagate = True
+
+        self.mailer()
+
+        self.assertFalse(logging.getLogger("O365").propagate)
+        self.assertGreater(logging.getLogger("O365").level, logging.CRITICAL)
+
+    def test_graph_mailer_has_no_base_class(self):
+        self.assertEqual((object,), notify.GraphMailer.__bases__)
+
+
+class SenderIsMailboxTest(unittest.TestCase):
+    """Assumption-delta invariant: the notifier sends as the one [mailbox]
+    address CRED-02 scopes the registration to, never as a second key."""
+
+    def test_the_send_resource_is_the_loaded_mailbox_address(self):
+        with tempfile.TemporaryDirectory() as holder:
+            root = Path(holder)
+            config = write_config(root)
+            scheduled_state.write_last_run(root, build_record())
+            factory = _Factory()
+
+            code, _stdout = run_main(config, factory)
+
+            self.assertEqual(0, code)
+            self.assertEqual(
+                load_config(config).mailbox, factory.accounts[0].messages[0].resource
+            )
+
+    def test_the_notify_table_has_no_sender_key(self):
+        from vicmap_acquire import config as config_module
+
+        self.assertEqual(
+            frozenset({"recipients", "label", "renotify_days"}),
+            config_module._NOTIFY_KEYS,
+        )
+        self.assertEqual(
+            ("recipients", "label", "renotify_days", "mailbox"),
+            tuple(config_module.NotifyConfig.__dataclass_fields__),
+        )
+
+
+class NotifyVocabularyTest(unittest.TestCase):
+    def test_the_five_closed_sets_are_pinned(self):
+        self.assertEqual(frozenset({"sent", "suppressed", "failed"}), evidence._NOTIFY_OUTCOMES)
+        self.assertEqual(
+            frozenset(
+                {"notify_send_failed", "notify_config_invalid", "notify_state_write_failed"}
+            ),
+            evidence._NOTIFY_FAILURE_CODES,
+        )
+        self.assertEqual(
+            frozenset({"fresh", "stale", "unknown_result", "not_read"}),
+            evidence._NOTIFY_RECORD_STATES,
+        )
+        self.assertEqual(
+            frozenset(
+                {
+                    "success",
+                    "protocol",
+                    "timeout",
+                    "exit-code",
+                    "signal",
+                    "core-dump",
+                    "watchdog",
+                    "exec-condition",
+                    "oom-kill",
+                    "start-limit-hit",
+                    "resources",
+                    "skip-condition",
+                }
+            ),
+            evidence._NOTIFY_SYSTEMD_RESULTS,
+        )
+        self.assertEqual(
+            frozenset(
+                {
+                    "not_checked",
+                    "no_state",
+                    "state_unreadable",
+                    "fingerprint_changed",
+                    "healthy_run_since",
+                    "interval_elapsed",
+                    "repeat_within_interval",
+                }
+            ),
+            evidence._NOTIFY_DEDUP_REASONS,
+        )
+
+    def test_the_sets_are_disjoint_from_reason_codes_stages_and_scheduled_failures(self):
+        reserved = (
+            {reason.value for reason in evidence.ReasonCode}
+            | {stage.value for stage in evidence.Stage}
+            | evidence._SCHEDULED_FAILURE_CODES
+        )
+        for name in (
+            "_NOTIFY_OUTCOMES",
+            "_NOTIFY_FAILURE_CODES",
+            "_NOTIFY_RECORD_STATES",
+            "_NOTIFY_SYSTEMD_RESULTS",
+            "_NOTIFY_DEDUP_REASONS",
+        ):
+            with self.subTest(name):
+                self.assertEqual(frozenset(), getattr(evidence, name) & reserved)
+
+    def test_reason_codes_are_unchanged(self):
+        self.assertEqual(95, len(evidence.ReasonCode))
+
+    def test_notify_finished_holds_exactly_its_six_keys(self):
+        event = evidence.SuccessEvent.notify_finished(
+            outcome="sent",
+            record_state="fresh",
+            systemd_result="exit-code",
+            dedup="not_checked",
+            failure_code=None,
+        )
+
+        self.assertEqual(
+            {"event", "outcome", "record_state", "systemd_result", "dedup", "failure_code"},
+            set(event),
+        )
+        self.assertEqual("not_applicable", event["failure_code"])
+
+    def test_notify_finished_refuses_inconsistent_combinations(self):
+        good = dict(
+            outcome="sent",
+            record_state="fresh",
+            systemd_result="exit-code",
+            dedup="not_checked",
+            failure_code=None,
+        )
+        bad = {
+            "failed without a code": dict(good, outcome="failed"),
+            "failed with a state-write code": dict(
+                good, outcome="failed", failure_code="notify_state_write_failed"
+            ),
+            "suppressed with a code": dict(
+                good,
+                outcome="suppressed",
+                dedup="repeat_within_interval",
+                failure_code="notify_send_failed",
+            ),
+            "suppressed with the wrong dedup": dict(good, outcome="suppressed"),
+            "sent with a send failure": dict(good, failure_code="notify_send_failed"),
+            "unknown outcome": dict(good, outcome="maybe"),
+            "unknown record state": dict(good, record_state="old"),
+            "unknown systemd result": dict(good, systemd_result="Timeout"),
+            "unknown dedup": dict(good, dedup="whenever"),
+            "unknown failure code": dict(good, failure_code="oops"),
+        }
+        for name, fields in bad.items():
+            with self.subTest(name):
+                with self.assertRaises(ValueError):
+                    evidence.SuccessEvent.notify_finished(**fields)
+        for allowed in (
+            dict(good, failure_code="notify_state_write_failed"),
+            dict(good, systemd_result="unknown"),
+            dict(
+                good,
+                outcome="suppressed",
+                dedup="repeat_within_interval",
+            ),
+            dict(good, outcome="failed", failure_code="notify_config_invalid"),
+        ):
+            with self.subTest(allowed=allowed):
+                evidence.SuccessEvent.notify_finished(**allowed)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -840,6 +840,44 @@ _SCHEDULED_CLEAN_OUTCOMES = frozenset(
         "skipped_lock_held",
     }
 )
+# Phase 13 closed sets (D-236 to D-249, NOTIF-01): the failure notifier's
+# one journal line. They are separate from ReasonCode on purpose: the
+# ReasonCode count is pinned across the test suite, and the notifier's words
+# are its own, as _SCHEDULED_FAILURE_CODES are the scheduled run's.
+_NOTIFY_OUTCOMES = frozenset({"sent", "suppressed", "failed"})
+_NOTIFY_FAILURE_CODES = frozenset(
+    {"notify_send_failed", "notify_config_invalid", "notify_state_write_failed"}
+)
+_NOTIFY_RECORD_STATES = frozenset({"fresh", "stale", "unknown_result", "not_read"})
+# systemd.exec's service result table plus skip-condition (research Pitfall 3
+# and A4); "unknown" is added by notify_finished for an absent or invalid one.
+_NOTIFY_SYSTEMD_RESULTS = frozenset(
+    {
+        "success",
+        "protocol",
+        "timeout",
+        "exit-code",
+        "signal",
+        "core-dump",
+        "watchdog",
+        "exec-condition",
+        "oom-kill",
+        "start-limit-hit",
+        "resources",
+        "skip-condition",
+    }
+)
+_NOTIFY_DEDUP_REASONS = frozenset(
+    {
+        "not_checked",
+        "no_state",
+        "state_unreadable",
+        "fingerprint_changed",
+        "healthy_run_since",
+        "interval_elapsed",
+        "repeat_within_interval",
+    }
+)
 _RETENTION_MODES = frozenset({"list", "delete"})
 # 11-05 adds runs/ retention (D-214): the run and temp kinds, and the
 # D-216 disposition for an order's newest proof-only run directory.
@@ -2012,6 +2050,59 @@ class SuccessEvent(_SafeEvent):
                     if report_directory is None
                     else _require_report_directory(report_directory)
                 ),
+            }
+        )
+
+    @classmethod
+    def notify_finished(
+        cls,
+        *,
+        outcome: str,
+        record_state: str,
+        systemd_result: str,
+        dedup: str,
+        failure_code: str | None,
+    ) -> "SuccessEvent":
+        """D-249, NOTIF-01: the failure notifier's one closing line.
+
+        Every value is a closed code. There is no recipient, mailbox, label,
+        URL or message ID field at all, so none can leak into the journal. The
+        combinations that cannot happen are refused: a failed run of the
+        notifier names why it failed, a suppressed one never carries a failure
+        code, and a sent one may carry only the state-write failure.
+        """
+
+        outcome = _require_closed(outcome, _NOTIFY_OUTCOMES, "outcome")
+        record_state = _require_closed(
+            record_state, _NOTIFY_RECORD_STATES, "record state"
+        )
+        systemd_result = _require_closed(
+            systemd_result, _NOTIFY_SYSTEMD_RESULTS | {"unknown"}, "systemd result"
+        )
+        dedup = _require_closed(dedup, _NOTIFY_DEDUP_REASONS, "dedup reason")
+        if failure_code is not None:
+            failure_code = _require_closed(
+                failure_code, _NOTIFY_FAILURE_CODES, "failure code"
+            )
+        if outcome == "failed" and failure_code not in {
+            "notify_send_failed",
+            "notify_config_invalid",
+        }:
+            raise ValueError("a failed notification needs its failure code")
+        if outcome == "suppressed" and (
+            failure_code is not None or dedup != "repeat_within_interval"
+        ):
+            raise ValueError("a suppressed notification is a repeat within the interval")
+        if outcome == "sent" and failure_code not in {None, "notify_state_write_failed"}:
+            raise ValueError("a sent notification carries no send or config failure")
+        return cls(
+            {
+                "event": "notify_finished",
+                "outcome": outcome,
+                "record_state": record_state,
+                "systemd_result": systemd_result,
+                "dedup": dedup,
+                "failure_code": NOT_APPLICABLE if failure_code is None else failure_code,
             }
         )
 

@@ -1429,6 +1429,16 @@ def run_cycle(
     config_path = Path(config_path)
     config_root = config_path.parent.resolve()
     step_names = tuple(step.name for step in steps)
+    # D-240: systemd's INVOCATION_ID binds last-run.json to the invocation the
+    # failure notifier is told about (MONITOR_INVOCATION_ID). Anything that is
+    # not 32 lowercase hex is recorded as null, never as free text.
+    raw_invocation_id = environ.get("INVOCATION_ID")
+    invocation_id = (
+        raw_invocation_id
+        if isinstance(raw_invocation_id, str)
+        and scheduled_state.INVOCATION_ID_PATTERN.fullmatch(raw_invocation_id)
+        else None
+    )
 
     record = _CycleRecord()
     lock: runlock.RunLock | None = None
@@ -1486,6 +1496,7 @@ def run_cycle(
             step_names=step_names,
             record=record,
             write_state=write_state,
+            invocation_id=invocation_id,
         )
     finally:
         if lock is not None:
@@ -1516,6 +1527,7 @@ def _conclude(
     step_names: Sequence[str],
     record: _CycleRecord,
     write_state: bool,
+    invocation_id: str | None = None,
 ) -> int:
     """Write ``last-run.json`` and emit the one ``run_finished`` line.
 
@@ -1545,6 +1557,7 @@ def _conclude(
             failure_codes=current.failure_codes,
             failed_order_ids=current.failed_order_ids,
             standing_actions=[_standing_action(key, record) for key in current.standing],
+            invocation_id=invocation_id,
         )
         scheduled_state.write_last_run(config_root, payload)
 

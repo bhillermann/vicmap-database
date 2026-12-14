@@ -60,25 +60,36 @@ def _payload(**overrides) -> dict:
 
 
 class KeySetPinTest(unittest.TestCase):
-    def test_last_run_keys_are_the_schema_version_1_set(self):
+    LEGACY_KEYS = frozenset(
+        {
+            "schema_version",
+            "outcome",
+            "exit_code",
+            "started_at",
+            "finished_at",
+            "last_success",
+            "report_directory",
+            "steps",
+            "failure_codes",
+            "failed_order_ids",
+            "standing_actions",
+        }
+    )
+
+    def test_last_run_legacy_keys_are_the_eleven_phase_11_keys(self):
+        self.assertEqual(self.LEGACY_KEYS, scheduled_state.LAST_RUN_LEGACY_KEYS)
+        self.assertEqual(11, len(scheduled_state.LAST_RUN_LEGACY_KEYS))
+
+    def test_last_run_keys_are_the_legacy_keys_plus_invocation_id(self):
+        # D-240: additive under D-207, so the schema version stays 1.
         self.assertEqual(
-            frozenset(
-                {
-                    "schema_version",
-                    "outcome",
-                    "exit_code",
-                    "started_at",
-                    "finished_at",
-                    "last_success",
-                    "report_directory",
-                    "steps",
-                    "failure_codes",
-                    "failed_order_ids",
-                    "standing_actions",
-                }
-            ),
-            scheduled_state.LAST_RUN_KEYS,
+            self.LEGACY_KEYS | {"invocation_id"}, scheduled_state.LAST_RUN_KEYS
         )
+        self.assertEqual(12, len(scheduled_state.LAST_RUN_KEYS))
+        self.assertEqual(1, scheduled_state.LAST_RUN_SCHEMA_VERSION)
+
+    def test_the_invocation_id_pattern_is_32_lowercase_hex(self):
+        self.assertEqual("[0-9a-f]{32}", scheduled_state.INVOCATION_ID_PATTERN.pattern)
 
     def test_step_entry_keys_are_pinned(self):
         self.assertEqual(
@@ -278,6 +289,31 @@ class WriteLastRunTest(unittest.TestCase):
 
         self.assertEqual([], self.names())
 
+    def test_invocation_id_defaults_to_null_and_accepts_none(self):
+        self.assertIsNone(_payload()["invocation_id"])
+        self.assertIsNone(_payload(invocation_id=None)["invocation_id"])
+
+    def test_a_32_hex_invocation_id_is_written(self):
+        self.assertEqual(
+            "0123456789abcdef0123456789abcdef",
+            _payload(invocation_id="0123456789abcdef0123456789abcdef")["invocation_id"],
+        )
+
+    def test_a_malformed_invocation_id_is_refused(self):
+        for value in (
+            "0123456789abcdef0123456789abcde",  # 31 hex
+            "0123456789abcdef0123456789abcdef0",  # 33 hex
+            "0123456789ABCDEF0123456789ABCDEF",  # uppercase
+            "0123456789abcdef0123456789abcde\n",
+            "",
+            12345,
+            b"0123456789abcdef0123456789abcdef",
+            True,
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    _payload(invocation_id=value)
+
     def test_the_module_never_names_a_database_driver(self):
         text = Path(scheduled_state.__file__).read_text(encoding="utf-8")
         for token in ("psycopg", "sqlalchemy", "asyncpg", "pg8000"):
@@ -304,6 +340,29 @@ class ReadLastSuccessTest(unittest.TestCase):
 
         self.assertEqual(FINISHED, scheduled_state.read_last_success(self.root))
         self.assertEqual(timedelta(0), scheduled_state.read_last_success(self.root).utcoffset())
+
+    def test_a_legacy_eleven_key_file_still_returns_its_last_success(self):
+        document = _payload(last_success=FINISHED)
+        del document["invocation_id"]
+        self.assertEqual(scheduled_state.LAST_RUN_LEGACY_KEYS, set(document))
+        self.path.write_text(json.dumps(document), encoding="utf-8")
+
+        self.assertEqual(FINISHED, scheduled_state.read_last_success(self.root))
+
+    def test_a_twelve_key_file_returns_its_last_success(self):
+        write_last_run(
+            self.root,
+            _payload(last_success=FINISHED, invocation_id="a" * 32),
+        )
+
+        self.assertEqual(FINISHED, scheduled_state.read_last_success(self.root))
+
+    def test_write_last_run_still_requires_exactly_the_twelve_keys(self):
+        legacy = _payload()
+        del legacy["invocation_id"]
+        with self.assertRaises(ValueError):
+            write_last_run(self.root, legacy)
+        self.assertFalse(self.path.exists())
 
     def test_a_null_last_success_reads_as_none(self):
         write_last_run(self.root, _payload(last_success=None))
@@ -371,6 +430,149 @@ class ReadLastSuccessTest(unittest.TestCase):
         self._write_document(last_success="2026-12-04T01:12:03Z")
 
         self.assertEqual(FINISHED, scheduled_state.read_last_success(self.root))
+
+
+class ParseLastRunTest(unittest.TestCase):
+    """``parse_last_run`` is the notifier's strict reader: one pass, no
+    partial trust, every fault the same closed ``LastRunInvalid``."""
+
+    INVOCATION = "0123456789abcdef0123456789abcdef"
+
+    def setUp(self) -> None:
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.root = Path(holder.name)
+
+    def _bytes(self, **changes) -> bytes:
+        document = _payload(invocation_id=self.INVOCATION)
+        document.update(changes)
+        return json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
+
+    def test_a_written_file_round_trips(self):
+        payload = _payload(
+            outcome="failed",
+            exit_code=1,
+            failure_codes=("held_for_review",),
+            failed_order_ids=("OK0VUZ",),
+            last_success=FINISHED,
+            standing_actions=(
+                {
+                    "code": "awaiting_operator_zip",
+                    "order_id": "EXP001",
+                    "first_seen": STARTED,
+                    "escalated": True,
+                },
+            ),
+            invocation_id=self.INVOCATION,
+        )
+        write_last_run(self.root, payload)
+
+        record = scheduled_state.parse_last_run(
+            (self.root / LAST_RUN_FILE_NAME).read_bytes()
+        )
+
+        self.assertEqual("failed", record.outcome)
+        self.assertEqual(1, record.exit_code)
+        self.assertEqual(STARTED, record.started_at)
+        self.assertEqual(FINISHED, record.finished_at)
+        self.assertEqual(FINISHED, record.last_success)
+        self.assertEqual(("held_for_review",), record.failure_codes)
+        self.assertEqual(("OK0VUZ",), record.failed_order_ids)
+        self.assertEqual(
+            (("awaiting_operator_zip", "EXP001", STARTED, True),),
+            record.standing_actions,
+        )
+        self.assertEqual(self.INVOCATION, record.invocation_id)
+        self.assertEqual(STEP_NAMES, tuple(step["step"] for step in record.steps))
+
+    def test_a_null_invocation_id_and_last_success_round_trip(self):
+        record = scheduled_state.parse_last_run(self._bytes(
+            invocation_id=None, last_success=None, report_directory=None
+        ))
+
+        self.assertIsNone(record.invocation_id)
+        self.assertIsNone(record.last_success)
+        self.assertIsNone(record.report_directory)
+
+    def test_a_legacy_eleven_key_file_parses_with_no_invocation_id(self):
+        document = _payload()
+        del document["invocation_id"]
+
+        record = scheduled_state.parse_last_run(json.dumps(document).encode())
+
+        self.assertIsNone(record.invocation_id)
+        self.assertEqual(FINISHED, record.last_success)
+
+    def test_an_eleven_plus_one_unknown_key_document_is_refused(self):
+        document = _payload()
+        del document["invocation_id"]
+        document["extra"] = "x"
+
+        with self.assertRaises(scheduled_state.LastRunInvalid):
+            scheduled_state.parse_last_run(json.dumps(document).encode())
+
+    def test_every_untrustworthy_document_raises_the_one_closed_fault(self):
+        good = json.loads(self._bytes())
+        cases = {
+            "empty": b"",
+            "not json": b"not json",
+            "not an object": b"[1,2,3]",
+            "oversized": b" " * ((1 << 20) + 1),
+            "non-ascii": self._bytes().replace(b"completed", "complete\u00e9".encode()),
+            "duplicate key": b'{"schema_version":1,"schema_version":1}',
+            "nan constant": self._bytes().replace(b'"exit_code":0', b'"exit_code":NaN'),
+            "deeply nested": b"[" * 100000 + b"]" * 100000,
+            "schema 2": self._bytes(schema_version=2),
+            "bool schema": self._bytes(schema_version=True),
+            "unknown outcome": self._bytes(outcome="exploded"),
+            "exit code mismatch": self._bytes(exit_code=1),
+            "bool exit code": self._bytes(exit_code=False),
+            "naive timestamp": self._bytes(started_at="2026-12-04T01:02:03"),
+            "z timestamp": self._bytes(started_at="2026-12-04T01:02:03Z"),
+            "non-canonical offset": self._bytes(
+                started_at="2026-12-04T11:02:03.000000+10:00"
+            ),
+            "bad code": self._bytes(failure_codes=["not_a_code"]),
+            "unsorted codes": self._bytes(
+                failure_codes=["step_killed", "held_for_review"]
+            ),
+            "string codes": self._bytes(failure_codes="held_for_review"),
+            "unsafe order id": self._bytes(failed_order_ids=["../etc"]),
+            "bad hex id": self._bytes(invocation_id="ABC"),
+            "int invocation": self._bytes(invocation_id=7),
+            "bad report dir": self._bytes(report_directory="reports/x"),
+            "step with extra key": self._bytes(
+                steps=[dict(good["steps"][0], extra=1)] + good["steps"][1:]
+            ),
+            "one bad step code": self._bytes(
+                steps=[dict(good["steps"][0], codes=["nope"])] + good["steps"][1:]
+            ),
+            "duplicate steps": self._bytes(steps=[good["steps"][0]] * 4),
+            "standing not list": self._bytes(standing_actions={}),
+            "standing bad entry": self._bytes(standing_actions=[1]),
+            "bool escalated as int": self._bytes(
+                standing_actions=[
+                    {
+                        "code": "awaiting_operator_zip",
+                        "order_id": "EXP001",
+                        "first_seen": None,
+                        "escalated": 1,
+                    }
+                ]
+            ),
+        }
+        for name, raw in cases.items():
+            with self.subTest(name):
+                with self.assertRaises(scheduled_state.LastRunInvalid) as caught:
+                    scheduled_state.parse_last_run(raw)
+                self.assertEqual("last_run_invalid", caught.exception.code)
+                self.assertEqual("last_run_invalid", str(caught.exception))
+
+    def test_a_non_bytes_input_is_refused(self):
+        for value in (None, "text", 5):
+            with self.subTest(value=value):
+                with self.assertRaises(scheduled_state.LastRunInvalid):
+                    scheduled_state.parse_last_run(value)  # type: ignore[arg-type]
 
 
 class StandingStateTest(unittest.TestCase):

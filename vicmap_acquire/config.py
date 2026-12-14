@@ -54,7 +54,9 @@ _HOSTNAME = re.compile(
 )
 _INVENTORY_KEYS = {"expiry_margin_seconds", "link_retention_days", "report_dir"}
 # D-152: sections load_config tolerates but never reads; each has its own loader.
-_OPTIONAL_SECTIONS = frozenset({"inventory", "operator_zips", "batch", "scheduled"})
+_OPTIONAL_SECTIONS = frozenset(
+    {"inventory", "operator_zips", "batch", "scheduled", "notify"}
+)
 _OPERATOR_ZIP_KEYS = frozenset({"drop_dir"})
 # D-165: the batch's unpack check; 1..100 is a typo guard (OK0VUZ measured 4.18).
 _BATCH_REQUIRED_KEYS = frozenset({"free_space_multiple"})
@@ -84,6 +86,21 @@ _MIN_FREE_BYTES_BOUNDS = (1, 1024**5)
 # D-107: link_retention_days is bounded 1..90. The upper bound is a typo guard,
 # not a claim about the vendor's real retention (measured in Phase 9).
 _LINK_RETENTION_DAYS_BOUNDS = (1, 90)
+# D-236, D-247, NOTIF-02: the failure notifier's own settings. Every key is
+# required; the shipped vicmap.toml documents the table but leaves it
+# commented, so a host that never enables notifications sends nothing.
+_NOTIFY_KEYS = frozenset({"recipients", "label", "renotify_days"})
+# A plain address only: no display name, no space, no CR or LF, one @, a dotted
+# domain. Stricter than _strict_email because it ends up in a To: header.
+_NOTIFY_RECIPIENT = re.compile(
+    r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})+"
+)
+_NOTIFY_LABEL = re.compile(r"[a-z0-9-]{1,32}")
+_MAX_NOTIFY_RECIPIENTS = 10
+_MAX_NOTIFY_RECIPIENT_LENGTH = 254
+# D-247: 3 days is the shipped default (rendered by the module); 1..365 is a
+# typo guard.
+_RENOTIFY_DAYS_BOUNDS = (1, 365)
 _ALLOWED_OUTPUT_NAMES = frozenset({"artifacts"})
 _ALLOWED_REPORT_DIR_NAMES = frozenset({"reports"})
 _REASON_ALIASES = {
@@ -413,7 +430,8 @@ def load_config(path: Path) -> AcquisitionConfig:
     function: ``inventory``, read only by ``load_inventory_config`` (D-99),
     ``operator_zips``, read only by ``load_operator_zip_config`` (D-152), and
     ``batch``, read only by ``load_batch_config`` (D-165). A fourth,
-    ``scheduled``, is read only by ``load_scheduled_config`` (D-211).
+    ``scheduled``, is read only by ``load_scheduled_config`` (D-211), and a
+    fifth, ``notify``, only by ``load_notify_config`` (D-236).
     """
 
     try:
@@ -800,6 +818,83 @@ def load_scheduled_config(path: Path) -> ScheduledConfig:
             standing_escalation_days=_bounded_integer(
                 section["standing_escalation_days"], *_STANDING_ESCALATION_DAYS_BOUNDS
             ),
+        )
+    except AcquisitionFailure:
+        raise
+    except (
+        OSError,
+        UnicodeError,
+        tomllib.TOMLDecodeError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
+        raise AcquisitionFailure("config_invalid") from None
+
+
+@dataclass(frozen=True)
+class NotifyConfig:
+    """D-236, D-239, D-247: the failure notifier's settings.
+
+    ``mailbox`` is the ``[mailbox]`` address the notifier sends as; it is not a
+    ``[notify]`` key, so there is one sending mailbox and one place it is set
+    (CRED-02 scopes a single registration to it).
+    """
+
+    recipients: tuple[str, ...]
+    label: str
+    renotify_days: int
+    mailbox: str
+
+
+def _notify_recipients(value: object, mailbox: str) -> tuple[str, ...]:
+    if (
+        not isinstance(value, list)
+        or not value
+        or len(value) > _MAX_NOTIFY_RECIPIENTS
+    ):
+        raise AcquisitionFailure("config_invalid")
+    recipients = tuple(_strict_string(item) for item in value)
+    folded = [item.casefold() for item in recipients]
+    for item in recipients:
+        if (
+            len(item) > _MAX_NOTIFY_RECIPIENT_LENGTH
+            or _NOTIFY_RECIPIENT.fullmatch(item) is None
+        ):
+            raise AcquisitionFailure("config_invalid")
+    # Distinct, and never the sending mailbox itself: NOTIF-02, no mail loop.
+    if len(set(folded)) != len(folded) or mailbox.casefold() in folded:
+        raise AcquisitionFailure("config_invalid")
+    return recipients
+
+
+def load_notify_config(path: Path) -> NotifyConfig:
+    """Load the ``[notify]`` section ``notify_failure.py`` reads (D-236).
+
+    Calls ``load_config`` first so the shared contract still applies and the
+    sending ``[mailbox]`` address is known. The section is required here and
+    its key set must equal ``recipients``, ``label`` and ``renotify_days``
+    exactly. Recipients are one to ten distinct plain addresses, none of them
+    the mailbox (any case); the label is ``[a-z0-9-]{1,32}``; ``renotify_days``
+    is 1..365. Every fault is ``config_invalid``.
+    """
+
+    mailbox = load_config(path).mailbox
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        section = raw["notify"]
+        if not isinstance(section, dict) or set(section) != _NOTIFY_KEYS:
+            raise AcquisitionFailure("config_invalid")
+        label = _strict_string(section["label"])
+        if _NOTIFY_LABEL.fullmatch(label) is None:
+            raise AcquisitionFailure("config_invalid")
+        return NotifyConfig(
+            recipients=_notify_recipients(section["recipients"], mailbox),
+            label=label,
+            renotify_days=_bounded_integer(
+                section["renotify_days"], *_RENOTIFY_DAYS_BOUNDS
+            ),
+            mailbox=mailbox,
         )
     except AcquisitionFailure:
         raise
