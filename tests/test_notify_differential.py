@@ -1762,6 +1762,467 @@ class ComposeMutantTest(unittest.TestCase):
         self.assertEqual([], survivors, "a weakened compose passed the oracle")
 
 
+# ---------------------------------------------------------------------------
+# De-duplication (NOTIF-03, D-246..D-249): an oracle over integers only.
+# ---------------------------------------------------------------------------
+
+STATE_KINDS = ("absent", "unreadable", "unreadable_with_state", "present", "future_us", "future_day")
+FINGERPRINT_A = "a" * 64
+FINGERPRINT_B = "b" * 64
+DEDUP_REASONS = frozenset(
+    {
+        "no_state",
+        "state_unreadable",
+        "fingerprint_changed",
+        "healthy_run_since",
+        "interval_elapsed",
+        "repeat_within_interval",
+    }
+)
+
+
+@dataclass(frozen=True)
+class DedupCase:
+    kind: str
+    sent_us: int
+    same_fingerprint: bool
+    last_success_us: int | None
+    now_us: int
+    days: int
+
+
+def _oracle_decide(kind, sent_us, same_fingerprint, last_success_us, now_us, days):
+    """D-247..D-249 in the order the decisions state them, over integers.
+
+    A state that cannot be read, or one dated in the future, is never trusted
+    (the email is sent); only a confirmed earlier send of the same failure
+    suppresses, and only until the interval has fully elapsed or a later
+    healthy run is on record.
+    """
+    if kind in ("unreadable", "unreadable_with_state"):
+        return True, "state_unreadable"
+    if kind == "absent":
+        return True, "no_state"
+    if sent_us > now_us:
+        return True, "state_unreadable"
+    if not same_fingerprint:
+        return True, "fingerprint_changed"
+    if last_success_us is not None and last_success_us > sent_us:
+        return True, "healthy_run_since"
+    if now_us - sent_us >= days * MICROS_PER_DAY:
+        return True, "interval_elapsed"
+    return False, "repeat_within_interval"
+
+
+def _dedup_table():
+    now = BASE_US + 123_456_789
+    cases = []
+    for days in (1, 3, 365):
+        interval = days * MICROS_PER_DAY
+        for kind in STATE_KINDS:
+            for elapsed in (0, 1, interval - 1, interval, interval + 1, interval + MICROS_PER_DAY):
+                if kind == "future_us":
+                    sent = now + 1
+                elif kind == "future_day":
+                    sent = now + MICROS_PER_DAY
+                else:
+                    sent = now - elapsed
+                for delta in (None, -1, 0, 1):
+                    last = None if delta is None else sent + delta
+                    for same in (True, False):
+                        cases.append(DedupCase(kind, sent, same, last, now, days))
+    return cases
+
+
+def _dedup_fuzz(count=5000, seed=SEED + 1):
+    rng = random.Random(seed)
+    cases = []
+    for _ in range(count):
+        kind = rng.choice(STATE_KINDS)
+        days = rng.choice([1, 2, 3, 7, 30, 365])
+        interval = days * MICROS_PER_DAY
+        now = BASE_US + rng.randrange(0, 400 * MICROS_PER_DAY)
+        elapsed = rng.choice(
+            [interval + rng.randrange(-3, 4), rng.randrange(0, 2 * interval), rng.randrange(0, 5)]
+        )
+        if kind in ("future_us", "future_day"):
+            sent = now + rng.randrange(1, 3 * MICROS_PER_DAY)
+        else:
+            sent = now - elapsed
+        delta = rng.choice([None, rng.randrange(-3, 4), rng.randrange(-interval, interval)])
+        last = None if delta is None else sent + delta
+        cases.append(DedupCase(kind, sent, rng.random() < 0.5, last, now, days))
+    return cases
+
+
+def _call_decide(decide_fn, case):
+    state = None
+    if case.kind not in ("absent", "unreadable"):
+        stored = FINGERPRINT_A if case.same_fingerprint else FINGERPRINT_B
+        state = NotifyState(fingerprint=stored, sent_at=_to_dt(case.sent_us))
+    return decide_fn(
+        fingerprint=FINGERPRINT_A,
+        last_success=None if case.last_success_us is None else _to_dt(case.last_success_us),
+        state=state,
+        state_unreadable=case.kind in ("unreadable", "unreadable_with_state"),
+        now=_to_dt(case.now_us),
+        renotify_days=case.days,
+    )
+
+
+def _dedup_disagreement(decide_fn, case):
+    expected = _oracle_decide(
+        case.kind, case.sent_us, case.same_fingerprint, case.last_success_us, case.now_us, case.days
+    )
+    return _call_decide(decide_fn, case) != expected
+
+
+def _dedup_first_kill(decide_fn, cases):
+    for position, case in enumerate(cases):
+        if _dedup_disagreement(decide_fn, case):
+            return position
+    return None
+
+
+def _wrapped(decide_fn, change):
+    def mutated(**kwargs):
+        return change(decide_fn, kwargs, decide_fn(**kwargs))
+
+    return mutated
+
+
+def _dedup_interval_greater_than(decide_fn, kwargs, outcome):
+    state = kwargs["state"]
+    if (
+        outcome[1] == "interval_elapsed"
+        and kwargs["now"] - state.sent_at == timedelta(days=kwargs["renotify_days"])
+    ):
+        return False, "repeat_within_interval"
+    return outcome
+
+
+def _dedup_healthy_run_at_or_after(decide_fn, kwargs, outcome):
+    state = kwargs["state"]
+    if (
+        outcome == (False, "repeat_within_interval")
+        and kwargs["last_success"] is not None
+        and kwargs["last_success"] == state.sent_at
+    ):
+        return True, "healthy_run_since"
+    return outcome
+
+
+def _dedup_unreadable_suppresses(decide_fn, kwargs, outcome):
+    if kwargs["state_unreadable"]:
+        return False, "repeat_within_interval"
+    return outcome
+
+
+def _dedup_future_sent_at_trusted(decide_fn, kwargs, outcome):
+    state = kwargs["state"]
+    if not kwargs["state_unreadable"] and state is not None and state.sent_at > kwargs["now"]:
+        return decide_fn(**{**kwargs, "now": state.sent_at})
+    return outcome
+
+
+def _dedup_fingerprint_change_ignored(decide_fn, kwargs, outcome):
+    if outcome[1] == "fingerprint_changed":
+        return decide_fn(**{**kwargs, "fingerprint": kwargs["state"].fingerprint})
+    return outcome
+
+
+DEDUP_MUTANTS = (
+    ("M9 interval compared with > instead of >=", _dedup_interval_greater_than),
+    ("M10 healthy-run reset with >= instead of >", _dedup_healthy_run_at_or_after),
+    ("M11 unreadable state suppresses", _dedup_unreadable_suppresses),
+    ("M12 future sent_at trusted", _dedup_future_sent_at_trusted),
+    ("M13 fingerprint change ignored", _dedup_fingerprint_change_ignored),
+)
+
+
+class DedupOracleTest(unittest.TestCase):
+    """NOTIF-03: decide_send agrees with an integer-microsecond oracle."""
+
+    def test_the_enumerated_boundary_table_agrees(self):
+        cases = _dedup_table()
+        wrong = [case for case in cases if _dedup_disagreement(decide_send, case)]
+        print(f"[notify-oracle] de-dup table: {len(cases)} cases, {len(wrong)} disagreements")
+        self.assertEqual([], wrong[:3])
+
+    def test_seeded_fuzz_agrees(self):
+        cases = _dedup_fuzz()
+        wrong = [case for case in cases if _dedup_disagreement(decide_send, case)]
+        print(f"[notify-oracle] de-dup fuzz: {len(cases)} cases, {len(wrong)} disagreements")
+        self.assertEqual([], wrong[:3])
+
+    def test_the_table_reaches_every_reason_and_every_boundary(self):
+        cases = _dedup_table()
+        reasons = {
+            _oracle_decide(c.kind, c.sent_us, c.same_fingerprint, c.last_success_us, c.now_us, c.days)[1]
+            for c in cases
+        }
+        self.assertEqual(DEDUP_REASONS, reasons)
+        for days in (1, 3, 365):
+            interval = days * MICROS_PER_DAY
+            for elapsed in (interval - 1, interval, interval + 1):
+                self.assertTrue(
+                    any(
+                        c.kind == "present" and c.days == days and c.now_us - c.sent_us == elapsed
+                        for c in cases
+                    )
+                )
+
+    def test_a_state_fault_always_sends(self):
+        for case in _dedup_table() + _dedup_fuzz(500, SEED + 2):
+            if case.kind in ("unreadable", "unreadable_with_state"):
+                with self.subTest(case=case):
+                    self.assertEqual((True, "state_unreadable"), _call_decide(decide_send, case))
+
+    def test_the_boundaries_by_hand(self):
+        now = BASE_US
+        interval = 3 * MICROS_PER_DAY
+
+        def run(elapsed, last_delta=None):
+            sent = now - elapsed
+            last = None if last_delta is None else sent + last_delta
+            return _call_decide(
+                decide_send, DedupCase("present", sent, True, last, now, 3)
+            )
+
+        self.assertEqual((False, "repeat_within_interval"), run(interval - 1))
+        self.assertEqual((True, "interval_elapsed"), run(interval))
+        self.assertEqual((True, "interval_elapsed"), run(interval + 1))
+        self.assertEqual((False, "repeat_within_interval"), run(5, 0))
+        self.assertEqual((True, "healthy_run_since"), run(5, 1))
+
+
+def _fresh_fingerprint(doc, environ=None):
+    environ = environ or {
+        "MONITOR_SERVICE_RESULT": "exit-code",
+        "MONITOR_EXIT_CODE": "exited",
+        "MONITOR_EXIT_STATUS": "1",
+        "MONITOR_INVOCATION_ID": doc.invocation_id,
+    }
+    config = NotifyConfig(("ops@example.invalid",), "work", 3, "box@example.invalid")
+    result = compose(_doc_bytes(doc), environ, config, _to_dt(doc.started_us + MICROS_PER_DAY))
+    return result.record_state, result.fingerprint
+
+
+def _copy_doc(doc, **changes):
+    values = dict(
+        outcome=doc.outcome,
+        started_us=doc.started_us,
+        finished_us=doc.finished_us,
+        last_success_us=doc.last_success_us,
+        report_us=doc.report_us,
+        steps=[dict(step) for step in doc.steps],
+        failure_codes=list(doc.failure_codes),
+        failed_orders=list(doc.failed_orders),
+        standing=list(doc.standing),
+        invocation_id=doc.invocation_id,
+    )
+    values.update(changes)
+    return Doc(**values)
+
+
+def _shifted(doc, delta):
+    steps = []
+    for step in doc.steps:
+        step = dict(step)
+        if step["report_directory"] is not None:
+            # Rebuilt from the same instant plus delta, never from the notifier.
+            step["report_directory"] = _oracle_dirname(doc.started_us + delta)
+        steps.append(step)
+    return _copy_doc(
+        doc,
+        started_us=doc.started_us + delta,
+        finished_us=doc.finished_us + delta,
+        last_success_us=None if doc.last_success_us is None else doc.last_success_us + delta,
+        report_us=None if doc.report_us is None else doc.report_us + delta,
+        steps=steps,
+        standing=[
+            Standing(a.code, a.order_id, None if a.first_seen_us is None else a.first_seen_us + delta, a.escalated)
+            for a in doc.standing
+        ],
+    )
+
+
+class FingerprintOracleTest(unittest.TestCase):
+    """D-246 through compose: what moves the fingerprint and what must not."""
+
+    def _docs(self, count=300):
+        rng = random.Random(SEED + 3)
+        docs = []
+        while len(docs) < count:
+            doc = _gen_doc(rng, BASE_US + rng.randrange(0, 100 * MICROS_PER_DAY))
+            state, _ = _fresh_fingerprint(doc)
+            assert state == "fresh"
+            docs.append(doc)
+        return docs
+
+    def test_reordering_and_union_duplicates_do_not_move_it(self):
+        moved = 0
+        checked = 0
+        for doc in self._docs():
+            _, base = _fresh_fingerprint(doc)
+            _, reordered = _fresh_fingerprint(_copy_doc(doc, standing=list(reversed(doc.standing))))
+            if reordered != base:
+                moved += 1
+            escalated = [a for a in doc.standing if a.escalated and a.code == "awaiting_operator_zip"]
+            if escalated and doc.failed_orders:
+                # A second escalated action whose code and order ID are already
+                # in the union adds nothing to it.
+                twin = Standing("awaiting_operator_zip", doc.failed_orders[0], None, True)
+                if all((a.code, a.order_id) != (twin.code, twin.order_id) for a in doc.standing):
+                    checked += 1
+                    _, duplicated = _fresh_fingerprint(_copy_doc(doc, standing=doc.standing + [twin]))
+                    if duplicated != base:
+                        moved += 1
+        print(f"[notify-oracle] fingerprint union: {checked} duplicated-union rows, {moved} disagreements")
+        self.assertGreater(checked, 5)
+        self.assertEqual(0, moved)
+
+    def test_unescalated_standing_and_timestamps_never_move_it(self):
+        moved = 0
+        for index, doc in enumerate(self._docs()):
+            _, base = _fresh_fingerprint(doc)
+            extra = Standing("awaiting_operator_zip", f"Q{index:05d}", None, False)
+            mail = Standing("unclassified_mail", None, None, False)
+            variants = [
+                _copy_doc(doc, standing=doc.standing + [extra]),
+                _copy_doc(doc, standing=[a for a in doc.standing if a.escalated] + [mail]),
+                _shifted(doc, 7 * MICROS_PER_DAY + 12_345),
+                _shifted(doc, -MICROS_PER_DAY),
+            ]
+            for variant in variants:
+                state, other = _fresh_fingerprint(variant)
+                if state != "fresh" or other != base:
+                    moved += 1
+        print(f"[notify-oracle] fingerprint invariance: {len(self._docs()) * 4} variants, {moved} disagreements")
+        self.assertEqual(0, moved)
+
+    def test_the_exit_status_is_not_part_of_the_result_class(self):
+        for doc in self._docs(60):
+            _, base = _fresh_fingerprint(doc)
+            for status in ("2", "255"):
+                environ = {
+                    "MONITOR_SERVICE_RESULT": "exit-code",
+                    "MONITOR_EXIT_CODE": "exited",
+                    "MONITOR_EXIT_STATUS": status,
+                    "MONITOR_INVOCATION_ID": doc.invocation_id,
+                }
+                self.assertEqual(base, _fresh_fingerprint(doc, environ)[1])
+
+    def test_changing_a_code_an_order_the_escalation_or_the_result_moves_it(self):
+        moved_wrongly = 0
+        rows = 0
+        for index, doc in enumerate(self._docs()):
+            _, base = _fresh_fingerprint(doc)
+            new_code = next(c for c in FALLBACK_CODES if c not in doc.failure_codes)
+            added_code = _copy_doc(doc, failure_codes=sorted(doc.failure_codes + [new_code]))
+            added_order = _copy_doc(
+                doc, failed_orders=sorted(set(doc.failed_orders) | {f"R{index:05d}"})
+            )
+            replaced = list(doc.failure_codes)
+            if replaced:
+                replaced[0] = new_code
+            swapped_code = _copy_doc(doc, failure_codes=sorted(set(replaced)))
+            variants = [added_code, added_order]
+            if doc.failure_codes:
+                variants.append(swapped_code)
+            for variant in variants:
+                rows += 1
+                if _fresh_fingerprint(variant)[1] == base:
+                    moved_wrongly += 1
+            environ = {
+                "MONITOR_SERVICE_RESULT": "timeout",
+                "MONITOR_EXIT_CODE": "exited",
+                "MONITOR_EXIT_STATUS": "1",
+                "MONITOR_INVOCATION_ID": doc.invocation_id,
+            }
+            rows += 1
+            if _fresh_fingerprint(doc, environ)[1] == base:
+                moved_wrongly += 1
+        print(f"[notify-oracle] fingerprint sensitivity: {rows} rows, {moved_wrongly} disagreements")
+        self.assertEqual(0, moved_wrongly)
+
+    def test_flipping_the_escalation_flag_of_a_new_action_moves_it(self):
+        doc = Doc(
+            outcome="failed",
+            started_us=BASE_US,
+            finished_us=BASE_US + MICROS_PER_SECOND,
+            last_success_us=None,
+            report_us=None,
+            steps=[],
+            failure_codes=["held_for_review"],
+            failed_orders=[],
+            standing=[Standing("awaiting_operator_zip", "Z9Z9Z9", None, False)],
+            invocation_id="0123456789abcdef0123456789abcdef",
+        )
+        calm = _fresh_fingerprint(doc)[1]
+        loud = _fresh_fingerprint(
+            _copy_doc(doc, standing=[Standing("awaiting_operator_zip", "Z9Z9Z9", None, True)])
+        )[1]
+        self.assertNotEqual(calm, loud)
+
+    def test_stale_documents_with_one_result_share_a_fingerprint(self):
+        rng = random.Random(SEED + 4)
+        config = NotifyConfig(("ops@example.invalid",), "work", 3, "box@example.invalid")
+        now = _to_dt(BASE_US + MICROS_PER_DAY)
+        seen = {}
+        for _ in range(80):
+            doc = _gen_doc(rng, BASE_US)
+            for result_name in ("timeout", "oom-kill"):
+                environ = {
+                    "MONITOR_SERVICE_RESULT": result_name,
+                    "MONITOR_INVOCATION_ID": "f" * 32,
+                }
+                for raw in (
+                    _doc_bytes(doc),
+                    _doc_bytes(doc, with_invocation=False),
+                    b"",
+                    None,
+                    b'{"x": 1}',
+                ):
+                    result = compose(raw, environ, config, now)
+                    self.assertEqual("stale", result.record_state)
+                    seen.setdefault(result_name, set()).add(result.fingerprint)
+        self.assertEqual({"timeout", "oom-kill"}, set(seen))
+        for result_name, prints in seen.items():
+            self.assertEqual(1, len(prints), result_name)
+        self.assertNotEqual(seen["timeout"], seen["oom-kill"])
+        unknown = compose(None, {}, config, now)
+        self.assertEqual("unknown_result", unknown.record_state)
+        self.assertNotIn(unknown.fingerprint, seen["timeout"] | seen["oom-kill"])
+
+
+class DedupMutantTest(unittest.TestCase):
+    """Each weakened decide_send must disagree with the oracle at least once."""
+
+    def test_the_unweakened_decide_send_is_not_flagged(self):
+        self.assertIsNone(_dedup_first_kill(decide_send, _dedup_table() + _dedup_fuzz()))
+
+    def test_every_de_dup_mutant_is_killed(self):
+        table = _dedup_table()
+        cases = table + _dedup_fuzz()
+        survivors = []
+        for name, change in DEDUP_MUTANTS:
+            position = _dedup_first_kill(_wrapped(decide_send, change), cases)
+            if position is None:
+                survivors.append(name)
+                print(f"[notify-oracle] mutant {name}: SURVIVED")
+            else:
+                where = "table" if position < len(table) else "fuzz"
+                print(f"[notify-oracle] mutant {name}: killed at case {position} ({where})")
+        self.assertEqual([], survivors, "a weakened decide_send passed the oracle")
+
+    def test_every_mutant_is_also_killed_by_the_table_alone(self):
+        table = _dedup_table()
+        for name, change in DEDUP_MUTANTS:
+            with self.subTest(mutant=name):
+                self.assertIsNotNone(_dedup_first_kill(_wrapped(decide_send, change), table))
+
+
 class ImportIndependenceTest(unittest.TestCase):
     ALLOWED_IMPORTS = {
         "vicmap_acquire.notify": {"compose", "decide_send", "NotifyState"},
