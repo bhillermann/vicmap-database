@@ -1141,7 +1141,7 @@ in
       set -u
       fail() { echo "calendar: $1" >&2; exit 1; }
       grep -q "Normalized form: \*-\*-\* 02:00:00" "$DEFAULT_CHECK" || fail "default check output lacks the normalized form"
-      grep -q "Mon..Fri" "$CUSTOM_CHECK" || grep -q "Mon" "$CUSTOM_CHECK" || fail "custom check output lacks the weekdays"
+      grep -q "Normalized form: Mon\.\.Fri \*-\*-\* 03:30:00$" "$CUSTOM_CHECK" || fail "custom check output lacks the weekdays"
       # WR-02: randomizedDelaySec goes through the same timespan parser.
       grep -q "30min" "$DELAY_CHECK" || fail "delay check output lacks the custom randomizedDelaySec"
       if systemd-analyze timespan abc >/dev/null 2>&1; then fail "timespan 'abc' exited zero"; fi
