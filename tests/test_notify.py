@@ -10,12 +10,13 @@ through the real ``build_last_run`` and ``write_last_run``.
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import json
 import re
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -1354,6 +1355,698 @@ class HintTableTest(unittest.TestCase):
             ['- Journal: journalctl -u vicmap-database --since "2026-12-03 01:12:09 UTC"'],
             pointers,
         )
+
+
+# ------------------------------------------- Plan 13-02 task 2: de-duplication
+
+FP_A = "a" * 64
+FP_B = "b" * 64
+SENT = datetime(2026, 12, 1, 0, 0, 0, tzinfo=timezone.utc)
+DAY = timedelta(days=1)
+MICRO = timedelta(microseconds=1)
+
+
+def _decide(**overrides):
+    fields = dict(
+        fingerprint=FP_A,
+        last_success=None,
+        state=notify.NotifyState(FP_A, SENT),
+        state_unreadable=False,
+        now=SENT + timedelta(hours=1),
+        renotify_days=3,
+    )
+    fields.update(overrides)
+    return notify.decide_send(**fields)
+
+
+class DedupDecisionTest(unittest.TestCase):
+    """D-246 to D-249: the decision is a pure function of its inputs, applied
+    in a fixed order, at full precision."""
+
+    def test_the_rows_of_the_decision_table(self):
+        rows = [
+            ("unreadable state", dict(state=None, state_unreadable=True),
+             (True, "state_unreadable")),
+            ("unreadable beats a matching state", dict(state_unreadable=True),
+             (True, "state_unreadable")),
+            ("no state", dict(state=None), (True, "no_state")),
+            ("sent_at one microsecond in the future",
+             dict(now=SENT - MICRO), (True, "state_unreadable")),
+            ("a future sent_at beats a changed fingerprint",
+             dict(now=SENT - DAY, fingerprint=FP_B), (True, "state_unreadable")),
+            ("sent_at equal to now is not the future",
+             dict(now=SENT), (False, "repeat_within_interval")),
+            ("different fingerprint", dict(fingerprint=FP_B),
+             (True, "fingerprint_changed")),
+            ("a changed fingerprint beats a healthy run",
+             dict(fingerprint=FP_B, last_success=SENT + DAY),
+             (True, "fingerprint_changed")),
+            ("a changed fingerprint beats an elapsed interval",
+             dict(fingerprint=FP_B, now=SENT + 4 * DAY),
+             (True, "fingerprint_changed")),
+            ("last_success one microsecond after sent_at",
+             dict(last_success=SENT + MICRO), (True, "healthy_run_since")),
+            ("last_success equal to sent_at does not reset",
+             dict(last_success=SENT), (False, "repeat_within_interval")),
+            ("last_success before sent_at does not reset",
+             dict(last_success=SENT - DAY), (False, "repeat_within_interval")),
+            ("a healthy run beats an elapsed interval",
+             dict(last_success=SENT + DAY, now=SENT + 5 * DAY),
+             (True, "healthy_run_since")),
+            ("elapsed exactly the interval sends",
+             dict(now=SENT + 3 * DAY), (True, "interval_elapsed")),
+            ("elapsed one microsecond less suppresses",
+             dict(now=SENT + 3 * DAY - MICRO), (False, "repeat_within_interval")),
+            ("elapsed one microsecond more sends",
+             dict(now=SENT + 3 * DAY + MICRO), (True, "interval_elapsed")),
+            ("a one day interval", dict(renotify_days=1, now=SENT + DAY),
+             (True, "interval_elapsed")),
+            ("a one day interval, just under",
+             dict(renotify_days=1, now=SENT + DAY - MICRO),
+             (False, "repeat_within_interval")),
+            ("a 365 day interval, just under",
+             dict(renotify_days=365, now=SENT + 365 * DAY - MICRO),
+             (False, "repeat_within_interval")),
+            ("a 365 day interval", dict(renotify_days=365, now=SENT + 365 * DAY),
+             (True, "interval_elapsed")),
+        ]
+        for name, overrides, expected in rows:
+            with self.subTest(name):
+                self.assertEqual(expected, _decide(**overrides))
+
+    def test_every_reason_is_in_the_closed_dedup_set(self):
+        for overrides in (
+            dict(state_unreadable=True),
+            dict(state=None),
+            dict(fingerprint=FP_B),
+            dict(last_success=SENT + DAY),
+            dict(now=SENT + 3 * DAY),
+            dict(),
+        ):
+            with self.subTest(overrides=overrides):
+                self.assertIn(_decide(**overrides)[1], evidence._NOTIFY_DEDUP_REASONS)
+
+
+class NotifyStateFileTest(unittest.TestCase):
+    """The notify-state.json reader and writer (D-249, T-13-11)."""
+
+    def setUp(self) -> None:
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.root = Path(holder.name)
+
+    def test_the_pinned_names_and_mode(self):
+        self.assertEqual("notify-state.json", notify.NOTIFY_STATE_FILE_NAME)
+        self.assertEqual(1, notify.NOTIFY_STATE_SCHEMA_VERSION)
+        self.assertEqual(0o640, notify.NOTIFY_STATE_MODE)
+        self.assertEqual(
+            {"schema_version", "fingerprint", "sent_at"}, notify.NOTIFY_STATE_KEYS
+        )
+
+    def test_an_absent_file_reads_as_none(self):
+        self.assertIsNone(notify.read_notify_state(self.root))
+
+    def test_a_written_state_round_trips_in_canonical_form_at_0640(self):
+        state = notify.NotifyState(FP_A, datetime(2026, 12, 4, 1, 12, 9, 5, tzinfo=timezone.utc))
+
+        notify.write_notify_state(self.root, state)
+
+        path = self.root / "notify-state.json"
+        self.assertEqual(
+            '{"fingerprint":"%s","schema_version":1,"sent_at":'
+            '"2026-12-04T01:12:09.000005+00:00"}\n' % FP_A,
+            path.read_text(encoding="ascii"),
+        )
+        self.assertEqual(0o640, path.stat().st_mode & 0o777)
+        self.assertEqual(state, notify.read_notify_state(self.root))
+        self.assertEqual([], list(self.root.glob(".notify-state.*")))
+
+    def test_every_malformed_file_raises_notify_state_invalid(self):
+        good = {
+            "schema_version": 1,
+            "fingerprint": FP_A,
+            "sent_at": "2026-12-04T01:12:09.000000+00:00",
+        }
+        cases = {
+            "not json": b"not json",
+            "empty": b"",
+            "oversize": b" " * 4097,
+            "non utf-8": b"\xff\xfe",
+            "duplicate keys": b'{"schema_version":1,"schema_version":1}',
+            "nan": b'{"schema_version":NaN}',
+            "not an object": b"[1]",
+            "extra key": json.dumps(dict(good, extra=1)).encode(),
+            "missing key": json.dumps({"schema_version": 1, "fingerprint": FP_A}).encode(),
+            "version 2": json.dumps(dict(good, schema_version=2)).encode(),
+            "version true": json.dumps(dict(good, schema_version=True)).encode(),
+            "version float": b'{"fingerprint":"%s","schema_version":1.0,"sent_at":"x"}' % FP_A.encode(),
+            "short fingerprint": json.dumps(dict(good, fingerprint="a" * 63)).encode(),
+            "upper fingerprint": json.dumps(dict(good, fingerprint="A" * 64)).encode(),
+            "non-hex fingerprint": json.dumps(dict(good, fingerprint="g" * 64)).encode(),
+            "fingerprint not a string": json.dumps(dict(good, fingerprint=7)).encode(),
+            "naive sent_at": json.dumps(dict(good, sent_at="2026-12-04T01:12:09")).encode(),
+            "offset sent_at": json.dumps(
+                dict(good, sent_at="2026-12-04T11:12:09+10:00")
+            ).encode(),
+            "garbage sent_at": json.dumps(dict(good, sent_at="yesterday")).encode(),
+            "sent_at not a string": json.dumps(dict(good, sent_at=5)).encode(),
+        }
+        for name, raw in cases.items():
+            with self.subTest(name):
+                (self.root / "notify-state.json").write_bytes(raw)
+                with self.assertRaises(notify.NotifyStateInvalid) as caught:
+                    notify.read_notify_state(self.root)
+                self.assertEqual("notify_state_invalid", caught.exception.code)
+                self.assertEqual("notify_state_invalid", str(caught.exception))
+
+    def test_a_directory_in_the_way_is_invalid_not_a_crash(self):
+        (self.root / "notify-state.json").mkdir()
+
+        with self.assertRaises(notify.NotifyStateInvalid):
+            notify.read_notify_state(self.root)
+
+    def test_a_write_to_a_missing_directory_is_a_state_write_failure(self):
+        with self.assertRaises(scheduled_state.StateWriteFailed):
+            notify.write_notify_state(
+                self.root / "missing", notify.NotifyState(FP_A, SENT)
+            )
+
+    def test_a_naive_sent_at_is_refused_at_write(self):
+        with self.assertRaises(ValueError):
+            notify.write_notify_state(
+                self.root, notify.NotifyState(FP_A, datetime(2026, 12, 4, 1, 0, 0))
+            )
+        self.assertFalse((self.root / "notify-state.json").exists())
+
+
+class DedupCliTest(unittest.TestCase):
+    """D-246 to D-249 and NOTIF-03 through the CLI, with a counting fake
+    account factory so Graph contact is observable."""
+
+    def setUp(self) -> None:
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.root = Path(holder.name)
+        self.config = write_config(self.root)
+        self.state_path = self.root / "notify-state.json"
+
+    def record(self, **overrides) -> None:
+        scheduled_state.write_last_run(self.root, build_record(**overrides))
+
+    def run_at(self, when, factory=None, environ=None):
+        factory = _Factory() if factory is None else factory
+        code, stdout = run_main(
+            self.config, factory, environ=environ, clock=lambda: when
+        )
+        lines = stdout.splitlines()
+        self.assertEqual(1, len(lines), stdout)
+        return code, json.loads(lines[0]), factory
+
+    def state(self) -> dict:
+        return json.loads(self.state_path.read_text(encoding="ascii"))
+
+    def write_state(self, fingerprint: str, sent_at: datetime) -> None:
+        self.state_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "fingerprint": fingerprint,
+                    "sent_at": sent_at.isoformat(timespec="microseconds"),
+                }
+            ),
+            encoding="ascii",
+        )
+
+    def current_fingerprint(self, environ=None) -> str:
+        raw = (self.root / "last-run.json").read_bytes()
+        return notify.compose(
+            raw, MONITOR if environ is None else environ, direct_config(), NOW
+        ).fingerprint
+
+    # -- the first send ---------------------------------------------------
+
+    def test_the_first_failure_sends_with_no_state_and_records_it(self):
+        self.record()
+
+        code, line, factory = self.run_at(NOW)
+
+        self.assertEqual(0, code)
+        self.assertEqual("sent", line["outcome"])
+        self.assertEqual("no_state", line["dedup"])
+        self.assertEqual("not_applicable", line["failure_code"])
+        self.assertEqual(1, len(factory.accounts[0].messages))
+        self.assertEqual(
+            {
+                "schema_version": 1,
+                "fingerprint": self.current_fingerprint(),
+                "sent_at": "2026-12-04T01:12:09.000000+00:00",
+            },
+            self.state(),
+        )
+        self.assertEqual(0o640, self.state_path.stat().st_mode & 0o777)
+        self.assertRegex(self.state()["fingerprint"], r"^[0-9a-f]{64}$")
+        self.assertEqual([], list(self.root.glob(".notify-state.*")))
+
+    # -- suppression --------------------------------------------------------
+
+    def test_a_repeat_within_the_interval_is_suppressed_with_no_graph_contact(self):
+        self.record()
+        self.run_at(NOW)
+        before = self.state_path.read_bytes()
+        factory = _Factory()
+
+        code, line, _ = self.run_at(NOW + DAY, factory)
+
+        self.assertEqual(0, code)
+        self.assertEqual("suppressed", line["outcome"])
+        self.assertEqual("repeat_within_interval", line["dedup"])
+        self.assertEqual("not_applicable", line["failure_code"])
+        self.assertEqual([], factory.accounts)
+        self.assertEqual(before, self.state_path.read_bytes())
+
+    def test_exactly_the_interval_sends_and_one_microsecond_less_suppresses(self):
+        self.record()
+        self.run_at(NOW)
+
+        _, line, factory = self.run_at(NOW + 3 * DAY - MICRO)
+        self.assertEqual(("suppressed", []), (line["outcome"], factory.accounts))
+
+        _, line, factory = self.run_at(NOW + 3 * DAY)
+        self.assertEqual(("sent", "interval_elapsed"), (line["outcome"], line["dedup"]))
+        self.assertEqual(1, len(factory.accounts))
+        self.assertEqual("2026-12-07T01:12:09.000000+00:00", self.state()["sent_at"])
+
+    def test_the_interval_comes_from_the_notify_table(self):
+        write_config(self.root, notify_table(renotify_days=1))
+        self.record()
+        self.run_at(NOW)
+
+        _, line, _ = self.run_at(NOW + DAY - MICRO)
+        self.assertEqual("suppressed", line["outcome"])
+        _, line, _ = self.run_at(NOW + DAY)
+        self.assertEqual("sent", line["outcome"])
+
+    def test_an_unescalated_standing_action_never_changes_the_decision(self):
+        self.record()
+        self.run_at(NOW)
+        self.record(standing_actions=standing_actions()[1:])
+
+        _, line, factory = self.run_at(NOW + DAY)
+
+        self.assertEqual("suppressed", line["outcome"])
+        self.assertEqual([], factory.accounts)
+
+    def test_new_timestamps_never_change_the_decision(self):
+        self.record()
+        self.run_at(NOW)
+        self.record(
+            started_at=STARTED + DAY,
+            finished_at=FINISHED + DAY,
+            report_directory="20261205T010203000000Z",
+        )
+
+        _, line, _ = self.run_at(NOW + DAY)
+
+        self.assertEqual("suppressed", line["outcome"])
+
+    # -- a changed failure --------------------------------------------------
+
+    def test_a_different_failed_order_sends_at_once(self):
+        self.record()
+        self.run_at(NOW)
+        self.record(failed_order_ids=("OK0VUZ", "EXP001"))
+
+        _, line, factory = self.run_at(NOW + MICRO)
+
+        self.assertEqual(("sent", "fingerprint_changed"), (line["outcome"], line["dedup"]))
+        self.assertEqual(1, len(factory.accounts[0].messages))
+        self.assertEqual(self.current_fingerprint(), self.state()["fingerprint"])
+
+    def test_a_new_failure_code_or_systemd_result_sends_at_once(self):
+        self.record()
+        self.run_at(NOW)
+
+        self.record(failure_codes=("held_for_review", "step_killed"))
+        _, line, _ = self.run_at(NOW + MICRO)
+        self.assertEqual("fingerprint_changed", line["dedup"])
+
+        timeout = {**CREDENTIALS, **MONITOR, "MONITOR_SERVICE_RESULT": "timeout"}
+        _, line, _ = self.run_at(NOW + 2 * MICRO, environ=timeout)
+        self.assertEqual("fingerprint_changed", line["dedup"])
+
+    def test_an_escalated_standing_action_changes_the_fingerprint(self):
+        self.record()
+        self.run_at(NOW)
+        self.record(standing_actions=standing_actions()[:1])
+
+        _, line, _ = self.run_at(NOW + MICRO)
+
+        self.assertEqual("fingerprint_changed", line["dedup"])
+
+    # -- a healthy run resets -----------------------------------------------
+
+    def test_a_success_after_the_last_send_makes_the_next_failure_send_at_once(self):
+        self.record()
+        self.run_at(NOW)
+        self.record(last_success=NOW + timedelta(minutes=30))
+
+        _, line, factory = self.run_at(NOW + timedelta(hours=1))
+
+        self.assertEqual(("sent", "healthy_run_since"), (line["outcome"], line["dedup"]))
+        self.assertEqual(1, len(factory.accounts))
+
+    def test_a_success_equal_to_the_last_send_does_not_reset(self):
+        self.record()
+        self.run_at(NOW)
+        self.record(last_success=NOW)
+
+        _, line, factory = self.run_at(NOW + timedelta(hours=1))
+
+        self.assertEqual("suppressed", line["outcome"])
+        self.assertEqual([], factory.accounts)
+
+    def test_a_success_one_microsecond_after_the_last_send_resets(self):
+        self.record()
+        self.run_at(NOW)
+        self.record(last_success=NOW + MICRO)
+
+        _, line, _ = self.run_at(NOW + timedelta(hours=1))
+
+        self.assertEqual("healthy_run_since", line["dedup"])
+
+    # -- a stale or unknown result ----------------------------------------
+
+    def test_two_stale_timeouts_dedup_whatever_the_stale_files_held(self):
+        timeout = {**CREDENTIALS, **MONITOR, "MONITOR_SERVICE_RESULT": "timeout"}
+        self.record(invocation_id=OTHER_INVOCATION)
+        _, first, _ = self.run_at(NOW, environ=timeout)
+        self.record(
+            invocation_id=OTHER_INVOCATION,
+            failure_codes=("step_killed",),
+            failed_order_ids=("EXP001",),
+        )
+
+        _, second, factory = self.run_at(NOW + DAY, environ=timeout)
+
+        self.assertEqual(("sent", "no_state"), (first["outcome"], first["dedup"]))
+        self.assertEqual("stale", first["record_state"])
+        self.assertEqual("suppressed", second["outcome"])
+        self.assertEqual([], factory.accounts)
+
+    def test_a_stale_fingerprint_is_the_result_class_alone(self):
+        self.record(invocation_id=OTHER_INVOCATION)
+        stale_a = self.current_fingerprint()
+        self.record(invocation_id=OTHER_INVOCATION, failed_order_ids=("EXP001",))
+        stale_b = self.current_fingerprint()
+        self.record()
+        fresh = self.current_fingerprint()
+
+        self.assertEqual(stale_a, stale_b)
+        self.assertNotEqual(stale_a, fresh)
+
+    def test_an_unknown_result_dedups_too(self):
+        bare = {**CREDENTIALS}
+        self.record()
+        self.run_at(NOW, environ=bare)
+
+        _, line, factory = self.run_at(NOW + DAY, environ=bare)
+
+        self.assertEqual("suppressed", line["outcome"])
+        self.assertEqual([], factory.accounts)
+
+    def test_a_stale_record_with_a_later_success_resets(self):
+        self.record(invocation_id=OTHER_INVOCATION)
+        self.run_at(NOW)
+        self.record(
+            invocation_id=OTHER_INVOCATION, last_success=NOW + timedelta(minutes=1)
+        )
+
+        _, line, _ = self.run_at(NOW + timedelta(hours=1))
+
+        self.assertEqual("healthy_run_since", line["dedup"])
+
+    # -- only a confirmed send writes state (D-249) --------------------------
+
+    def test_a_failed_send_leaves_no_state_and_the_next_failure_sends(self):
+        self.record()
+
+        code, line, _ = self.run_at(NOW, _Factory(send_result=False))
+
+        self.assertEqual(1, code)
+        self.assertEqual(
+            ("failed", "notify_send_failed", "no_state"),
+            (line["outcome"], line["failure_code"], line["dedup"]),
+        )
+        self.assertFalse(self.state_path.exists())
+
+        code, line, factory = self.run_at(NOW + MICRO)
+
+        self.assertEqual((0, "sent"), (code, line["outcome"]))
+        self.assertTrue(self.state_path.exists())
+
+    def test_a_failed_send_leaves_an_existing_state_byte_identical(self):
+        self.record()
+        self.run_at(NOW)
+        before = self.state_path.read_bytes()
+        self.record(failed_order_ids=("EXP001",))
+
+        code, line, _ = self.run_at(NOW + DAY, _Factory(send_result=False))
+
+        self.assertEqual(1, code)
+        self.assertEqual("fingerprint_changed", line["dedup"])
+        self.assertEqual(before, self.state_path.read_bytes())
+
+    def test_a_raising_factory_leaves_the_state_alone_too(self):
+        self.record()
+
+        def broken(*args, **kwargs):
+            raise OSError("boom")
+
+        code, line, _ = self.run_at(NOW, broken)
+
+        self.assertEqual((1, "notify_send_failed"), (code, line["failure_code"]))
+        self.assertFalse(self.state_path.exists())
+
+    # -- a de-dup fault still sends (NOTIF-03) ------------------------------
+
+    def test_an_unreadable_malformed_or_future_state_still_sends_and_is_repaired(self):
+        self.record()
+        good = {
+            "schema_version": 1,
+            "fingerprint": self.current_fingerprint(),
+            "sent_at": NOW.isoformat(timespec="microseconds"),
+        }
+        cases = {
+            "corrupt": b"not json",
+            "oversize": b" " * 5000,
+            "duplicate keys": b'{"schema_version":1,"schema_version":1}',
+            "non utf-8": b"\xff\xfe",
+            "extra key": json.dumps(dict(good, extra=1)).encode(),
+            "version 2": json.dumps(dict(good, schema_version=2)).encode(),
+            "bad fingerprint": json.dumps(dict(good, fingerprint="zz")).encode(),
+            "naive time": json.dumps(dict(good, sent_at="2026-12-04T01:12:09")).encode(),
+            "future dated": json.dumps(
+                dict(good, sent_at=(NOW + 2 * DAY).isoformat(timespec="microseconds"))
+            ).encode(),
+        }
+        later = NOW + timedelta(hours=1)
+        for name, raw in cases.items():
+            with self.subTest(name):
+                self.state_path.write_bytes(raw)
+
+                code, line, factory = self.run_at(later)
+
+                self.assertEqual(0, code)
+                self.assertEqual(("sent", "state_unreadable"), (line["outcome"], line["dedup"]))
+                self.assertEqual(1, len(factory.accounts[0].messages))
+                self.assertEqual(
+                    later.isoformat(timespec="microseconds"), self.state()["sent_at"]
+                )
+                self.assertEqual(0o640, self.state_path.stat().st_mode & 0o777)
+
+    def test_a_directory_where_the_state_file_belongs_still_sends_then_fails_the_write(self):
+        self.record()
+        self.state_path.mkdir()
+
+        code, line, factory = self.run_at(NOW)
+
+        self.assertEqual(1, len(factory.accounts[0].messages))
+        self.assertEqual(
+            (1, "sent", "state_unreadable", "notify_state_write_failed"),
+            (code, line["outcome"], line["dedup"], line["failure_code"]),
+        )
+
+    def test_a_state_write_failure_after_a_send_exits_1_naming_it(self):
+        self.record()
+        with mock.patch.object(
+            notify, "write_notify_state", side_effect=scheduled_state.StateWriteFailed()
+        ):
+            code, line, factory = self.run_at(NOW)
+
+        self.assertEqual(1, len(factory.accounts[0].messages))
+        self.assertEqual(
+            (1, "sent", "no_state", "notify_state_write_failed"),
+            (code, line["outcome"], line["dedup"], line["failure_code"]),
+        )
+        self.assertFalse(self.state_path.exists())
+
+    def test_a_bug_in_the_decision_still_sends(self):
+        self.record()
+        with mock.patch.object(notify, "decide_send", side_effect=RuntimeError("bug")):
+            code, line, factory = self.run_at(NOW)
+
+        self.assertEqual(0, code)
+        self.assertEqual(("sent", "state_unreadable"), (line["outcome"], line["dedup"]))
+        self.assertEqual(1, len(factory.accounts[0].messages))
+
+    # -- one clock reading ------------------------------------------------
+
+    def test_one_clock_reading_serves_the_decision_the_render_and_sent_at(self):
+        self.record(invocation_id=OTHER_INVOCATION)
+        readings = [NOW, NOW + timedelta(hours=7), NOW + timedelta(hours=8)]
+        calls = []
+
+        def clock():
+            calls.append(1)
+            return readings[min(len(calls), len(readings)) - 1]
+
+        factory = _Factory()
+        run_main(self.config, factory, clock=clock)
+
+        self.assertEqual(1, len(calls))
+        self.assertEqual("2026-12-04T01:12:09.000000+00:00", self.state()["sent_at"])
+        self.assertTrue(
+            factory.accounts[0].messages[0].body.endswith(
+                '--since "2026-12-03 01:12:09 UTC"\n'
+            )
+        )
+
+    def test_a_config_error_touches_no_state(self):
+        self.record()
+        write_config(self.root, table="")
+
+        code, line, factory = self.run_at(NOW)
+
+        self.assertEqual(1, code)
+        self.assertEqual("notify_config_invalid", line["failure_code"])
+        self.assertFalse(self.state_path.exists())
+
+
+def _assessment(record_overrides=None, environ=None, raw=None):
+    raw = (
+        json.dumps(build_record(**(record_overrides or {}))).encode()
+        if raw is None
+        else raw
+    )
+    record = scheduled_state.parse_last_run(raw)
+    return notify.assess(record, notify.read_monitor(MONITOR if environ is None else environ))
+
+
+def _fp(**overrides) -> str:
+    return notify.fingerprint(_assessment(overrides))
+
+
+class FingerprintPropertyTest(unittest.TestCase):
+    """D-246 edges: the fingerprint is a function of the failure set and the
+    result class, and of nothing else."""
+
+    def test_order_and_duplication_of_codes_and_ids_do_not_matter(self):
+        base = _assessment(
+            dict(
+                failure_codes=("held_for_review", "step_killed"),
+                failed_order_ids=("OK0VUZ", "EXP001"),
+            )
+        )
+        shuffled = dataclasses.replace(
+            base,
+            record=dataclasses.replace(
+                base.record,
+                failure_codes=("step_killed", "held_for_review", "step_killed"),
+                failed_order_ids=("OK0VUZ", "EXP001", "EXP001", "OK0VUZ"),
+            ),
+        )
+
+        self.assertEqual(notify.fingerprint(base), notify.fingerprint(shuffled))
+        self.assertEqual(
+            _fp(failure_codes=("step_killed", "held_for_review"), failed_order_ids=("EXP001", "OK0VUZ")),
+            _fp(failure_codes=("held_for_review", "step_killed", "step_killed"), failed_order_ids=("OK0VUZ", "EXP001", "OK0VUZ")),
+        )
+
+    def test_the_order_of_escalated_actions_does_not_matter(self):
+        escalated = [
+            dict(standing_actions()[0], order_id=order_id, escalated=True)
+            for order_id in ("OK0VUZ", "K7XG2P")
+        ]
+
+        self.assertEqual(
+            _fp(standing_actions=escalated), _fp(standing_actions=escalated[::-1])
+        )
+
+    def test_an_unescalated_standing_action_never_changes_it(self):
+        self.assertEqual(_fp(), _fp(standing_actions=standing_actions()[1:]))
+        self.assertEqual(
+            _fp(standing_actions=standing_actions()[:1]),
+            _fp(standing_actions=standing_actions()),
+        )
+
+    def test_timestamps_and_the_report_directory_never_change_it(self):
+        base = _fp()
+        for name, overrides in {
+            "started_at": dict(started_at=STARTED + DAY),
+            "finished_at": dict(finished_at=FINISHED + DAY),
+            "last_success": dict(last_success=SUCCESS),
+            "report_directory": dict(report_directory="20261205T010203000000Z"),
+            "first_seen": dict(
+                standing_actions=[dict(standing_actions()[1], first_seen=None)]
+            ),
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(base, _fp(**overrides))
+
+    def test_a_changed_code_order_escalation_or_result_changes_it(self):
+        base = _fp()
+        for name, value in {
+            "another code": _fp(failure_codes=("step_killed",)),
+            "an extra code": _fp(failure_codes=("held_for_review", "step_killed")),
+            "another order": _fp(failed_order_ids=("EXP001",)),
+            "an extra order": _fp(failed_order_ids=("OK0VUZ", "EXP001")),
+            "no order": _fp(failed_order_ids=()),
+            "an escalated action": _fp(standing_actions=standing_actions()[:1]),
+            "another result": notify.fingerprint(
+                _assessment(environ={**MONITOR, "MONITOR_SERVICE_RESULT": "timeout"})
+            ),
+        }.items():
+            with self.subTest(name):
+                self.assertNotEqual(base, value)
+
+    def test_the_escalated_order_id_is_part_of_it(self):
+        one = dict(standing_actions()[0], order_id="OK0VUZ")
+        two = dict(standing_actions()[0], order_id="K7XG2P")
+
+        self.assertNotEqual(_fp(standing_actions=[one]), _fp(standing_actions=[two]))
+
+    def test_stale_assessments_hash_the_result_class_alone(self):
+        timeout = {**MONITOR, "MONITOR_SERVICE_RESULT": "timeout"}
+        a = _assessment(dict(invocation_id=OTHER_INVOCATION), environ=timeout)
+        b = _assessment(
+            dict(
+                invocation_id=OTHER_INVOCATION,
+                failure_codes=("step_killed",),
+                failed_order_ids=("EXP001",),
+                standing_actions=standing_actions(),
+            ),
+            environ=timeout,
+        )
+        gone = notify.assess(None, notify.read_monitor(timeout))
+        exit_code = _assessment(dict(invocation_id=OTHER_INVOCATION))
+
+        self.assertEqual("stale", a.state)
+        self.assertEqual(notify.fingerprint(a), notify.fingerprint(b))
+        self.assertEqual(notify.fingerprint(a), notify.fingerprint(gone))
+        self.assertNotEqual(notify.fingerprint(a), notify.fingerprint(exit_code))
+
+    def test_it_is_64_lowercase_hex(self):
+        self.assertRegex(_fp(), r"^[0-9a-f]{64}$")
 
 
 if __name__ == "__main__":

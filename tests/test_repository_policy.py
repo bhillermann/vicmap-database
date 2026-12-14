@@ -176,6 +176,8 @@ class RepositoryScheduledStateIgnoreTest(unittest.TestCase):
         ".scheduled.lock",
         ".last-run.probe.tmp",
         ".standing.probe.tmp",
+        "notify-state.json",
+        ".notify-state.probe.tmp",
     )
 
     def _assert_ignored(self, relative_path: Path) -> None:
