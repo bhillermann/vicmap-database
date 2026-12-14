@@ -5,16 +5,16 @@ milestone_name: Scheduling
 current_phase: 13
 current_phase_name: Scoped Credential and Failure Email
 status: executing
-stopped_at: Completed 13-01-PLAN.md
-last_updated: "2026-12-14T06:26:36.916Z"
+stopped_at: Completed 13-02-PLAN.md
+last_updated: "2026-12-14T06:36:28.225Z"
 last_activity: 2026-12-14
 last_activity_desc: Phase 13 execution started
-state_head: 79c3e7bf203a0da73ddd99ab088d6660265e0aaf
+state_head: 5739a87a9681da3abd8fad74a53eb12b8baccca2
 progress:
   total_phases: 5
   completed_phases: 2
   total_plans: 22
-  completed_plans: 17
+  completed_plans: 18
   percent: 40
 ---
 
@@ -48,7 +48,7 @@ See: .planning/PROJECT.md (updated 2026-12-11)
 ## Current Position
 
 Phase: 13 (Scoped Credential and Failure Email) — EXECUTING
-Plan: 2 of 6
+Plan: 3 of 6
 Status: Ready to execute
 Last activity: 2026-12-14 — Phase 13 execution started
 
@@ -57,8 +57,8 @@ Progress: [████░░░░░░] 40% of v0.3 phases (2/5); 16/16 plann
 
 ## Session
 
-**Last session:** 2026-12-14T06:26:36.793Z
-**Stopped at:** Completed 13-01-PLAN.md
+**Last session:** 2026-12-14T06:36:28.111Z
+**Stopped at:** Completed 13-02-PLAN.md
 **Resume file:** None
 
 Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention now also covers `runs/` under RET-04 and D-216, so they become would_delete once 14 days old)
@@ -152,6 +152,7 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 | Phase 12 P05 | 16 min | 3 tasks | 3 files |
 | Phase 12 P06 | operator-gated | 3 tasks | 1 files |
 | Phase 13 P01 | 11 min | 3 tasks | 14 files |
+| Phase 13 P02 | 8 min | 2 tasks | 5 files |
 
 ## Decisions
 
@@ -361,6 +362,9 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 - [Phase 13]: D-240 implemented: last-run.json gains additive invocation_id; readers accept the 11-key and 12-key files
 - [Phase 13]: A record with any non-[A-Z0-9]{6} order ID (failed, standing or step) is untrusted as a whole: stale with no last_success
 - [Phase 13]: GraphMailer is send-only with no base class, checks send() is True, and passes request_retries=0 and timeout=30 to the O365 Account
+- [Phase 13]: 13-02: a notify-state sent_at later than the notifier clock reads as untrustworthy and sends (fail-open); at most one extra email from skew
+- [Phase 13]: 13-02: a state write failure after a confirmed send exits 1 with outcome sent and failure_code notify_state_write_failed
+- [Phase 13]: 13-02: ReasonCode hints reuse evidence.remediation_hint; two (pub_generation_ambiguous, zip_drop_dir_not_configured) name vicmap, flagged for the verifier
 
 ### Pending Todos
 
