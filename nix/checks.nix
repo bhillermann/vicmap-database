@@ -1093,6 +1093,8 @@ in
         "/var/lib/vicmap-database/runs"
         "/srv/a/../b"
         "/srv/x/"
+        "/srv/my drop"
+        "/srv/100%/drop"
         "/home/alice/drop"
         "/tmp/drop"
         "/var/tmp/drop"

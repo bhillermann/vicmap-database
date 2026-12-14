@@ -76,8 +76,12 @@ let
   within = outer: inner: inner == outer || lib.hasPrefix "${outer}/" inner;
   dropParts = lib.splitString "/" cfg.dropDir;
   dropIsAbsolute = lib.hasPrefix "/" cfg.dropDir;
+  # WR-04: the path is rendered unquoted into ReadWritePaths, where systemd
+  # splits on whitespace and reads % as a specifier, so only characters that
+  # systemd never reinterprets in a path are accepted.
   dropIsClean =
     dropIsAbsolute
+    && builtins.match "[A-Za-z0-9._/+@=,-]+" cfg.dropDir != null
     && builtins.all (part: part != "" && part != "." && part != "..") (builtins.tail dropParts);
   pipelineDirs = map (name: "${stateDir}/${name}") [ "artifacts" "runs" "reports" ];
   # Paths the unit's sandbox hides or makes unusable: ProtectHome hides the
@@ -387,7 +391,9 @@ in
         assertion = dropIsClean;
         message =
           "services.vicmap-database: dropDir must be an absolute path with no "
-          + "empty, . or .. component (a trailing slash is refused too).";
+          + "empty, . or .. component (a trailing slash is refused too), made "
+          + "only of the characters A-Z a-z 0-9 . _ / + @ = , - (a space or % "
+          + "would be reinterpreted by systemd).";
       }
       {
         assertion = !(dropIsClean && (cfg.dropDir == stateDir || within cfg.dropDir stateDir));
