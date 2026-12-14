@@ -29,7 +29,7 @@ Requirements for this milestone. Each maps to roadmap phases.
 - [x] **MOD-03**: The operator can configure the app through `services.vicmap-database.settings`, rendered to TOML with defaults mirroring today's `vicmap.toml`. Overriding one key keeps every other default. The rendered TOML stays immutable in the Nix store, and the service reads it through a declarative symlink `/var/lib/vicmap-database/vicmap.toml` → store file (tmpfiles `L+`). Relative state dirs therefore resolve under the state dir, never into the store, and a regression test pins that the config root is the symlink's directory, not its target's
 - [x] **MOD-04**: The module rejects at evaluation any secret-looking key in `settings` and any `environmentFile` that is a Nix store path, so no credential reaches `/nix/store` or argv
 - [x] **MOD-05**: The service unit is a hardened `Type=oneshot` with an explicit `TimeoutStartSec`, `restartIfChanged = false` (a rebuild never kills a running batch), ordering after network-online, secrets and (optionally) Tailscale, and unthrottled journal logging
-- [ ] **MOD-06**: The service retries a failed run a bounded number of times (`Restart=on-failure` with a start limit), and the failure notification still fires once retries are exhausted, proven by a VM test
+- [x] **MOD-06**: The service retries a failed run a bounded number of times (`Restart=on-failure` with a start limit), and the failure notification still fires once retries are exhausted, proven by a VM test
 - [x] **MOD-07**: A NixOS VM test boots the module, starts the timer and unit, and proves the unit runs as the service user with the state layout and hardening in place
 
 ### Credentials
@@ -41,7 +41,7 @@ Requirements for this milestone. Each maps to roadmap phases.
 
 - [ ] **OPS-05**: When a scheduled run fails (including timeout, OOM or kill), the operator receives one failure email sent from `automations@` to the recipient addresses configured in `services.vicmap-database.notify.recipients`, triggered by a separate `OnFailure=` unit. No email is sent on success
 - [x] **NOTIF-01**: The failure email is plain text built only from re-validated closed-vocabulary codes, validated order IDs, counts, the report directory name, the last-success time and fixed operator pointers. It never contains secrets, hosts, paths, URLs, senders, subjects, message IDs or journal text, proven by an independent differential/fuzz oracle
-- [ ] **NOTIF-02**: Sending is safe against loops and masking: `saveToSentItems=false`, the module rejects `automations@` as a recipient, the notify unit has no `OnFailure=` of its own, and a failed send is logged to the journal without changing the job's failure status
+- [x] **NOTIF-02**: Sending is safe against loops and masking: `saveToSentItems=false`, the module rejects `automations@` as a recipient, the notify unit has no `OnFailure=` of its own, and a failed send is logged to the journal without changing the job's failure status
 - [x] **NOTIF-03**: A repeated failure with the same fingerprint is not re-sent until a configurable re-notify interval passes, and if de-duplication itself errors, the email is still sent
 
 ### Retention
@@ -113,13 +113,13 @@ Which phases cover which requirements. Updated during roadmap creation.
 | MOD-03 | Phase 12 | Complete |
 | MOD-04 | Phase 12 | Complete |
 | MOD-05 | Phase 12 | Complete |
-| MOD-06 | Phase 13 | Pending |
+| MOD-06 | Phase 13 | Complete |
 | MOD-07 | Phase 12 | Complete |
 | CRED-01 | Phase 12 | Complete |
 | CRED-02 | Phase 13 | Pending |
 | OPS-05 | Phase 13 | Pending |
 | NOTIF-01 | Phase 13 | Complete |
-| NOTIF-02 | Phase 13 | Pending |
+| NOTIF-02 | Phase 13 | Complete |
 | NOTIF-03 | Phase 13 | Complete |
 | RET-01 | Phase 11 | Complete |
 | RET-02 | Phase 11 | Complete |

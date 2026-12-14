@@ -5,16 +5,16 @@ milestone_name: Scheduling
 current_phase: 13
 current_phase_name: Scoped Credential and Failure Email
 status: executing
-stopped_at: Completed 13-03-PLAN.md
-last_updated: "2026-12-14T07:02:15.111Z"
+stopped_at: Completed 13-05-PLAN.md
+last_updated: "2026-12-14T07:13:44.581Z"
 last_activity: 2026-12-14
 last_activity_desc: Phase 13 execution started
-state_head: 9dd730be053832bb241e8cee2034ca181b37b5eb
+state_head: eddbef0859d2cff4b6bc8a83949e244b17aecbde
 progress:
   total_phases: 5
   completed_phases: 2
   total_plans: 22
-  completed_plans: 20
+  completed_plans: 21
   percent: 40
 ---
 
@@ -48,7 +48,7 @@ See: .planning/PROJECT.md (updated 2026-12-11)
 ## Current Position
 
 Phase: 13 (Scoped Credential and Failure Email) — EXECUTING
-Plan: 5 of 6
+Plan: 6 of 6
 Status: Ready to execute
 Last activity: 2026-12-14 — Phase 13 execution started
 
@@ -57,8 +57,8 @@ Progress: [████░░░░░░] 40% of v0.3 phases (2/5); 16/16 plann
 
 ## Session
 
-**Last session:** 2026-12-14T07:02:14.991Z
-**Stopped at:** Completed 13-03-PLAN.md
+**Last session:** 2026-12-14T07:13:44.470Z
+**Stopped at:** Completed 13-05-PLAN.md
 **Resume file:** None
 
 Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention now also covers `runs/` under RET-04 and D-216, so they become would_delete once 14 days old)
@@ -155,6 +155,7 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 | Phase 13 P02 | 8 min | 2 tasks | 5 files |
 | Phase 13 P04 | 22 min | 2 tasks | 2 files |
 | Phase 13 P03 | 8 min | 3 tasks | 1 files |
+| Phase 13 P05 | 45 min | 3 tasks | 2 files |
 
 ## Decisions
 
@@ -371,6 +372,8 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 - [Phase 13]: 13-04: notify.enable defaults false; retry keys live on the service only, StartLimit* as timespan strings in unitConfig
 - [Phase 13]: 13-03: oracle derives trust state from scenario construction, not by validating the document, so it shares no validator blind spot with notify.py
 - [Phase 13]: 13-03: fingerprint permutation/duplication invariance tested through legal documents (reordered standing actions, union duplicates) because non-canonical lists parse as stale
+- [Phase 13]: Recipient, label and settings.notify assertions apply whether or not notify.enable is set; only the 1 to 10 count is gated on enable — Plan 13-05
+- [Phase 13]: retryWindowCheck compares integer microseconds from systemd-analyze timespan and refuses values of 18+ digits (incl. infinity) instead of letting 64-bit arithmetic wrap; only the lower bound of retryWindow is enforced — Plan 13-05
 
 ### Pending Todos
 
