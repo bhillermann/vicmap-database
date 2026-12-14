@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -659,7 +660,7 @@ class TrustDecisionTest(unittest.TestCase):
                     "[vicmap-database work] Scheduled run failed: result_unknown",
                     composition.subject,
                 )
-                for needle in (*FAILURE_NEEDLES, "2026-12-03", "Outcome:"):
+                for needle in (*FAILURE_NEEDLES, "22:30:05", "Outcome:"):
                     self.assertNotIn(needle, composition.body)
                 self.assertIn("systemd did not report a result", composition.body)
                 self.assertIn("systemd: result unknown\n", composition.body)
@@ -696,7 +697,7 @@ class TrustDecisionTest(unittest.TestCase):
                 self.assertIn("did not finish", composition.body)
                 self.assertIn("Last success: none recorded\n", composition.body)
                 self.assertIn("systemd: exit-code, status 1\n", composition.body)
-                for needle in (*FAILURE_NEEDLES, "2026-12-03", "Outcome:"):
+                for needle in (*FAILURE_NEEDLES, "22:30:05", "Outcome:"):
                     self.assertNotIn(needle, composition.body)
                 assert_bounded_ascii(self, composition)
 
@@ -779,7 +780,7 @@ class TrustDecisionTest(unittest.TestCase):
         lines = composition.body.splitlines()
         listed = [line for line in lines if line.startswith("- order ")]
         self.assertEqual([f"- order {i}" for i in ids[:50]], listed)
-        self.assertEqual("- and 10 more orders", lines[-1])
+        self.assertEqual("- and 10 more orders", lines[lines.index(listed[-1]) + 1])
         self.assertNotIn("A00051", composition.body)
         assert_bounded_ascii(self, composition)
 
@@ -1036,6 +1037,323 @@ class NotifyConfigTest(unittest.TestCase):
         )
         with self.assertRaises(AcquisitionFailure):
             load_notify_config(path)
+
+
+# ---------------------------------------------------------------- Plan 13-02
+
+FIRST_SEEN_ESCALATED = datetime(2026, 11, 20, 3, 4, 5, tzinfo=timezone.utc)
+FIRST_SEEN_OUTSTANDING = datetime(2026, 12, 1, 23, 59, 59, tzinfo=timezone.utc)
+REPORT_DIRECTORY = "20261204T010203000000Z"
+
+
+def standing_actions():
+    return [
+        {
+            "code": "awaiting_operator_zip",
+            "order_id": "OK0VUZ",
+            "first_seen": FIRST_SEEN_ESCALATED,
+            "escalated": True,
+        },
+        {
+            "code": "awaiting_operator_zip",
+            "order_id": "K7XG2P",
+            "first_seen": FIRST_SEEN_OUTSTANDING,
+            "escalated": False,
+        },
+        {
+            "code": "unclassified_mail",
+            "order_id": None,
+            "first_seen": None,
+            "escalated": False,
+        },
+    ]
+
+
+class RenderLayoutTest(unittest.TestCase):
+    """Task 1 tracer: D-237 sections and D-238 pointers, through the CLI."""
+
+    def setUp(self) -> None:
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.root = Path(holder.name)
+        self.config = write_config(self.root)
+
+    def send(self, environ=None, **overrides):
+        scheduled_state.write_last_run(self.root, build_record(**overrides))
+        factory = _Factory()
+        code, stdout = run_main(self.config, factory, environ=environ)
+        self.assertEqual(0, code, stdout)
+        return factory.accounts[0].messages[0]
+
+    def test_a_fresh_failure_renders_both_sections_every_hint_and_the_journal_line(self):
+        message = self.send(
+            failure_codes=("held_for_review", "standing_action_escalated"),
+            standing_actions=standing_actions(),
+            report_directory=REPORT_DIRECTORY,
+        )
+
+        hints = notify.HINTS
+        expected = "\n".join(
+            [
+                "The vicmap-database scheduled run failed.",
+                "",
+                "Outcome: failed, exit 1",
+                "systemd: exit-code, status 1",
+                "Last success: none recorded",
+                "",
+                "Failures:",
+                "- held_for_review",
+                "- standing_action_escalated",
+                "- order OK0VUZ",
+                "- awaiting_operator_zip OK0VUZ escalated, first seen 2026-11-20",
+                "",
+                "Also outstanding (not failures):",
+                "- awaiting_operator_zip K7XG2P, first seen 2026-12-01",
+                "- unclassified_mail scan, first seen unknown",
+                "",
+                "What to do:",
+                f"- awaiting_operator_zip: {hints['awaiting_operator_zip']}",
+                f"- held_for_review: {hints['held_for_review']}",
+                f"- standing_action_escalated: {hints['standing_action_escalated']}",
+                f"- unclassified_mail: {hints['unclassified_mail']}",
+                '- Journal: journalctl -u vicmap-database --since "2026-12-04 01:02:03 UTC"',
+                "",
+            ]
+        )
+        self.assertEqual(expected, message.body)
+        # D-238: no report directory name, however the record names it.
+        self.assertNotIn(REPORT_DIRECTORY, message.body)
+        self.assertNotIn("20261204", message.body)
+
+    def test_an_unescalated_action_appears_only_after_the_not_failures_heading(self):
+        message = self.send(
+            failure_codes=("held_for_review", "standing_action_escalated"),
+            standing_actions=standing_actions(),
+        )
+
+        heading = message.body.index("Also outstanding (not failures):")
+        self.assertEqual(-1, message.body[:heading].find("K7XG2P"))
+        self.assertGreater(message.body.index("K7XG2P"), heading)
+        self.assertIn("first seen unknown", message.body[heading:])
+        self.assertEqual(1, message.body.count("Failures:"))
+
+    def test_without_unescalated_actions_there_is_no_not_failures_section(self):
+        message = self.send()
+
+        self.assertNotIn("Also outstanding", message.body)
+        self.assertIn("\nWhat to do:\n- held_for_review: ", message.body)
+
+    def test_every_line_after_what_to_do_is_a_code_hint_or_the_journal_pointer(self):
+        message = self.send(
+            failure_codes=("held_for_review", "standing_action_escalated"),
+            standing_actions=standing_actions(),
+        )
+
+        tail = message.body.split("What to do:\n", 1)[1].splitlines()
+        self.assertEqual(5, len(tail))
+        for line in tail[:-1]:
+            self.assertRegex(line, r"^- [a-z_]+: [A-Za-z0-9 ,.;'()-]+$")
+        self.assertRegex(
+            tail[-1],
+            r'^- Journal: journalctl -u vicmap-database --since '
+            r'"[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} UTC"$',
+        )
+
+    def test_more_than_fifty_escalated_or_outstanding_actions_are_summarised(self):
+        many = [
+            {
+                "code": "awaiting_operator_zip",
+                "order_id": f"E{n:05d}",
+                "first_seen": FIRST_SEEN_ESCALATED,
+                "escalated": True,
+            }
+            for n in range(52)
+        ] + [
+            {
+                "code": "awaiting_operator_zip",
+                "order_id": f"S{n:05d}",
+                "first_seen": FIRST_SEEN_OUTSTANDING,
+                "escalated": False,
+            }
+            for n in range(53)
+        ]
+        message = self.send(
+            failure_codes=("standing_action_escalated",),
+            failed_order_ids=(),
+            standing_actions=many,
+        )
+
+        lines = message.body.splitlines()
+        self.assertEqual(50, sum(" escalated, first seen " in line for line in lines))
+        self.assertIn("- and 2 more escalated actions", lines)
+        self.assertEqual(50, sum(line.startswith("- awaiting_operator_zip S") for line in lines))
+        self.assertIn("- and 3 more", lines)
+        self.assertLessEqual(len(lines), 200)
+
+    def test_a_stale_result_gets_its_own_hint_and_a_journal_time_a_day_back(self):
+        message = self.send(invocation_id=OTHER_INVOCATION)
+
+        self.assertIn(f"- exit-code: {notify.HINTS['exit-code']}\n", message.body)
+        self.assertTrue(
+            message.body.endswith(
+                '- Journal: journalctl -u vicmap-database --since '
+                '"2026-12-03 01:12:09 UTC"\n'
+            ),
+            message.body,
+        )
+        self.assertNotIn("held_for_review", message.body)
+
+    def test_an_unknown_result_gets_the_result_unknown_hint_and_a_journal_time_a_day_back(self):
+        message = self.send(environ={**CREDENTIALS})
+
+        self.assertIn(f"- result_unknown: {notify.HINTS['result_unknown']}\n", message.body)
+        self.assertTrue(message.body.endswith('--since "2026-12-03 01:12:09 UTC"\n'))
+
+    def test_the_stale_journal_time_follows_the_injected_clock_and_floors_seconds(self):
+        scheduled_state.write_last_run(self.root, build_record(invocation_id=OTHER_INVOCATION))
+        factory = _Factory()
+        clock_value = datetime(2026, 12, 10, 8, 0, 0, 999999, tzinfo=timezone.utc)
+
+        run_main(self.config, factory, clock=lambda: clock_value)
+
+        body = factory.accounts[0].messages[0].body
+        self.assertTrue(body.endswith('--since "2026-12-09 08:00:00 UTC"\n'), body)
+
+    def test_a_fresh_journal_time_is_the_record_start_floored_to_whole_seconds(self):
+        message = self.send(
+            started_at=datetime(2026, 12, 4, 1, 2, 3, 987654, tzinfo=timezone.utc)
+        )
+
+        self.assertTrue(message.body.endswith('--since "2026-12-04 01:02:03 UTC"\n'))
+
+
+class HintFallbackTest(unittest.TestCase):
+    """The fallback is a property of the lookup: a code a later phase adds
+    renders GENERIC_HINT until it gets an entry (assumption-delta decision)."""
+
+    def test_a_code_outside_every_table_is_the_generic_hint(self):
+        self.assertEqual(notify.GENERIC_HINT, notify.hint_for("future_phase_code"))
+        self.assertEqual(notify.GENERIC_HINT, notify.hint_for(""))
+        self.assertEqual(notify.GENERIC_HINT, notify.hint_for("success"))
+
+    def test_a_reason_code_uses_its_project_remediation_hint_with_spaces(self):
+        reason = next(iter(evidence.ReasonCode))
+        expected = evidence.remediation_hint(reason).replace("_", " ")
+
+        self.assertEqual(expected, notify.hint_for(reason.value))
+        self.assertNotIn("_", expected)
+
+    def test_a_table_entry_wins_over_the_remediation_hint(self):
+        self.assertEqual(notify.HINTS["held_for_review"], notify.hint_for("held_for_review"))
+
+    def test_a_new_scheduled_failure_code_renders_the_generic_hint_end_to_end(self):
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        root = Path(holder.name)
+        config = write_config(root)
+        widened = evidence._SCHEDULED_FAILURE_CODES | {"future_phase_code"}
+        with mock.patch.object(evidence, "_SCHEDULED_FAILURE_CODES", widened):
+            scheduled_state.write_last_run(
+                root,
+                build_record(failure_codes=("future_phase_code",), failed_order_ids=()),
+            )
+            factory = _Factory()
+            code, _stdout = run_main(config, factory)
+
+        self.assertEqual(0, code)
+        body = factory.accounts[0].messages[0].body
+        self.assertIn(f"- future_phase_code: {notify.GENERIC_HINT}\n", body)
+        self.assertIn("- future_phase_code\n", body)
+
+
+_FORBIDDEN_IN_HINTS = (
+    "/",
+    "@",
+    "://",
+    "sudo",
+    "systemctl",
+    "journalctl",
+    "http",
+    "www.",
+    ".com",
+    ".invalid",
+    "--",
+)
+_CLI_NAMES = (
+    "adopt_tables", "check_baseline", "discover_order", "ingest_zip",
+    "notify_failure", "prune_artifacts", "prune_staging", "publish_order",
+    "read_mailbox", "run_baseline", "run_scheduled", "show_audit", "stage_order",
+)
+_HINT_CHARSET = re.compile(r"[A-Za-z0-9 ,.;'()-]+")
+_FROZEN_HINT_KEYS = frozenset(
+    {
+        # the ten scheduled failure codes
+        "step_output_unrecognised", "step_killed", "held_for_review",
+        "completion_incomplete", "completion_no_orders",
+        "standing_action_escalated", "standing_state_invalid",
+        "state_write_failed", "secrets_missing", "scheduled_lock_unavailable",
+        # the two standing codes
+        "awaiting_operator_zip", "unclassified_mail",
+        # the systemd results other than success
+        "protocol", "timeout", "exit-code", "signal", "core-dump", "watchdog",
+        "exec-condition", "oom-kill", "start-limit-hit", "resources",
+        "skip-condition",
+        # no systemd result at all
+        "result_unknown",
+    }
+)
+
+
+class HintTableTest(unittest.TestCase):
+    """T-13-08: every hint is fixed text from a narrow charset with no command,
+    path, host, URL or address (D-238)."""
+
+    def assert_clean(self, code: str, hint: str, *, project_name_allowed=False) -> None:
+        self.assertTrue(_HINT_CHARSET.fullmatch(hint), f"{code}: {hint!r}")
+        self.assertLessEqual(len(hint), 120, code)
+        lowered = hint.lower()
+        if not project_name_allowed:
+            # Our own table never names the project; two existing ReasonCode
+            # remediation hints do (recorded in the 13-02 summary).
+            self.assertNotIn("vicmap", lowered, code)
+        for forbidden in (*_FORBIDDEN_IN_HINTS, *_CLI_NAMES):
+            self.assertNotIn(forbidden, lowered, f"{code}: {hint!r}")
+        for name in _CLI_NAMES:
+            self.assertNotIn(name.replace("_", "-"), lowered, f"{code}: {hint!r}")
+
+    def test_the_key_set_is_the_frozen_snapshot(self):
+        self.assertEqual(_FROZEN_HINT_KEYS, frozenset(notify.HINTS))
+
+    def test_every_table_hint_follows_the_charset_and_content_rule(self):
+        for code, hint in notify.HINTS.items():
+            with self.subTest(code=code):
+                self.assert_clean(code, hint)
+
+    def test_every_reason_code_hint_follows_the_same_rule(self):
+        for reason in evidence.ReasonCode:
+            with self.subTest(code=reason.value):
+                hint = notify.hint_for(reason.value)
+                if reason.value in notify.HINTS:
+                    continue
+                self.assertNotEqual(notify.GENERIC_HINT, hint)
+                self.assert_clean(reason.value, hint, project_name_allowed=True)
+
+    def test_the_generic_hint_follows_the_same_rule(self):
+        self.assert_clean("generic", notify.GENERIC_HINT)
+
+    def test_the_hint_table_is_read_only(self):
+        with self.assertRaises(TypeError):
+            notify.HINTS["x"] = "y"  # type: ignore[index]
+
+    def test_the_journal_pointer_is_a_fixed_template(self):
+        assessment = notify.assess(None, notify.read_monitor(MONITOR))
+        _subject, body = notify.render(assessment, direct_config(), NOW)
+
+        pointers = [line for line in body.splitlines() if "journalctl" in line]
+        self.assertEqual(
+            ['- Journal: journalctl -u vicmap-database --since "2026-12-03 01:12:09 UTC"'],
+            pointers,
+        )
 
 
 if __name__ == "__main__":

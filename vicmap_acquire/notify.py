@@ -33,8 +33,9 @@ import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import MappingProxyType
 
 from O365 import Account
 from O365.utils.token import MemoryTokenBackend
@@ -237,13 +238,159 @@ _HEADLINES = {
 }
 
 
+# D-238 (b): one fixed sentence per closed code. Printable ASCII from a narrow
+# charset, no command, path, host, URL or address; HintTableTest pins the rule.
+# The keys are today's ten scheduled failure codes, the two standing codes, the
+# systemd results other than ``success`` and ``result_unknown``. A code a later
+# phase adds is absent here on purpose: it renders GENERIC_HINT until it has an
+# entry, so the lookup never fails.
+HINTS: Mapping[str, str] = MappingProxyType(
+    {
+        "step_output_unrecognised": (
+            "A step printed output the run did not recognise; "
+            "check the journal for this run."
+        ),
+        "step_killed": (
+            "A step was stopped before it finished; check the journal for this run."
+        ),
+        "held_for_review": (
+            "An order is held for review; review it before the next run retries."
+        ),
+        "completion_incomplete": (
+            "A completed order is missing expected data; "
+            "check the journal for this run."
+        ),
+        "completion_no_orders": (
+            "The completion check found no orders to verify; "
+            "check the mailbox and the journal."
+        ),
+        "standing_action_escalated": (
+            "A standing action waited too long and is now a failure; "
+            "see the entries above."
+        ),
+        "standing_state_invalid": (
+            "The standing state file could not be read; "
+            "repair or remove it so the clocks restart."
+        ),
+        "state_write_failed": (
+            "The run could not write its state file; "
+            "check disk space and permissions on the state directory."
+        ),
+        "secrets_missing": (
+            "A required credential was missing; "
+            "check that the secret source is available to the service."
+        ),
+        "scheduled_lock_unavailable": (
+            "The run lock could not be taken; "
+            "check permissions on the state directory."
+        ),
+        "awaiting_operator_zip": (
+            "Put the order's zip into the drop folder; the next run ingests it."
+        ),
+        "unclassified_mail": (
+            "Mail arrived that the run could not classify; review the mailbox."
+        ),
+        "protocol": (
+            "The service did not follow its start-up protocol; "
+            "check the journal for this run."
+        ),
+        "timeout": (
+            "The run exceeded its time limit; check the journal for where it stalled."
+        ),
+        "exit-code": "The run exited with an error; check the journal for this run.",
+        "signal": "The run was ended by a signal; check the journal for this run.",
+        "core-dump": "The run crashed; check the journal for this run.",
+        "watchdog": (
+            "The run stopped answering the service watchdog; "
+            "check the journal for this run."
+        ),
+        "exec-condition": (
+            "A start condition for the run was not met; "
+            "check the service configuration."
+        ),
+        "oom-kill": (
+            "The run was ended for lack of memory; "
+            "check the journal and the host memory."
+        ),
+        "start-limit-hit": (
+            "The service was restarted too often and was stopped; "
+            "check the journal."
+        ),
+        "resources": (
+            "The service could not get the resources it needs; "
+            "check the journal for this run."
+        ),
+        "skip-condition": (
+            "A start condition caused the run to be skipped; "
+            "check the service configuration."
+        ),
+        "result_unknown": (
+            "systemd did not report a result; check the journal for this run."
+        ),
+    }
+)
+GENERIC_HINT = "No specific hint for this code; check the journal for this run."
+
+
+def hint_for(code: str) -> str:
+    """The hint for a closed code (D-238): the fixed table, else the project's
+    own remediation hint for a ``ReasonCode`` value (underscores read as
+    spaces), else :data:`GENERIC_HINT`. It never raises."""
+
+    hint = HINTS.get(code)
+    if hint is not None:
+        return hint
+    try:
+        reason = evidence.ReasonCode(code)
+    except ValueError:
+        return GENERIC_HINT
+    return evidence.remediation_hint(reason).replace("_", " ")
+
+
+def _date(value: datetime | None) -> str:
+    if value is None:
+        return "unknown"
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _subject_key(order_id: str | None) -> str:
+    return "scan" if order_id is None else order_id
+
+
+def _hint_codes(assessment: Assessment) -> list[str]:
+    record = assessment.record
+    if assessment.state == "fresh" and record is not None:
+        codes = set(record.failure_codes)
+        codes.update(code for code, _o, _f, _e in record.standing_actions)
+        return sorted(codes)
+    return [assessment.systemd.result or "result_unknown"]
+
+
+def _journal_line(assessment: Assessment, now: datetime) -> str:
+    """D-238 (a): a fixed template filled with the unit name and a time. The
+    time is the fresh record's start, or a day before ``now`` for a stale or
+    unknown result (it covers a whole retry chain)."""
+
+    record = assessment.record
+    if assessment.state == "fresh" and record is not None:
+        since = record.started_at
+    else:
+        since = now - timedelta(hours=24)
+    stamp = since.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    return f'- Journal: journalctl -u {SERVICE_UNIT} --since "{stamp} UTC"'
+
+
 def render(
     assessment: Assessment, config: NotifyConfig, now: datetime
 ) -> tuple[str, str]:
-    """Build ``(subject, body)`` from an assessment (D-236, D-241 to D-243).
+    """Build ``(subject, body)`` from an assessment (D-236, D-237, D-238,
+    D-241 to D-243).
 
-    ``now`` is reserved for the standing section and the journal pointer the
-    next plan appends after these lines.
+    A fresh body lists the failures (escalated standing actions included, they
+    are failures, D-197), then the unescalated standing actions apart under
+    "Also outstanding (not failures):" (D-237). Every body ends with "What to
+    do:": one fixed hint per code and the journal pointer (D-238). No path,
+    host, URL, address, report directory or hand-run command is ever rendered.
     """
 
     # Defence in depth: a NotifyConfig built without the loader (the oracle
@@ -264,7 +411,9 @@ def render(
     lines.append(_systemd_line(assessment.systemd))
     lines.append(_last_success_line(assessment.last_success))
     if assessment.state == "fresh" and record is not None:
-        if record.failure_codes or record.failed_order_ids:
+        escalated = [entry for entry in record.standing_actions if entry[3]]
+        outstanding = [entry for entry in record.standing_actions if not entry[3]]
+        if record.failure_codes or record.failed_order_ids or escalated:
             lines.extend(["", "Failures:"])
             lines.extend(f"- {code}" for code in record.failure_codes)
             listed = record.failed_order_ids[:MAX_LISTED_ORDER_IDS]
@@ -272,6 +421,31 @@ def render(
             hidden = len(record.failed_order_ids) - len(listed)
             if hidden:
                 lines.append(f"- and {hidden} more orders")
+            for code, order_id, first_seen, _escalated in escalated[
+                :MAX_LISTED_ORDER_IDS
+            ]:
+                lines.append(
+                    f"- {code} {_subject_key(order_id)} escalated, "
+                    f"first seen {_date(first_seen)}"
+                )
+            hidden = len(escalated) - MAX_LISTED_ORDER_IDS
+            if hidden > 0:
+                lines.append(f"- and {hidden} more escalated actions")
+        if outstanding:
+            lines.extend(["", "Also outstanding (not failures):"])
+            for code, order_id, first_seen, _escalated in outstanding[
+                :MAX_LISTED_ORDER_IDS
+            ]:
+                lines.append(
+                    f"- {code} {_subject_key(order_id)}, "
+                    f"first seen {_date(first_seen)}"
+                )
+            hidden = len(outstanding) - MAX_LISTED_ORDER_IDS
+            if hidden > 0:
+                lines.append(f"- and {hidden} more")
+    lines.extend(["", "What to do:"])
+    lines.extend(f"- {code}: {hint_for(code)}" for code in _hint_codes(assessment))
+    lines.append(_journal_line(assessment, now))
     return subject, "\n".join(lines) + "\n"
 
 
