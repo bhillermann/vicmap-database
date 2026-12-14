@@ -9,7 +9,12 @@ its value.
   --mode identity  the security context the process actually runs in (D-217)
 
 One JSON object goes to --out (written to a temp file in the same directory,
-then renamed).
+then renamed). The file is created with mode 0600.
+
+This probe is for the VM tests only. Identity mode records an unsalted sha256 of
+each secret, which is safe for the random values the tests generate but would
+be an offline-checkable hash of low-entropy values (tenant ID, client ID, role
+name) if it were run against a production host.
 """
 
 import argparse
@@ -78,7 +83,9 @@ def check_pyproj():
 def check_psycopg():
     import psycopg
 
-    with psycopg.connect("host=127.0.0.1 dbname=vicmap user=vicmap_loader") as connection:
+    with psycopg.connect(
+        "host=127.0.0.1 dbname=vicmap user=vicmap_loader connect_timeout=10"
+    ) as connection:
         row = connection.execute("SELECT 1").fetchone()
     if row != (1,):
         return f"SELECT 1 returned {row!r}"
@@ -165,7 +172,9 @@ def main():
         record["secret_env_sha256"] = secret_hashes()
 
     temporary = f"{arguments.out}.tmp"
-    with open(temporary, "w", encoding="ascii") as handle:
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(descriptor, 0o600)  # a stale temp file keeps its old mode otherwise
+    with os.fdopen(descriptor, "w", encoding="ascii") as handle:
         json.dump(record, handle, sort_keys=True, indent=2)
         handle.write("\n")
     os.replace(temporary, arguments.out)
