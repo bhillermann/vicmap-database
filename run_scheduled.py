@@ -24,6 +24,14 @@ no host, path, URL, sender, subject, message ID or secret is ever printed
 stand-down, 1 for a failure or a failed preflight (``vicmap_acquire.scheduled``
 documents the full contract).
 
+File modes (D-232): ``last-run.json``, ``standing.json`` and the report files
+are always written with mode 0640, whatever the caller's umask, so the service
+group can read them. A hand run outside the NixOS module (for example under
+``umask 077``) therefore produces group-readable files, where mkstemp's 0600
+used to apply. The contents are closed-vocabulary, so this is accepted rather
+than made a mode parameter; on a host where the primary group is shared with
+other users, run the scheduled run as a user with a private group.
+
 There is no per-step timeout (D-203): the scheduler's ``TimeoutStartSec`` (Phase
 12) is the only bound on a run. SIGTERM is forwarded to the step that is running
 and the cycle still writes ``standing.json`` and ``last-run.json`` and prints its
