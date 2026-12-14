@@ -16,12 +16,13 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 import requests
 
 import notify_failure
 from vicmap_acquire import evidence, notify, scheduled_state
-from vicmap_acquire.config import load_config
+from vicmap_acquire.config import AcquisitionFailure, NotifyConfig, load_config, load_notify_config
 from vicmap_acquire.graph import GraphAuthenticationFailed
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -587,6 +588,454 @@ class NotifyVocabularyTest(unittest.TestCase):
         ):
             with self.subTest(allowed=allowed):
                 evidence.SuccessEvent.notify_finished(**allowed)
+
+
+MAILBOX = "automations@example.invalid"
+SUCCESS = datetime(2026, 12, 3, 22, 30, 5, tzinfo=timezone.utc)
+SUCCESS_LINE = "Last success: 2026-12-03 22:30:05 UTC"
+FAILURE_NEEDLES = ("held_for_review", "OK0VUZ", "step_killed", "EXP001")
+# Pinned here as literals, not read from the module, so the bound cannot drift
+# with the implementation (NOTIF-01: bounded in lines and line length).
+MAX_BODY_LINES = 200
+MAX_LINE_CHARS = 160
+
+
+def direct_config(**overrides) -> NotifyConfig:
+    fields = dict(
+        recipients=RECIPIENTS, label="work", renotify_days=3, mailbox=MAILBOX
+    )
+    fields.update(overrides)
+    return NotifyConfig(**fields)
+
+
+def record_bytes(**overrides) -> bytes:
+    return json.dumps(build_record(last_success=SUCCESS, **overrides)).encode()
+
+
+def compose(raw, monitor=None, config=None) -> notify.Composition:
+    return notify.compose(
+        raw,
+        MONITOR if monitor is None else monitor,
+        direct_config() if config is None else config,
+        NOW,
+    )
+
+
+def assert_bounded_ascii(case: unittest.TestCase, composition: notify.Composition) -> None:
+    for name, text in (("subject", composition.subject), ("body", composition.body)):
+        for character in text:
+            case.assertTrue(
+                character == "\n" or " " <= character <= "~",
+                f"{name} holds {character!r}",
+            )
+        case.assertEqual(len(text), len(text.encode("ascii")))
+    case.assertNotIn("\n", composition.subject)
+    case.assertTrue(composition.body.endswith("\n"))
+    lines = composition.body.split("\n")[:-1]
+    case.assertLessEqual(len(lines), MAX_BODY_LINES)
+    for line in lines:
+        case.assertLessEqual(len(line), MAX_LINE_CHARS)
+    case.assertLessEqual(len(composition.subject), MAX_LINE_CHARS)
+
+
+class TrustDecisionTest(unittest.TestCase):
+    """D-240 to D-243: the trust decision is a total function with no partial
+    trust. Each row is a subTest so one failure does not hide the rest."""
+
+    def test_an_absent_or_invalid_systemd_result_is_result_unknown(self):
+        raw = record_bytes()
+        for value in (None, "", "Timeout", "exit-code\n", "exit-code; x", " exit-code", "EXIT-CODE", 7):
+            with self.subTest(result=value):
+                monitor = dict(MONITOR)
+                if value is None:
+                    del monitor["MONITOR_SERVICE_RESULT"]
+                else:
+                    monitor["MONITOR_SERVICE_RESULT"] = value
+                composition = compose(raw, monitor)
+
+                self.assertEqual("unknown_result", composition.record_state)
+                self.assertEqual("unknown", composition.systemd_result)
+                self.assertEqual(
+                    "[vicmap-database work] Scheduled run failed: result_unknown",
+                    composition.subject,
+                )
+                for needle in (*FAILURE_NEEDLES, "2026-12-03", "Outcome:"):
+                    self.assertNotIn(needle, composition.body)
+                self.assertIn("systemd did not report a result", composition.body)
+                self.assertIn("systemd: result unknown\n", composition.body)
+                self.assertIn("Last success: none recorded\n", composition.body)
+                assert_bounded_ascii(self, composition)
+
+    def test_an_untrustworthy_record_is_stale_with_no_last_success(self):
+        good = json.loads(record_bytes())
+        cases = {
+            "missing file": None,
+            "empty": b"",
+            "oversize": b" " * ((1 << 20) + 1),
+            "duplicate keys": b'{"schema_version":1,"schema_version":1}',
+            "nan constant": record_bytes().replace(b'"exit_code": 1', b'"exit_code": NaN'),
+            "schema version 2": json.dumps(dict(good, schema_version=2)).encode(),
+            "schema version true": json.dumps(dict(good, schema_version=True)).encode(),
+            "extra key": json.dumps(dict(good, extra="x")).encode(),
+            "non-ascii byte": record_bytes().replace(b"failed", "fail\u00e9d".encode()),
+            "one bad step code": json.dumps(
+                dict(good, steps=[dict(good["steps"][0], codes=["nope"])] + good["steps"][1:])
+            ).encode(),
+            "not json": b"not json",
+        }
+        for name, raw in cases.items():
+            with self.subTest(name):
+                composition = compose(raw)
+
+                self.assertEqual("stale", composition.record_state)
+                self.assertIsNone(composition.last_success)
+                self.assertEqual(
+                    "[vicmap-database work] Scheduled run failed: exit-code",
+                    composition.subject,
+                )
+                self.assertIn("did not finish", composition.body)
+                self.assertIn("Last success: none recorded\n", composition.body)
+                self.assertIn("systemd: exit-code, status 1\n", composition.body)
+                for needle in (*FAILURE_NEEDLES, "2026-12-03", "Outcome:"):
+                    self.assertNotIn(needle, composition.body)
+                assert_bounded_ascii(self, composition)
+
+    def test_a_legacy_record_is_stale_but_keeps_its_last_success(self):
+        document = json.loads(record_bytes())
+        del document["invocation_id"]
+
+        composition = compose(json.dumps(document).encode())
+
+        self.assertEqual("stale", composition.record_state)
+        self.assertEqual(SUCCESS, composition.last_success)
+        self.assertIn(SUCCESS_LINE + "\n", composition.body)
+        for needle in FAILURE_NEEDLES:
+            self.assertNotIn(needle, composition.body)
+
+    def test_another_invocations_record_is_stale_but_keeps_its_last_success(self):
+        for other in (OTHER_INVOCATION, None):
+            with self.subTest(invocation=other):
+                composition = compose(record_bytes(invocation_id=other))
+
+                self.assertEqual("stale", composition.record_state)
+                self.assertIn(SUCCESS_LINE + "\n", composition.body)
+                self.assertIn("did not finish", composition.body)
+                for needle in FAILURE_NEEDLES:
+                    self.assertNotIn(needle, composition.body)
+
+    def test_a_missing_monitor_invocation_id_makes_every_record_stale(self):
+        monitor = {k: v for k, v in MONITOR.items() if k != "MONITOR_INVOCATION_ID"}
+
+        composition = compose(record_bytes(), monitor)
+
+        self.assertEqual("stale", composition.record_state)
+
+    def test_an_order_id_that_is_not_six_characters_makes_the_record_untrusted(self):
+        # Pitfall 10: evidence accepts [A-Za-z0-9]+, real IDs are [A-Z0-9]{6}.
+        for bad in ("ABC1234", "abc123", "0K0VUZX", "AB12", "a"):
+            standing = (
+                {
+                    "code": "awaiting_operator_zip",
+                    "order_id": bad,
+                    "first_seen": STARTED,
+                    "escalated": False,
+                },
+            )
+            for where, overrides in (
+                ("failed order", dict(failed_order_ids=(bad,))),
+                ("standing order", dict(standing_actions=standing)),
+            ):
+                for invocation in (INVOCATION, OTHER_INVOCATION):
+                    with self.subTest(bad=bad, where=where, invocation=invocation):
+                        composition = compose(
+                            record_bytes(invocation_id=invocation, **overrides)
+                        )
+
+                        self.assertEqual("stale", composition.record_state)
+                        self.assertIsNone(composition.last_success)
+                        self.assertNotIn(bad, composition.body)
+                        self.assertNotIn("held_for_review", composition.body)
+                        self.assertIn("Last success: none recorded\n", composition.body)
+
+    def test_a_well_formed_standing_order_id_is_still_trusted(self):
+        standing = (
+            {
+                "code": "awaiting_operator_zip",
+                "order_id": "EXP001",
+                "first_seen": STARTED,
+                "escalated": False,
+            },
+        )
+
+        composition = compose(record_bytes(standing_actions=standing))
+
+        self.assertEqual("fresh", composition.record_state)
+
+    def test_more_than_fifty_failed_orders_list_fifty_then_a_count(self):
+        ids = tuple(f"A{n:05d}" for n in range(1, 61))
+
+        composition = compose(record_bytes(failed_order_ids=ids))
+
+        lines = composition.body.splitlines()
+        listed = [line for line in lines if line.startswith("- order ")]
+        self.assertEqual([f"- order {i}" for i in ids[:50]], listed)
+        self.assertEqual("- and 10 more orders", lines[-1])
+        self.assertNotIn("A00051", composition.body)
+        assert_bounded_ascii(self, composition)
+
+    def test_exactly_fifty_failed_orders_are_all_listed_with_no_count_line(self):
+        ids = tuple(f"A{n:05d}" for n in range(1, 51))
+
+        composition = compose(record_bytes(failed_order_ids=ids))
+
+        self.assertEqual(50, composition.body.count("- order "))
+        self.assertNotIn("more orders", composition.body)
+
+    def test_the_exit_status_is_rendered_only_when_it_matches_its_kind(self):
+        rows = [
+            ("exited", "1", ", status 1"),
+            ("exited", "0", ", status 0"),
+            ("exited", "255", ", status 255"),
+            ("killed", "KILL", ", status KILL"),
+            ("dumped", "SEGV", ", status SEGV"),
+            ("exited", "256", ""),
+            ("exited", "01", ""),
+            ("exited", "-1", ""),
+            ("exited", "1\n", ""),
+            ("exited", "\u0661", ""),
+            ("exited", "SIGKILL", ""),
+            ("exited", "KILL", ""),
+            ("killed", "1", ""),
+            ("killed", "SIGKILL", ""),
+            ("killed", "kill", ""),
+            ("killed", "KILL ", ""),
+            ("bogus", "1", ""),
+            (None, "1", ""),
+        ]
+        for kind, status, expected in rows:
+            with self.subTest(kind=kind, status=status):
+                monitor = {**MONITOR, "MONITOR_EXIT_STATUS": status}
+                if kind is None:
+                    del monitor["MONITOR_EXIT_CODE"]
+                else:
+                    monitor["MONITOR_EXIT_CODE"] = kind
+
+                composition = compose(record_bytes(), monitor)
+
+                self.assertIn(f"systemd: exit-code{expected}\n", composition.body)
+
+    def test_the_subject_primary_is_the_first_sorted_code_then_the_result(self):
+        composition = compose(
+            record_bytes(failure_codes=("step_killed", "held_for_review"))
+        )
+        self.assertEqual(
+            "[vicmap-database work] Scheduled run failed: held_for_review",
+            composition.subject,
+        )
+        # Edge (NOTIF-01 empty): a failed record with no failure codes.
+        empty = compose(record_bytes(failure_codes=(), failed_order_ids=()))
+        self.assertEqual("fresh", empty.record_state)
+        self.assertEqual(
+            "[vicmap-database work] Scheduled run failed: exit-code", empty.subject
+        )
+        self.assertNotIn("Failures:", empty.body)
+
+    def test_a_null_last_success_reads_none_recorded(self):
+        raw = json.dumps(build_record(last_success=None)).encode()
+
+        composition = compose(raw)
+
+        self.assertEqual("fresh", composition.record_state)
+        self.assertIn("Last success: none recorded\n", composition.body)
+
+    def test_the_label_is_revalidated_so_a_planted_one_never_reaches_the_subject(self):
+        for label in ("Work", "a_b", "", "x" * 33, "work\nBcc: x", "w\u00e9", " work", "work\n"):
+            with self.subTest(label=label):
+                composition = compose(record_bytes(), config=direct_config(label=label))
+
+                self.assertEqual(
+                    "[vicmap-database vicmap-database] Scheduled run failed: held_for_review",
+                    composition.subject,
+                )
+                assert_bounded_ascii(self, composition)
+
+    def test_a_valid_label_is_used(self):
+        for label in ("work", "a", "x" * 32, "a-b-1"):
+            with self.subTest(label=label):
+                composition = compose(record_bytes(), config=direct_config(label=label))
+
+                self.assertTrue(composition.subject.startswith(f"[vicmap-database {label}] "))
+
+    def test_every_case_stays_bounded_printable_ascii(self):
+        many = tuple(f"B{n:05d}" for n in range(300))
+        rows = {
+            "fresh": record_bytes(),
+            "many orders": record_bytes(failed_order_ids=many),
+            "stale": record_bytes(invocation_id=OTHER_INVOCATION),
+            "missing": None,
+        }
+        for name, raw in rows.items():
+            for monitor in (MONITOR, {}):
+                with self.subTest(name=name, monitor=bool(monitor)):
+                    assert_bounded_ascii(self, compose(raw, monitor))
+
+    def test_the_output_bounds_and_the_order_cap_are_pinned(self):
+        self.assertEqual(MAX_BODY_LINES, notify.MAX_BODY_LINES)
+        self.assertEqual(MAX_LINE_CHARS, notify.MAX_LINE_CHARS)
+        self.assertEqual(50, notify.MAX_LISTED_ORDER_IDS)
+
+    def test_an_output_that_breaks_the_bounds_falls_back_to_result_unknown(self):
+        # A violation is a bug in render; D-243 fails open with the generic mail.
+        real_render = notify.render
+        long_line = "x" * (MAX_LINE_CHARS + 1)
+        bad_outputs = {
+            "non-ascii subject": ("[vicmap-database work] caf\u00e9", "ok\n"),
+            "non-ascii body": ("[vicmap-database work] ok", "caf\u00e9\n"),
+            "carriage return": ("[vicmap-database work] ok", "a\r\nb\n"),
+            "tab": ("[vicmap-database work] ok", "a\tb\n"),
+            "newline in subject": ("[vicmap-database work]\nBcc: x", "ok\n"),
+            "control character": ("[vicmap-database work] ok", "a\x00b\n"),
+            "line too long": ("[vicmap-database work] ok", long_line + "\n"),
+            "subject too long": ("[vicmap-database work] " + long_line, "ok\n"),
+            "too many lines": ("[vicmap-database work] ok", "x\n" * (MAX_BODY_LINES + 1)),
+        }
+        for name, output in bad_outputs.items():
+            with self.subTest(name):
+                calls = []
+
+                def once_bad(assessment, config, now, _output=output):
+                    calls.append(assessment.state)
+                    if len(calls) == 1:
+                        return _output
+                    return real_render(assessment, config, now)
+
+                with mock.patch.object(notify, "render", once_bad):
+                    composition = compose(record_bytes())
+
+                self.assertEqual(["fresh", "unknown_result"], calls)
+                self.assertEqual("unknown_result", composition.record_state)
+                self.assertEqual("unknown", composition.systemd_result)
+                self.assertEqual(
+                    "[vicmap-database work] Scheduled run failed: result_unknown",
+                    composition.subject,
+                )
+                for needle in (*FAILURE_NEEDLES, "exit-code"):
+                    self.assertNotIn(needle, composition.body)
+                assert_bounded_ascii(self, composition)
+
+
+class NotifyConfigTest(unittest.TestCase):
+    """NOTIF-02, D-236, D-247: every bad ``[notify]`` value is config_invalid."""
+
+    def setUp(self) -> None:
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        self.root = Path(holder.name)
+        self.mailbox = load_config(write_config(self.root, table="")).mailbox
+
+    def load(self, table: str) -> NotifyConfig:
+        return load_notify_config(write_config(self.root, table=table))
+
+    def assert_invalid(self, table: str) -> None:
+        with self.assertRaises(AcquisitionFailure) as caught:
+            self.load(table)
+        self.assertEqual("config_invalid", caught.exception.code)
+
+    def test_a_valid_table_loads_with_the_mailbox_attached(self):
+        config = self.load(notify_table())
+
+        self.assertEqual(RECIPIENTS, config.recipients)
+        self.assertEqual("work", config.label)
+        self.assertEqual(3, config.renotify_days)
+        self.assertEqual(self.mailbox, config.mailbox)
+
+    def test_the_boundary_values_load(self):
+        for table in (
+            notify_table(recipients=["a@example.invalid"], label="a", renotify_days=1),
+            notify_table(
+                recipients=[f"r{n}@example.invalid" for n in range(10)],
+                label="x" * 32,
+                renotify_days=365,
+            ),
+        ):
+            self.load(table)
+
+    def test_a_missing_table_is_config_invalid(self):
+        self.assert_invalid("")
+
+    def test_an_extra_or_missing_key_is_config_invalid(self):
+        self.assert_invalid(notify_table() + 'sender = "x@example.invalid"\n')
+        self.assert_invalid(
+            '\n[notify]\nrecipients = ["a@example.invalid"]\nlabel = "work"\n'
+        )
+        self.assert_invalid('\n[notify]\nlabel = "work"\nrenotify_days = 3\n')
+
+    def test_a_bad_recipient_list_is_config_invalid(self):
+        mixed = self.mailbox.upper()
+        rows = {
+            "zero recipients": [],
+            "eleven recipients": [f"r{n}@example.invalid" for n in range(11)],
+            "duplicate": ["a@example.invalid", "a@example.invalid"],
+            "case-only duplicate": ["a@example.invalid", "A@Example.Invalid"],
+            "display name": ["Op <op@example.invalid>"],
+            "angle brackets": ["<op@example.invalid>"],
+            "carriage return": ["op@example.invalid\r"],
+            "line feed": ["op@example.invalid\nBcc: x@example.invalid"],
+            "embedded space": ["op @example.invalid"],
+            "no dot in domain": ["op@example"],
+            "two at signs": ["a@b@example.invalid"],
+            "empty string": [""],
+            "leading space": [" op@example.invalid"],
+            "non-ascii": ["op\u00e9@example.invalid"],
+            "comma list": ["a@example.invalid,b@example.invalid"],
+            "the mailbox": [self.mailbox],
+            "the mailbox in upper case": [mixed],
+            "the mailbox in mixed case": [self.mailbox.title()],
+            "the mailbox among others": ["a@example.invalid", self.mailbox],
+            "too long": ["a" * 250 + "@example.invalid"],
+            "not a string": [5],
+            "nested list": [["a@example.invalid"]],
+        }
+        for name, recipients in rows.items():
+            with self.subTest(name):
+                self.assert_invalid(notify_table(recipients=recipients))
+
+    def test_recipients_that_are_not_a_list_are_config_invalid(self):
+        for value in ('"a@example.invalid"', "5", "true", '{ a = "b" }'):
+            with self.subTest(value=value):
+                self.assert_invalid(
+                    f'\n[notify]\nrecipients = {value}\nlabel = "work"\nrenotify_days = 3\n'
+                )
+
+    def test_a_bad_label_is_config_invalid(self):
+        for label in ("Work", "a_b", "", "x" * 33, "a b", "w\u00e9", " work", "work\n", "a.b"):
+            with self.subTest(label=label):
+                self.assert_invalid(notify_table(label=label))
+
+    def test_a_label_that_is_not_a_string_is_config_invalid(self):
+        for value in ("5", "true", '["work"]'):
+            with self.subTest(value=value):
+                self.assert_invalid(
+                    f'\n[notify]\nrecipients = ["a@example.invalid"]\nlabel = {value}\n'
+                    "renotify_days = 3\n"
+                )
+
+    def test_a_bad_renotify_days_is_config_invalid(self):
+        for value in ("0", "366", "-1", "true", '"3"', "3.0", "1000000"):
+            with self.subTest(value=value):
+                self.assert_invalid(
+                    '\n[notify]\nrecipients = ["a@example.invalid"]\nlabel = "work"\n'
+                    f"renotify_days = {value}\n"
+                )
+
+    def test_a_broken_shared_contract_is_still_config_invalid(self):
+        path = write_config(self.root)
+        path.write_text(
+            path.read_text(encoding="utf-8").replace("[download]", "[downloadx]"),
+            encoding="utf-8",
+        )
+        with self.assertRaises(AcquisitionFailure):
+            load_notify_config(path)
 
 
 if __name__ == "__main__":
