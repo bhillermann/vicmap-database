@@ -1,89 +1,78 @@
 ---
 phase: 12-nixos-module
-reviewed: 2026-12-11T00:00:00Z
+reviewed: 2026-12-14T00:00:00Z
 depth: standard
-files_reviewed: 16
+files_reviewed: 5
 files_reviewed_list:
-  - flake.nix
   - nix/checks.nix
   - nix/module.nix
-  - nix/operator-wrapper.nix
-  - nix/opnix-stub.nix
-  - nix/secrets.nix
   - nix/vm-probe.py
-  - nix/vm-test.nix
-  - run_scheduled.py
-  - tests/test_report_modes.py
-  - tests/test_run_scheduled.py
-  - tests/test_scheduled.py
-  - tests/test_scheduled_state.py
   - vicmap_acquire/report.py
-  - vicmap_acquire/scheduled.py
   - vicmap_acquire/scheduled_state.py
 findings:
   critical: 0
-  warning: 3
+  warning: 2
   info: 4
-  total: 7
+  total: 6
 status: issues_found
 ---
 
 # Phase 12: Code Review Report
 
-**Reviewed:** 2026-12-11
-**Depth:** standard (static reading only; the flake was never evaluated)
-**Files Reviewed:** 16
+**Reviewed:** 2026-12-14
+**Depth:** standard (incremental re-review; regexes measured with `nix-instantiate --eval`, no check derivation built)
+**Files Reviewed:** 5
 **Status:** issues_found
 
 ## Summary
 
-I read the diff since 4502529 for every listed file and traced the security surfaces named in the brief.
+This is an incremental re-review of `nix/module.nix` and `nix/checks.nix` after fix commits 7570901 (WR-01), 2b81c8a (WR-02) and cbf5a71 (WR-03). I re-read both files in full and measured the new regexes against probe inputs with `nix-instantiate --eval`.
 
-- **Wrapper argument handling.** Arguments go to `systemd-run` as an argv array after `--`, never through `sh -c`. The `--c` to `--config` family, with and without `=value`, is refused in every position including after `--`. The `python` arm is covered by the same loop. I found no bypass. Every CLI that takes `--config` uses a plain long option with no short alias and no `fromfile_prefix_chars`.
-- **Secret leakage.** The module has no path that reads a secret value at evaluation time. `environmentFile` is refused if it is relative, has string context, or is under the store. The opnix path passes only credential IDs and file paths to `LoadCredential=`. `vicmap-with-secrets` prints nothing. The unit and `systemctl show` carry file paths, not values.
-- **Python changes.** The batch-lock stand-down relies on identity with the `_STOOD_DOWN` singleton, and `_execute` only ever returns that constant at that point. `write_state=False` is set only on the success path of `_execute`, so exceptions still take the failed-record route. `fchmod` before the first write means the report files are never visible at the wrong mode.
+**The three fixes are sound.**
 
-There are no blockers. The three warnings are robustness gaps in the eval-time guard rails the module claims to provide. The four info items are stale documentation and weak spots in the checks.
+- **WR-01, key denylist.** Probed names behave as the fix report claims. `pwd`, `pw`, `db_pw`, bare `key`, `ssh_keyfile`, `appkey`, `ssl_cert` and `client_cert` are refused. `keys`, `dbpw`, `primary_key` and `sslrootcert` are accepted. The `^` and `$` anchors inside the alternation work under Nix's regex engine. Values never appear in assertion messages; only dotted paths do.
+- **WR-02, `randomizedDelaySec`.** The `timespan` call is wired into the `scheduleCheck` derivation and its `Original` line reaches `$out`. In the `calendar` check the `30min` grep can only match the delay line, because the `4h` timeout line cannot contain it, so it is not vacuous. `runCommand` runs under `set -e`, so a failing `systemd-analyze` fails the build.
+- **WR-03, `dropDir` assertions.** Prefix matching goes through `within`, which splits on `/`. `/tmpfoo`, `/srv/nixos-drop` and `/var/lib/vicmap-database/vicmap.toml.bak` are correctly not matched. The `hiddenFromService` entries and the state-file names match `scheduled_state.py` and `scheduled.py`. A `dropDir` equal to the state dir is caught earlier, so a duplicate tmpfiles key never reaches evaluation.
+
+**Findings.**
+- **Newly found:** WR-04 and WR-05, both gaps in the new guard rails.
+- **Carried forward unchanged:** IN-01 (`scheduled_state.py`), IN-02 (`nix/checks.nix`, re-evaluated and still valid, line moved from 1113 to 1138), IN-03 (`nix/vm-probe.py`) and IN-04 (`report.py`, `scheduled_state.py`). I re-read the cited source for each and all still hold.
+- **Not re-reported:** WR-01 to WR-03 (fixed).
 
 ## Warnings
 
-### WR-01: The secret-key denylist misses common credential key names
+### WR-04: `dropDir` is not checked for whitespace or `%`, which systemd treats as separators and specifiers
 
-**File:** `nix/module.nix:29-31`
-**Issue:** `secretKeyPattern` matches `pass(word|wd)?`, `secret`, `token`, `credential`, `api[_-]?key`, `private[_-]?key`, `auth[_-]?id`, `client[_-]?id` and `tenant`. It does not match `pwd`, `pw`, bare `key`, `dsn`, `conninfo`, `connection_string`, `bearer`, `cert` or `sas`. The check is on key names only, never on values.
+**File:** `nix/module.nix:76-81, 541-543`
+**Issue:** `dropIsClean` accepts any absolute path whose components are non-empty and not `.` or `..`. A `dropDir` containing a space, for example `/srv/vicmap drop`, is rendered unquoted as `ReadWritePaths=/srv/vicmap drop` in the unit and as `-p ReadWritePaths=...` in the operator wrapper. systemd splits that value on whitespace into `/srv/vicmap` and `drop`. A missing `ReadWritePaths` entry without a `-` prefix fails namespace setup (exit 226/NAMESPACE) on every cycle, and the real drop folder is never writable. A `%` in the path is read as a unit specifier (for example `%h`, or `%` followed by an unknown character) and either mangles the path or fails the unit load.
 
-`settings` is rendered into a world-readable store file, and MOD-04 exists to stop that. A host that sets `settings.database.pwd = "..."` or `settings.database.dsn = "postgres://u:p@h/db"` passes every assertion and the secret lands in the store. The runtime loaders may later reject the unknown key, but by then the value is already in the store.
+The module's stated design is to refuse unusable `dropDir` values at evaluation, as WR-03 did for `/tmp` and the like. This is the same class of gap, and the shipped assertions pass these values.
 
-**Fix:** Widen the alternation and add a value-side check for URL-embedded credentials.
+**Fix:** Refuse any character systemd would reinterpret in a path, and add planted fixtures to `refusedDrop` in `nix/checks.nix`.
 ```nix
-secretKeyPattern =
-  ".*(pass(word|wd)?|pwd|(^|[_-])pw($|[_-])|secret|token|credential|api[_-]?key|private[_-]?key|(^|[_-])key($|[_-])|auth[_-]?id|client[_-]?id|tenant|dsn|conninfo|connection[_-]?string|bearer|cert).*";
+dropIsClean =
+  dropIsAbsolute
+  && builtins.match "[A-Za-z0-9._/+@=,-]+" cfg.dropDir != null  # no space, %, ", ', \, $
+  && builtins.all (part: part != "" && part != "." && part != "..") (builtins.tail dropParts);
 ```
-Add a second assertion that fails when any string leaf of `settings` matches `^[a-z+]+://[^/@\s]+:[^/@\s]+@`. Report only the dotted path. Add planted fixtures for `pwd` and `dsn` to `module-assertions` in `nix/checks.nix`.
+Update the `dropIsClean` message to say that only those characters are accepted. Add `"/srv/my drop"` and `"/srv/100%/drop"` to the `refusedDrop` list. Alternatively, quote the value in `ReadWritePaths` and escape `%` as `%%`, but that must be done identically in the unit and in `toRunArgs`.
 
-### WR-02: `scheduler.randomizedDelaySec` is not validated, although the module claims the schedule options are
+### WR-05: The URL-credential assertion misses password-only userinfo and false-positives on a `?` or `#` after the port
 
-**File:** `nix/module.nix:193-197, 529-541`
-**Issue:** `scheduleCheck` runs `systemd-analyze calendar` on `onCalendar` and `systemd-analyze timespan` on `timeout`. `randomizedDelaySec` is a bare `types.str` and is never checked. The `scheduleCheck` description says it validates "the schedule options" so that a bad value "fails the operator's own nixos-rebuild build (D-223)". A value such as `"1 hr 30"` or `"abc"` builds fine. At runtime systemd logs a parse warning and ignores the line, so the timer silently loses its jitter. For a low-traffic maintenance host this is harmless today, but it is an unguarded input that the docs say is guarded.
+**File:** `nix/module.nix:60`
+**Issue:** `urlCredentialPattern` is `[a-zA-Z][a-zA-Z0-9+.-]*://[^/@[:space:]]+:[^/@[:space:]]+@.*`. I measured it with `nix-instantiate --eval`.
 
-**Fix:** Add it to the same derivation, and reject `"0"` only if systemd rejects it.
+- **Missed.** `postgres://:pw@h/db` is not refused. The user part requires `+`, so an empty user fails to match. That is the standard form for Redis-style and token-only URLs (`redis://:password@host`), and the password lands in the world-readable store. `postgres://u:p/x@h` is also missed, but that one is not a valid URL because `/` in a password must be percent-encoded.
+- **False positive.** `https://h:8080?x=a@b` is refused. Nothing in the character classes stops at `?` or `#`, so a port followed by a query string containing `@` (a mailto-style value, say) is read as `user:port@`.
+
+The key-name check already covers the common cases, so this is a narrow gap, but the module advertises URL credentials as guarded (WR-01).
+
+**Fix:** Allow an empty user and stop the userinfo at `?` and `#`.
 ```nix
-systemd-analyze timespan ${lib.escapeShellArg cfg.scheduler.randomizedDelaySec} > delay.txt
+urlCredentialPattern =
+  "[a-zA-Z][a-zA-Z0-9+.-]*://[^/@?#[:space:]]*:[^/@?#[:space:]]+@.*";
 ```
-Add a negative fixture to the `calendar` check in `nix/checks.nix` and include the result in `$out`. Alternatively, narrow the option description to "OnCalendar and timeout" and drop the claim.
-
-### WR-03: The `dropDir` assertions miss paths the sandbox cannot serve and paths that collide with state files
-
-**File:** `nix/module.nix:49-58, 364-371, 484-489`
-**Issue:** Three cases pass `dropIsClean` and every later assertion and then fail at runtime or misbehave.
-
-1. `dropDir` under `/tmp` or `/var/tmp`. The sandbox sets `PrivateTmp=true`, so the unit sees an empty private tmp. `ReadWritePaths=/tmp/x` then fails namespace setup at start (exit 226/NAMESPACE) on every cycle. The `hiddenFromService` list covers `/home`, `/root` and `/run/user` but not these.
-2. `dropDir` inside `/proc`, `/sys`, `/dev` or `/nix`. These are read-only or private under the sandbox.
-3. `dropDir` equal to a file the state directory already owns, for example `${stateDir}/vicmap.toml`, `last-run.json`, `standing.json` or `.scheduled.lock`. These paths are not in `pipelineDirs`, so the assertion passes. tmpfiles then has a `d` rule and the `L+` rule on the same path, so one is dropped with a duplicate-line error.
-
-The failure is loud at runtime, but the module's stated design is to refuse unusable `dropDir` values at evaluation.
-
-**Fix:** Extend `hiddenFromService` with `"/tmp" "/var/tmp" "/proc" "/sys" "/dev" "/nix"`, and update the message and the `refusedDrop` list in `nix/checks.nix`. Add `"${stateDir}/vicmap.toml"` and the three state-file names to the refused set, or require `dropDir` inside the state directory to be a direct child other than the known filenames.
+Add `database.url = "redis://:${marker}@db.invalid"` to the planted fixtures. Add `download.mirror = "https://example.invalid:8080?contact=a@b"` to the accepted fixture in `module-assertions`.
 
 ## Info
 
@@ -95,14 +84,14 @@ The failure is loud at runtime, but the module's stated design is to refuse unus
 
 ### IN-02: The `calendar` check's weekday assertion is vacuous
 
-**File:** `nix/checks.nix:1113`
+**File:** `nix/checks.nix:1138`
 **Issue:** `grep -q "Mon..Fri" "$CUSTOM_CHECK" || grep -q "Mon" "$CUSTOM_CHECK" || fail ...`. The second alternative matches whenever the first does, and it also matches "Mon" in any normalized form. The `Mon..Fri` pin therefore adds nothing.
 **Fix:** Assert the exact normalized line, for example `grep -qx "  Normalized form: Mon..Fri *-*-* 03:30:00" "$CUSTOM_CHECK"`, and keep a single alternative.
 
 ### IN-03: The VM probe records unsalted SHA-256 of live secrets in a group-readable file
 
 **File:** `nix/vm-probe.py:129-136, 165`
-**Issue:** `identity` mode writes `sha256(value)` of all five secrets to `--out`. In the VM tests the values are 24 random bytes, so this is safe. The script ships in the repository and runs through the wrapper as the service user under `UMask=0027`. If someone ran it against a production host, the output would be a group-readable file in the state directory holding offline-checkable hashes of low-entropy values (tenant ID, client ID, loader role name). `check_psycopg` also connects with no `connect_timeout`, so a firewalled loopback would hang the probe unit until `TimeoutStartSec`.
+**Issue:** `identity` mode writes `sha256(value)` of all five secrets to `--out`. In the VM tests the values are 24 random bytes, so this is safe. The script ships in the repository and runs through the wrapper as the service user under `UMask=0027`. If someone ran it against a production host, the output would be a group-readable file in the state directory holding offline-checkable hashes of low-entropy values (tenant ID, client ID, loader role name). `check_psycopg` (line 81) also connects with no `connect_timeout`, so a firewalled loopback would hang the probe unit until `TimeoutStartSec`.
 **Fix:** State in the module docstring that the probe is for the VM test only. Write the output with mode 0600, or truncate the hash to a few bytes. Add `connect_timeout=10` to the conninfo string.
 
 ### IN-04: Report and standing files are now 0640 for every caller, not just the service
@@ -113,6 +102,6 @@ The failure is loud at runtime, but the module's stated design is to refuse unus
 
 ---
 
-_Reviewed: 2026-12-11_
+_Reviewed: 2026-12-14_
 _Reviewer: Claude (gsd-code-reviewer)_
 _Depth: standard_
