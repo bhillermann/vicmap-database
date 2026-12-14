@@ -2,19 +2,19 @@
 gsd_state_version: "1.0"
 milestone: v0.3
 milestone_name: Scheduling
-current_phase: 13 — Scoped Credential and Failure Email
+current_phase: 13
 current_phase_name: Scoped Credential and Failure Email
 status: executing
-stopped_at: Phase 13 context gathered
-last_updated: "2026-12-14T05:02:28.659Z"
-last_activity: 2026-12-11
-last_activity_desc: Phase 12 complete, transitioned to Phase 13
-state_head: 3024c25dd17eca6b1c9020d7719e01eb7a3a8f9b
+stopped_at: Completed 13-01-PLAN.md
+last_updated: "2026-12-14T06:26:36.916Z"
+last_activity: 2026-12-14
+last_activity_desc: Phase 13 execution started
+state_head: 79c3e7bf203a0da73ddd99ab088d6660265e0aaf
 progress:
   total_phases: 5
   completed_phases: 2
   total_plans: 22
-  completed_plans: 16
+  completed_plans: 17
   percent: 40
 ---
 
@@ -30,7 +30,7 @@ See: .planning/PROJECT.md (updated 2026-12-11)
 ## Position
 
 **Milestone:** v0.3 Scheduling
-**Current phase:** 13 — Scoped Credential and Failure Email
+**Current phase:** 13
 **Status:** Ready to execute
 
 ## Session Log
@@ -47,19 +47,19 @@ See: .planning/PROJECT.md (updated 2026-12-11)
 
 ## Current Position
 
-Phase: 13 (Scoped Credential and Failure Email) — READY TO EXECUTE
-Plan: Not started
+Phase: 13 (Scoped Credential and Failure Email) — EXECUTING
+Plan: 2 of 6
 Status: Ready to execute
-Last activity: 2026-12-11 — Phase 12 complete, transitioned to Phase 13
+Last activity: 2026-12-14 — Phase 13 execution started
 
 Progress: [████░░░░░░] 40% of v0.3 phases (2/5); 16/16 planned plans complete
 
 
 ## Session
 
-**Last session:** 2026-12-14T04:02:04.148Z
-**Stopped at:** Phase 13 context gathered
-**Resume file:** .planning/phases/13-scoped-credential-and-failure-email/13-CONTEXT.md
+**Last session:** 2026-12-14T06:26:36.793Z
+**Stopped at:** Completed 13-01-PLAN.md
+**Resume file:** None
 
 Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention now also covers `runs/` under RET-04 and D-216, so they become would_delete once 14 days old)
 
@@ -151,6 +151,7 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 | Phase 12 P04 | 13 min | 3 tasks | 5 files |
 | Phase 12 P05 | 16 min | 3 tasks | 3 files |
 | Phase 12 P06 | operator-gated | 3 tasks | 1 files |
+| Phase 13 P01 | 11 min | 3 tasks | 14 files |
 
 ## Decisions
 
@@ -357,6 +358,9 @@ Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09
 - [Phase 12]: SC5 decided PASS 8/8; unclassified_mail standing condition is a completion-scan condition, not a Graph/auth failure
 - [Phase 12]: SC5-8 proves the deployed client ID differs from the old tenant-wide one, not the RBAC scoping (Phase 13 owns 202/403)
 - [Phase 12]: OBS-2 recorded partial: opnix rotation during a running cycle remains unobserved on real hardware
+- [Phase 13]: D-240 implemented: last-run.json gains additive invocation_id; readers accept the 11-key and 12-key files
+- [Phase 13]: A record with any non-[A-Z0-9]{6} order ID (failed, standing or step) is untrusted as a whole: stale with no last_success
+- [Phase 13]: GraphMailer is send-only with no base class, checks send() is True, and passes request_retries=0 and timeout=30 to the O365 Account
 
 ### Pending Todos
 

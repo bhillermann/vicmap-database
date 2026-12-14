@@ -125,11 +125,11 @@ Plans:
   4. Sending cannot loop or mask a failure: `saveToSentItems=false`, the module rejects `automations@` as a recipient, the notify unit has no `OnFailure=` of its own, and a failed send is logged without changing the job's failure status. A repeated failure with the same fingerprint is not re-sent until the re-notify interval passes, and if de-duplication itself errors the email is still sent
   5. After the bounded retries (`Restart=on-failure` with a start limit) are exhausted, the failure notification still fires once, proven by a VM test
 
-**Plans**: 6 plans
+**Plans**: 1/6 plans executed
 
 Plans:
 **Wave 1**
-- [ ] 13-01-PLAN.md — Tracer: `invocation_id` in `last-run.json` (D-240), `vicmap-notify-failure` sends one Text email through `GraphMailer` with `saveToSentItems=false`, fresh/stale/unknown trust decision, `[notify]` loader, packaging (wave 1)
+- [x] 13-01-PLAN.md — Tracer: `invocation_id` in `last-run.json` (D-240), `vicmap-notify-failure` sends one Text email through `GraphMailer` with `saveToSentItems=false`, fresh/stale/unknown trust decision, `[notify]` loader, packaging (wave 1)
 
 **Wave 2** *(blocked on 13-01)*
 - [ ] 13-02-PLAN.md — Standing section, per-code hints with generic fallback and journal pointer (D-237, D-238); fingerprint de-dup with `notify-state.json` (D-246..D-249) (wave 2)
@@ -181,7 +181,7 @@ Phases execute in numeric order: 11 → 12 → 13 → 14 → 15
 |-------|-----------|----------------|--------|-----------|
 | 11. Packaged Scheduled Run | v0.3 | 10/10 | Complete    | 2026-12-07 |
 | 12. NixOS Module | v0.3 | 6/6 | Complete    | 2026-12-11 |
-| 13. Scoped Credential and Failure Email | v0.3 | 0/6 | Planned | - |
+| 13. Scoped Credential and Failure Email | v0.3 | 1/6 | In Progress | - |
 | 14. Database Server Readiness | v0.3 | 0/TBD | Not started | - |
 | 15. Operator-Resolved Orders | v0.3 | 0/TBD | Not started | - |
 
