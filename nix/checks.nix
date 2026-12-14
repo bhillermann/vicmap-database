@@ -239,6 +239,9 @@ let
     { services.onepassword-secrets.enable = true; }
   ] ++ extra);
   opnixFixture = withOpnix [ ];
+  opnixNotifyFixture = withOpnix [
+    { services.vicmap-database.notify = { enable = true; recipients = [ "operator@example.invalid" ]; }; }
+  ];
   opnixOverrideFixture = withOpnix [
     { services.vicmap-database.opnix.references.vicmapDatabaseO365AuthId = "op://other-vault/scoped-app/username"; }
   ];
@@ -251,6 +254,37 @@ let
     "vicmapDatabaseReaderPassword"
   ];
   secretMap = import ./secrets.nix;
+
+  # NOTIF-02 / D-236: the notifier's own loader on the rendered [notify] table.
+  # Compact separators so the output equals builtins.toJSON of the expected set.
+  notifyLoaderScript = pkgs.writeText "notify-loader.py" ''
+    import json
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, sys.argv[2])
+
+    from vicmap_acquire import config
+
+    loaded = config.load_notify_config(Path(sys.argv[1]))
+    print(
+        json.dumps(
+            {
+                "recipients": list(loaded.recipients),
+                "label": loaded.label,
+                "renotify_days": loaded.renotify_days,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    )
+  '';
+  # Sorted keys, as builtins.toJSON writes an attrset.
+  expectedNotify = {
+    recipients = [ "operator@example.invalid" ];
+    label = "work";
+    renotify_days = 3;
+  };
 
   # PKG-03 / SC3 (store side): planted markers in every accepted input, and a
   # mutant that leaks. A pure evaluation cannot see runtime file contents, so the
@@ -734,6 +768,34 @@ in
       }
       check default ${configOf defaultFixture}
       check override ${configOf loaderOverrideFixture}
+      # load_config and preflight tolerate the optional [notify] table.
+      check notify ${configOf notifyFixture}
+
+      # NOTIF-02: the real load_notify_config, through the same symlink, returns
+      # exactly the options set in the fixture.
+      notify_state=$(mktemp -d)
+      ln -s ${configOf notifyFixture} "$notify_state/vicmap.toml"
+      notify_actual=$(env -i ${package}/bin/vicmap-python ${notifyLoaderScript} \
+        "$notify_state/vicmap.toml" ${package}/lib/vicmap-database)
+      notify_expected='${builtins.toJSON expectedNotify}'
+      if [ "$notify_actual" != "$notify_expected" ]; then
+        echo "notify: loader returned $notify_actual, expected $notify_expected" >&2
+        exit 1
+      fi
+      echo "notify: $notify_actual"
+
+      # The default render has no [notify] table, so the loader refuses it.
+      default_state=$(mktemp -d)
+      ln -s ${configOf defaultFixture} "$default_state/vicmap.toml"
+      if env -i ${package}/bin/vicmap-python ${notifyLoaderScript} \
+        "$default_state/vicmap.toml" ${package}/lib/vicmap-database \
+        > default-notify.out 2> default-notify.err; then
+        echo "default: load_notify_config accepted a config with no [notify] table" >&2
+        exit 1
+      fi
+      grep -q "config_invalid" default-notify.err || {
+        echo "default: the refusal is not config_invalid:" >&2; cat default-notify.err >&2; exit 1
+      }
       touch $out
     '';
 
@@ -845,6 +907,9 @@ in
       namesIn = services: if builtins.isList services then services else builtins.attrNames services;
       ours = name: name == "vicmap-database" || name == "vicmap-database.service";
       overridden = opnixOverrideFixture.services.onepassword-secrets.secrets;
+      nu = notifyUnitOf opnixNotifyFixture;
+      notifyOpnix = opnixNotifyFixture.services.onepassword-secrets;
+      notifyOurs = name: name == "vicmap-database-notify" || name == "vicmap-database-notify.service";
       problems =
         expect "the real opnix module is missing"
           (opnixCfg.enable && opnixCfg.secretPaths != { })
@@ -872,6 +937,34 @@ in
             (!(builtins.any ours (namesIn opnixCfg.secrets.${name}.services))))
           (builtins.attrNames opnixCfg.secrets)
         ++ expect "opnix fixture has failed assertions" (failedMessages fx == [ ])
+        # NOTIF-02 / D-254b: the notify unit takes the service's secret source,
+        # and every O365 reference names the scoped registration.
+        ++ expect "opnix notify unit LoadCredential is not the service's"
+          (nu.serviceConfig.LoadCredential == serviceConfig.LoadCredential)
+        ++ expect "opnix notify unit ExecStart is not the launcher then the notifier"
+          (lib.hasPrefix "${builtins.head launcher} " nu.serviceConfig.ExecStart
+            && lib.hasSuffix "/bin/vicmap-notify-failure --config /var/lib/vicmap-database/vicmap.toml"
+              nu.serviceConfig.ExecStart
+            && nu.serviceConfig.ExecStart
+              == "${builtins.head launcher} ${config.package}/bin/vicmap-notify-failure --config /var/lib/vicmap-database/vicmap.toml")
+        ++ expect "opnix notify unit does not order after opnix-secrets.service"
+          (has nu.after "opnix-secrets.service" && has nu.wants "opnix-secrets.service")
+        ++ expect "opnix notify unit has an EnvironmentFile" (!(nu.serviceConfig ? EnvironmentFile))
+        ++ expect "vicmap-database-notify is in systemdIntegration.services"
+          (!(builtins.any notifyOurs notifyOpnix.systemdIntegration.services))
+        ++ lib.concatMap
+          (name: expect "vicmap-database-notify is in secrets.${name}.services"
+            (!(builtins.any notifyOurs (namesIn notifyOpnix.secrets.${name}.services))))
+          (builtins.attrNames notifyOpnix.secrets)
+        ++ expect "opnix notify fixture has failed assertions" (failedMessages opnixNotifyFixture == [ ])
+        ++ lib.concatMap
+          (entry: expect "secretMap ${entry.env} does not reference vicmap_database_365_credentials"
+            (lib.hasInfix "/vicmap_database_365_credentials/" entry.reference))
+          (builtins.filter (entry: has [ "O365_AUTH_ID" "O365_AUTH_SECRET" "TENANT_ID" ] entry.env) secretMap)
+        ++ lib.concatMap
+          (credential: expect "opnix secret ${credential} does not reference vicmap_database_365_credentials"
+            (lib.hasInfix "/vicmap_database_365_credentials/" opnixCfg.secrets.${credential}.reference))
+          [ "vicmapDatabaseO365AuthId" "vicmapDatabaseO365AuthSecret" "vicmapDatabaseTenantId" ]
         ++ expect "the override reference did not reach the opnix secret"
           (overridden.vicmapDatabaseO365AuthId.reference == "op://other-vault/scoped-app/username")
         ++ expect "the override changed another credential"
@@ -898,7 +991,11 @@ in
 
   # MOD-05 / T-12-08: the rendered unit file is parsed and scored by systemd
   # itself, offline, and its load-bearing lines are pinned.
-  unit-verify = pkgs.runCommand "vicmap-unit-verify"
+  unit-verify =
+    let
+      notifyUnitDir = notifyFixture.systemd.units."vicmap-database-notify.service".unit;
+    in
+    pkgs.runCommand "vicmap-unit-verify"
     { nativeBuildInputs = [ pkgs.systemd pkgs.gnugrep ]; }
     ''
       set -u
@@ -933,7 +1030,10 @@ in
         Type=oneshot TimeoutStartSec=4h X-RestartIfChanged=false X-StopIfChanged=false \
         LogRateLimitIntervalSec=0 UMask=0027 ProtectSystem=strict NoNewPrivileges=true \
         CapabilityBoundingSet= RestrictAddressFamilies=AF_UNIX \
-        RestrictAddressFamilies=AF_INET RestrictAddressFamilies=AF_INET6; do
+        RestrictAddressFamilies=AF_INET RestrictAddressFamilies=AF_INET6 \
+        Restart=on-failure RestartMode=direct RestartSec=30min \
+        "RestartPreventExitStatus=143 SIGTERM SIGKILL" StartLimitBurst=3 \
+        StartLimitIntervalSec=16h; do
         if ! grep -qxF -- "$line" "$unit"; then
           echo "missing unit line: $line" >&2; problems=1
         fi
@@ -948,6 +1048,45 @@ in
       if [ "$count" != 3 ]; then
         echo "expected 3 RestrictAddressFamilies lines, got $count" >&2; problems=1
       fi
+      if grep -q "^OnFailure=" "$unit"; then
+        echo "default unit has an OnFailure= line" >&2; problems=1
+      fi
+
+      # NOTIF-02 / D-244: the notify fixture's two units, parsed and scored by
+      # systemd itself. Both directories are on the unit path so the OnFailure=
+      # reference resolves.
+      mainunit=${unitDirOf notifyFixture}/vicmap-database.service
+      notifyunit=${notifyUnitDir}/vicmap-database-notify.service
+      test -f "$mainunit" || { echo "no unit file at $mainunit" >&2; exit 1; }
+      test -f "$notifyunit" || { echo "no unit file at $notifyunit" >&2; exit 1; }
+      export SYSTEMD_UNIT_PATH=${unitDirOf notifyFixture}:${notifyUnitDir}:${pkgs.systemd}/example/systemd/system
+      for file in "$mainunit" "$notifyunit"; do
+        if ! systemd-analyze --user verify --man=no "$file" 2> verify-notify.err; then
+          echo "systemd-analyze verify failed on $file:" >&2; cat verify-notify.err >&2; problems=1
+        fi
+        if grep -E "Unknown key name|Unknown lvalue|Failed to parse|Unknown section" verify-notify.err; then
+          echo "verify reported an unknown or unparsable key in $file" >&2; problems=1
+        fi
+      done
+      if ! systemd-analyze --user security --offline=true --threshold=35 "$notifyunit" \
+        > $out/security-notify.txt 2>&1; then
+        echo "systemd-analyze security is above the threshold of 3.5 for the notify unit:" >&2
+        cat $out/security-notify.txt >&2; problems=1
+      fi
+      grep "Overall exposure level" $out/security-notify.txt | tee $out/exposure-notify.txt
+      if ! grep -qxF -- "OnFailure=vicmap-database-notify.service" "$mainunit"; then
+        echo "missing unit line: OnFailure=vicmap-database-notify.service" >&2; problems=1
+      fi
+      for line in Type=oneshot TimeoutStartSec=2min UMask=0027 ProtectSystem=strict NoNewPrivileges=true; do
+        if ! grep -qxF -- "$line" "$notifyunit"; then
+          echo "missing unit line in the notify unit: $line" >&2; problems=1
+        fi
+      done
+      for prefix in OnFailure= Restart= MemoryDenyWriteExecute= SystemCallFilter= DynamicUser=; do
+        if grep -q "^$prefix" "$notifyunit"; then
+          echo "forbidden line in the notify unit: $prefix" >&2; problems=1
+        fi
+      done
       exit $problems
     '';
 
