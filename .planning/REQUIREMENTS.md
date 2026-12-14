@@ -40,9 +40,9 @@ Requirements for this milestone. Each maps to roadmap phases.
 ### Notification
 
 - [ ] **OPS-05**: When a scheduled run fails (including timeout, OOM or kill), the operator receives one failure email sent from `automations@` to the recipient addresses configured in `services.vicmap-database.notify.recipients`, triggered by a separate `OnFailure=` unit. No email is sent on success
-- [ ] **NOTIF-01**: The failure email is plain text built only from re-validated closed-vocabulary codes, validated order IDs, counts, the report directory name, the last-success time and fixed operator pointers. It never contains secrets, hosts, paths, URLs, senders, subjects, message IDs or journal text, proven by an independent differential/fuzz oracle
+- [x] **NOTIF-01**: The failure email is plain text built only from re-validated closed-vocabulary codes, validated order IDs, counts, the report directory name, the last-success time and fixed operator pointers. It never contains secrets, hosts, paths, URLs, senders, subjects, message IDs or journal text, proven by an independent differential/fuzz oracle
 - [ ] **NOTIF-02**: Sending is safe against loops and masking: `saveToSentItems=false`, the module rejects `automations@` as a recipient, the notify unit has no `OnFailure=` of its own, and a failed send is logged to the journal without changing the job's failure status
-- [ ] **NOTIF-03**: A repeated failure with the same fingerprint is not re-sent until a configurable re-notify interval passes, and if de-duplication itself errors, the email is still sent
+- [x] **NOTIF-03**: A repeated failure with the same fingerprint is not re-sent until a configurable re-notify interval passes, and if de-duplication itself errors, the email is still sent
 
 ### Retention
 
@@ -118,9 +118,9 @@ Which phases cover which requirements. Updated during roadmap creation.
 | CRED-01 | Phase 12 | Complete |
 | CRED-02 | Phase 13 | Pending |
 | OPS-05 | Phase 13 | Pending |
-| NOTIF-01 | Phase 13 | Pending |
+| NOTIF-01 | Phase 13 | Complete |
 | NOTIF-02 | Phase 13 | Pending |
-| NOTIF-03 | Phase 13 | Pending |
+| NOTIF-03 | Phase 13 | Complete |
 | RET-01 | Phase 11 | Complete |
 | RET-02 | Phase 11 | Complete |
 | RET-03 | Phase 11 | Complete |
