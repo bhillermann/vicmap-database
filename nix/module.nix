@@ -236,6 +236,42 @@ in
         description = "RandomizedDelaySec of the timer; 0 keeps the run time exact.";
       };
 
+      # D-244: bounded retries on the scheduled unit.
+      retries = lib.mkOption {
+        type = lib.types.ints.between 0 5;
+        default = 2;
+        description = ''
+          A failed run is retried this many times (Restart=on-failure with
+          RestartMode=direct), so the failure email fires once, after the last
+          attempt (D-244). A run that hit TimeoutStartSec is never retried
+          (D-245). 0 turns retries off and renders no Restart or start-limit
+          setting, so a hand start behaves as before. A hand-started
+          systemctl start waits for the whole chain.
+        '';
+      };
+
+      retryDelay = lib.mkOption {
+        type = lib.types.nonEmptyStr;
+        default = "30min";
+        description = ''
+          RestartSec between attempts (D-244). The failure email arrives about
+          this long after the last attempt fails, because the start limit only
+          refuses the next start when it fires.
+        '';
+      };
+
+      retryWindow = lib.mkOption {
+        type = lib.types.nonEmptyStr;
+        default = "16h";
+        description = ''
+          StartLimitIntervalSec. It must exceed (retries + 1) x (timeout +
+          retryDelay), 13.5 h for the defaults, or retries never exhaust and no
+          email is sent. It should stay below the timer's shortest gap between
+          elapses, or a following night's start can be refused with
+          start-limit-hit.
+        '';
+      };
+
       user = lib.mkOption {
         type = lib.types.str;
         default = "vicmap-database";
@@ -256,6 +292,40 @@ in
           "vicmap-database" for the default user, otherwise the group of scheduler.user
         '';
         description = "The service group (D-222: the group of scheduler.user by default).";
+      };
+    };
+
+    notify = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Run vicmap-database-notify.service when the scheduled run fails after
+          its retries (OnFailure=), emailing the recipients through the scoped
+          Graph credential. Off by default: no recipient has a sensible default.
+        '';
+      };
+
+      recipients = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [ "operator@example.com" ];
+        description = ''
+          Plain addresses to email on failure. Never the [mailbox] sending
+          address (validated at evaluation and again by the loader).
+        '';
+      };
+
+      label = lib.mkOption {
+        type = lib.types.str;
+        default = "vicmap-database";
+        description = "Short name for this host in the email subject (D-236).";
+      };
+
+      renotifyDays = lib.mkOption {
+        type = lib.types.ints.between 1 365;
+        default = 3;
+        description = "Days before an identical failure is emailed again (D-247).";
       };
     };
 
@@ -356,6 +426,15 @@ in
     services.vicmap-database.settings = lib.mkMerge [
       (lib.mapAttrsRecursive (_: lib.mkDefault) repositoryDefaults)
       { operator_zips.drop_dir = lib.mkDefault cfg.dropDir; }
+      # Normal priority (13-RESEARCH Pitfall 7): the repository vicmap.toml keeps
+      # the [notify] table commented out.
+      (lib.mkIf cfg.notify.enable {
+        notify = {
+          recipients = cfg.notify.recipients;
+          label = cfg.notify.label;
+          renotify_days = cfg.notify.renotifyDays;
+        };
+      })
     ];
 
     # MOD-04 / D-221: evaluation refuses secret-bearing configuration. Messages
@@ -638,6 +717,14 @@ in
       # symlink is read by steps that start after the switch.
       restartIfChanged = false;
       stopIfChanged = false;
+      # D-244: OnFailure= fires once, after the retries are exhausted.
+      onFailure = lib.optional cfg.notify.enable "vicmap-database-notify.service";
+      # D-244: the start limit counts the attempts. Timespan strings in [Unit];
+      # not the integer-typed startLimit* options.
+      unitConfig = lib.optionalAttrs (cfg.scheduler.retries > 0) {
+        StartLimitBurst = cfg.scheduler.retries + 1;
+        StartLimitIntervalSec = cfg.scheduler.retryWindow;
+      };
       serviceConfig = cfg.sandbox // {
         Type = "oneshot";
         # The symlink path, never the store target (D-213, D-219).
@@ -651,6 +738,40 @@ in
         # run_scheduled to forward SIGTERM and write its killed record after a
         # TimeoutStartSec expiry (D-203, 12-RESEARCH Pitfall 11).
         TimeoutStopSec = "5min";
+      }
+      # Service-only, never in sandbox: a hand run through the wrapper never
+      # retries. RestartMode=direct keeps OnFailure= from firing between attempts
+      # (13-RESEARCH finding 1). RestartPreventExitStatus (D-245, finding 4,
+      # Pitfall 5): run_scheduled exits 143 after forwarding SIGTERM, and a
+      # process that dies of SIGTERM or is SIGKILLed after TimeoutStopSec is not
+      # retried either, so a timeout never becomes a second 4 h run. Side effect
+      # (assumption A8): a main-process OOM kill is not retried.
+      // lib.optionalAttrs (cfg.scheduler.retries > 0) {
+        Restart = "on-failure";
+        RestartMode = "direct";
+        RestartSec = cfg.scheduler.retryDelay;
+        RestartPreventExitStatus = "143 SIGTERM SIGKILL";
+      };
+    };
+
+    # NOTIF-02: the failure email, a separate oneshot reached only through
+    # OnFailure=. Built from the shared sandbox (D-217: same user, hardening,
+    # state directory and secret source), so it reads the same O365 names. It
+    # has no OnFailure=, no Restart, no timer and no wantedBy, so its exit
+    # status never changes the job's result.
+    systemd.services.vicmap-database-notify = lib.mkIf cfg.notify.enable {
+      description = "vicmap-database failure email";
+      wantedBy = [ ];
+      after = [ "network-online.target" ] ++ lib.optional cfg.opnix.enable "opnix-secrets.service";
+      wants = [ "network-online.target" ] ++ lib.optional cfg.opnix.enable "opnix-secrets.service";
+      restartIfChanged = false;
+      serviceConfig = cfg.sandbox // {
+        Type = "oneshot";
+        ExecStart =
+          lib.concatMapStrings (command: "${command} ") launcher
+          + "${cfg.package}/bin/vicmap-notify-failure --config ${configPath}";
+        TimeoutStartSec = "2min";
+        SyslogIdentifier = "vicmap-database-notify";
       };
     };
 

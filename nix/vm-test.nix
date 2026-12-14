@@ -119,6 +119,9 @@ in
         # A runtime path, written by the test below: no secret value exists in
         # any store path (T-12-04).
         environmentFile = "/run/keys/vicmap-database.env";
+        # 13-RESEARCH Pitfall 8: this script starts the unit several times and
+        # expects each failing start to return at once, so no retry chain.
+        scheduler.retries = 0;
       };
 
       # Graph, the token endpoint and S3 resolve to this machine, where nothing
@@ -477,6 +480,8 @@ in
       services.vicmap-database = {
         enable = true;
         opnix.enable = true;
+        # 13-RESEARCH Pitfall 8: each failing start must return at once.
+        scheduler.retries = 0;
       };
 
       networking.hosts."127.0.0.1" = [
@@ -608,6 +613,124 @@ in
 
       # (d) SC3, value level, for the opnix source.
       planted_scan(["/run/opnix-stub", "/var/lib/opnix/secrets"])
+    '';
+  };
+
+  # MOD-06 / NOTIF-02 / D-244 / D-245 at runtime: bounded retries, then one
+  # OnFailure= start of the real notifier on the pinned systemd. Graph is
+  # unreachable, so every attempt fails fast and the send itself fails: the VM
+  # proves the trigger, the single run and the failed-send path, never a
+  # delivered email (that is 13-01's fake-account tests and 13-06's live send).
+  vm-notify = pkgs.testers.runNixOSTest {
+    name = "vicmap-database-notify";
+
+    nodes.machine = { ... }: {
+      imports = [ self.nixosModules.default ];
+
+      services.vicmap-database = {
+        enable = true;
+        environmentFile = "/run/keys/vicmap-database.env";
+        # The window (15 min) exceeds the chain: three fast attempts and two
+        # 2 s delays (13-RESEARCH Pitfall 2).
+        scheduler = {
+          retries = 2;
+          retryDelay = "2s";
+          retryWindow = "15min";
+          timeout = "120s";
+        };
+        notify = {
+          enable = true;
+          recipients = [ "operator@example.invalid" ];
+          label = "vm-test";
+        };
+      };
+
+      networking.hosts."127.0.0.1" = [
+        "login.microsoftonline.com"
+        "graph.microsoft.com"
+        "s3.ap-southeast-2.amazonaws.com"
+      ];
+
+      virtualisation.memorySize = 2048;
+    };
+
+    testScript = ''
+      import json
+
+      state = "/var/lib/vicmap-database"
+
+      ${commonHelpers}
+
+      def notify_lines():
+          return [
+              json.loads(line)
+              for line in machine.succeed(
+                  "journalctl -u vicmap-database-notify.service -o cat --no-pager"
+              ).splitlines()
+              if line.startswith("{") and '"event":"notify_finished"' in line
+          ]
+
+      machine.wait_for_unit("multi-user.target")
+
+      machine.succeed(r"""
+      mkdir -p /run/keys
+      umask 077
+      for name in O365_AUTH_ID O365_AUTH_SECRET TENANT_ID VICMAP_DB_PASSWORD VICMAP_READER_PASSWORD; do
+        printf '%s=%s\n' "$name" "$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+      done > /run/keys/vicmap-database.env
+      """)
+
+      unit = machine.succeed("cat /etc/systemd/system/vicmap-database.service")
+      for line in (
+          "OnFailure=vicmap-database-notify.service",
+          "Restart=on-failure",
+          "RestartMode=direct",
+          "StartLimitBurst=3",
+      ):
+          assert line in unit.splitlines(), (line, unit)
+
+      # Scenario A (MOD-06, D-244, D-240): three attempts, then one notification.
+      machine.succeed("systemctl start --no-block vicmap-database.service")
+      machine.wait_until_succeeds(
+          "journalctl -u vicmap-database-notify.service -o cat --no-pager"
+          " | grep -cF '\"event\":\"notify_finished\"' | grep -qx 1",
+          timeout=600,
+      )
+      machine.sleep(10)
+      lines = notify_lines()
+      assert len(lines) == 1, lines
+      finished = run_finished_lines()
+      print("scenario A run_finished outcomes:", [entry.get("outcome") for entry in finished])
+      assert len(finished) == 3, finished
+
+      service = show("vicmap-database.service", "Result", "ActiveState")
+      print("scenario A service:", service)
+      assert service["Result"] == "start-limit-hit", service
+      assert service["ActiveState"] == "failed", service
+
+      notified = lines[0]
+      print("scenario A notify_finished:", notified)
+      assert notified["outcome"] == "failed", notified
+      assert notified["failure_code"] == "notify_send_failed", notified
+      assert notified["record_state"] == "fresh", notified
+      assert notified["systemd_result"] == "start-limit-hit", notified
+
+      unit_notify = show(
+          "vicmap-database-notify.service", "OnFailure", "Restart", "User", "Result"
+      )
+      print("scenario A notify unit:", unit_notify)
+      assert unit_notify["OnFailure"] == "", unit_notify
+      assert unit_notify["Restart"] == "no", unit_notify
+      assert unit_notify["User"] == "vicmap-database", unit_notify
+      assert unit_notify["Result"] == "exit-code", unit_notify
+
+      # D-249: only a confirmed send writes de-dup state, and none can succeed here.
+      machine.succeed(f"test ! -e {state}/notify-state.json")
+
+      last_run = json.loads(machine.succeed(f"cat {state}/last-run.json"))
+      props = show("vicmap-database.service", "InvocationID", "NRestarts")
+      print("scenario A last-run invocation_id:", last_run.get("invocation_id"))
+      print("scenario A service InvocationID/NRestarts:", props)
     '';
   };
 }
