@@ -86,6 +86,22 @@ report_dir = "reports"
 # ingested file is removed from the folder once its artifact and provenance
 # sidecar are committed; anything refused or ignored is left in place.
 
+# D-236, D-247, NOTIF-02: an optional notify table, read only by
+# `notify_failure.py` (the failure email, `vicmap-notify-failure`), holds exactly
+# three keys. The NixOS module renders this table from
+# services.vicmap-database.notify.* only when notify.enable is set, so this
+# tracked file keeps it commented and a development checkout sends nothing.
+# recipients is one to ten distinct plain addresses (no display names); the
+# [mailbox] address above is refused as a recipient (NOTIF-02), because the
+# message is sent from it. label names the deployment in the subject and
+# matches [a-z0-9-]{1,32} (D-236). renotify_days is how many days a repeat of
+# the same failure waits before it is emailed again (D-247, 1 to 365; the module
+# default is 3).
+# [notify]
+# recipients = ["operator@example.invalid"]
+# label = "vicmap-database"
+# renotify_days = 3
+
 # D-211: the scheduled run's retention and escalation policy. It is read only
 # by run_scheduled.py and prune_artifacts.py, and the Phase 12 module settings
 # render into it; it carries exactly these five integers and nothing else

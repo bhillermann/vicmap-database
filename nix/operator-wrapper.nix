@@ -8,7 +8,7 @@
 # the symlinked config (D-219). The wrapper is root-only (D-218).
 #
 # It lives in the module and never in packages.default (the package pins exactly
-# 13 binaries and no secret name).
+# 14 binaries and no secret name).
 #
 # `systemdRun` is a parameter only so a check can substitute a recording stub;
 # the shipped wrapper calls pkgs.systemd by absolute path.

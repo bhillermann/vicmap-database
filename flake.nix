@@ -128,6 +128,7 @@
           "check_baseline"
           "discover_order"
           "ingest_zip"
+          "notify_failure"
           "prune_artifacts"
           "prune_staging"
           "publish_order"

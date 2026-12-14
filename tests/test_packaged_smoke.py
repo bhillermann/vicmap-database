@@ -45,6 +45,7 @@ CLI_SCRIPTS = (
     "check_baseline",
     "discover_order",
     "ingest_zip",
+    "notify_failure",
     "prune_artifacts",
     "prune_staging",
     "publish_order",
@@ -143,10 +144,10 @@ class _TemporaryDirectoriesCase(unittest.TestCase):
 
 
 class WrapperSetTest(_TemporaryDirectoriesCase):
-    def test_bin_holds_exactly_the_thirteen_expected_names(self):
+    def test_bin_holds_exactly_the_fourteen_expected_names(self):
         names = sorted(path.name for path in (_PACKAGE_OUT / "bin").iterdir())
         self.assertEqual(list(EXPECTED_BINARIES), names)
-        self.assertEqual(13, len(names))
+        self.assertEqual(14, len(names))
 
     def test_the_wrapped_scripts_are_exactly_the_repository_clis(self):
         tracked = subprocess.run(
@@ -191,6 +192,26 @@ class EnvIStartupTest(_TemporaryDirectoriesCase):
                 result = _packaged(binary, "--help", cwd=cwd)
                 self.assertEqual(0, result.returncode, result.stderr)
                 self.assertIn("usage:", result.stdout)
+
+
+class PackagedNotifyFailureTest(_TemporaryDirectoriesCase):
+    def test_without_a_notify_table_it_fails_closed_under_an_empty_environment(self):
+        # OPS-05: the packaged notifier starts outside the dev shell, with no
+        # environment at all, and without a [notify] table it prints one closed
+        # line and exits 1 rather than sending anything.
+        root = self.make_dir()
+        config = root / "vicmap.toml"
+        shutil.copyfile(REPO_ROOT / "vicmap.toml", config)
+
+        result = _packaged("vicmap-notify-failure", "--config", str(config), cwd=self.make_dir())
+
+        self.assertEqual(1, result.returncode, result.stderr)
+        lines = result.stdout.splitlines()
+        self.assertEqual(1, len(lines), result.stdout)
+        event = json.loads(lines[-1])
+        self.assertEqual("notify_finished", event["event"])
+        self.assertEqual("failed", event["outcome"])
+        self.assertEqual("notify_config_invalid", event["failure_code"])
 
 
 _PROBE = """

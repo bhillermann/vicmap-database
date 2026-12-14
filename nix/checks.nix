@@ -571,8 +571,8 @@ let
         wrapper = fixture["wrapper"]
         launcher = fixture["launcher"]
         subcommands = [name.replace("_", "-") for name in fixture["clis"]] + ["python"]
-        if len(fixture["clis"]) != 12:
-            problem("%s: expected 12 packaged CLIs, got %d" % (label, len(fixture["clis"])))
+        if len(fixture["clis"]) != 13:
+            problem("%s: expected 13 packaged CLIs, got %d" % (label, len(fixture["clis"])))
 
         # Dispatch: every CLI and python, by its hyphenated name.
         for sub in subcommands:
