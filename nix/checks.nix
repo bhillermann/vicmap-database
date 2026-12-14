@@ -1068,6 +1068,17 @@ in
       ++ planted "mailbox.client_secret" "mailbox.client_secret" { mailbox.client_secret = marker; }
       ++ planted "tenant_id" "tenant_id" { tenant_id = marker; }
       ++ planted "mailbox.apiKey" "mailbox.apiKey" { mailbox.apiKey = marker; }
+      # WR-01: names the first denylist missed, a URL credential in a value, and
+      # names that merely contain key or cert as a word part must stay accepted.
+      ++ planted "database.pwd" "database.pwd" { database.pwd = marker; }
+      ++ planted "database.dsn" "database.dsn" { database.dsn = marker; }
+      ++ planted "database.conninfo" "database.conninfo" { database.conninfo = marker; }
+      ++ planted "url credential in a value" "database.url" { database.url = "postgres://loader:${marker}@db.invalid/vicmap"; }
+      ++ accepted "non-secret key names" (withSettings {
+        database.primary_key = "pfi";
+        database.sslrootcert = "/etc/ssl/certs/ca.pem";
+        download.mirror = "https://example.invalid/data";
+      })
       ++ refusedEnv "store path" "${pkgs.writeText "e" "x"}"
       ++ refusedEnv "relative" "relative/env"
       ++ refusedEnv "dash prefix" "-/run/keys/x"

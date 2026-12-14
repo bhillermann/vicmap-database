@@ -26,8 +26,16 @@ let
   # MOD-04: the key-name denylist. 12-RESEARCH measured 0 hits on all 54 real
   # keys of vicmap.toml and hits on the planted ones. builtins.match is anchored
   # POSIX ERE with no (?i): lowercase the name and wrap the pattern in .*( ).*.
+  # Short or generic words (pw, sas, cert, key) only count as a whole
+  # underscore/hyphen-separated segment, and a bare `key` only counts as the
+  # whole name or after a credential-ish prefix, so primary_key, sslrootcert and
+  # the like are not refused (WR-01). Connection strings (dsn, conninfo) are
+  # refused by name; a URL with embedded credentials is refused by value below.
   secretKeyPattern =
-    ".*(pass(word|wd)?|secret|token|credential|api[_-]?key|private[_-]?key|auth[_-]?id|client[_-]?id|tenant).*";
+    ".*(pass(word|wd)?|pwd|(^|[_-])pw($|[_-])|secret|token|credential|api[_-]?key|private[_-]?key"
+    + "|^key$|(access|signing|encryption|auth|license|shared|ssh|master|app|account|storage)[_-]?key"
+    + "|auth[_-]?id|client[_-]?id|tenant|dsn|conninfo|connection[_-]?string|bearer"
+    + "|(^|[_-])cert($|[_-])|(^|[_-])sas($|[_-])).*";
   isSecretKey = name: builtins.match secretKeyPattern (lib.toLower name) != null;
 
   # Dotted paths of every secret-looking attribute name at any depth, walking
@@ -45,6 +53,23 @@ let
     else
       [ ];
   secretPaths = secretKeyPaths [ ] cfg.settings;
+
+  # WR-01: a credential can also hide in a value, as userinfo in a URL such as
+  # postgres://user:pw@host/db. Dotted paths of every string leaf that looks like
+  # that; the path only, never the value.
+  urlCredentialPattern = "[a-zA-Z][a-zA-Z0-9+.-]*://[^/@[:space:]]+:[^/@[:space:]]+@.*";
+  urlCredentialPaths = path: value:
+    if builtins.isAttrs value then
+      lib.concatLists (lib.mapAttrsToList
+        (name: inner: urlCredentialPaths (path ++ [ name ]) inner)
+        value)
+    else if builtins.isList value then
+      lib.concatMap (urlCredentialPaths path) value
+    else if builtins.isString value && builtins.match urlCredentialPattern value != null then
+      [ (lib.concatStringsSep "." path) ]
+    else
+      [ ];
+  urlCredentialSettingPaths = urlCredentialPaths [ ] cfg.settings;
 
   # D-221 within D-135/D-152: path algebra on strings, mirroring the runtime
   # validator in vicmap_acquire/config.py.
@@ -326,6 +351,15 @@ in
         message =
           "services.vicmap-database: settings has secret-looking keys: "
           + lib.concatStringsSep ", " secretPaths
+          + ". Secrets never go in settings (the store is world-readable); "
+          + "supply them through environmentFile or opnix.";
+      }
+      {
+        assertion = urlCredentialSettingPaths == [ ];
+        message =
+          "services.vicmap-database: settings has URL values with embedded "
+          + "credentials (scheme://user:password@host) at: "
+          + lib.concatStringsSep ", " urlCredentialSettingPaths
           + ". Secrets never go in settings (the store is world-readable); "
           + "supply them through environmentFile or opnix.";
       }
