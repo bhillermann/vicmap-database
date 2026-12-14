@@ -468,7 +468,7 @@ def read_standing(config_root: Path) -> dict[tuple[str, str | None], datetime]:
 
 
 def write_standing(config_root: Path, state: StandingState) -> None:
-    """Replace ``config_root/standing.json`` with ``state`` (mode 0600).
+    """Replace ``config_root/standing.json`` with ``state`` (mode ``STANDING_MODE``, 0640).
 
     Conditions are written sorted by (code, key) in canonical JSON, through
     the same atomic idiom as ``last-run.json``. A state this module would
