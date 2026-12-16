@@ -334,10 +334,35 @@ HINTS: Mapping[str, str] = MappingProxyType(
 GENERIC_HINT = "No specific hint for this code; check the journal for this run."
 
 
+# WR-03: words that mark a project remediation hint as advice to run something by
+# hand: the entry-point names (rendered with spaces, since the hint text has its
+# underscores turned into spaces), the project and database-schema name, and
+# "rerun", which is wrong for an unattended scheduled job. The email never
+# renders such a hint; it falls back to :data:`GENERIC_HINT` instead.
+_HAND_RUN_MARKERS = (
+    "adopt tables",
+    "check baseline",
+    "discover order",
+    "ingest zip",
+    "notify failure",
+    "prune artifacts",
+    "prune staging",
+    "publish order",
+    "read mailbox",
+    "run baseline",
+    "run scheduled",
+    "show audit",
+    "stage order",
+    "rerun",
+    "vicmap",
+)
+
+
 def hint_for(code: str) -> str:
     """The hint for a closed code (D-238): the fixed table, else the project's
     own remediation hint for a ``ReasonCode`` value (underscores read as
-    spaces), else :data:`GENERIC_HINT`. It never raises."""
+    spaces) unless it names a hand-run command (WR-03), else
+    :data:`GENERIC_HINT`. It never raises."""
 
     hint = HINTS.get(code)
     if hint is not None:
@@ -346,7 +371,11 @@ def hint_for(code: str) -> str:
         reason = evidence.ReasonCode(code)
     except ValueError:
         return GENERIC_HINT
-    return evidence.remediation_hint(reason).replace("_", " ")
+    rendered = evidence.remediation_hint(reason).replace("_", " ")
+    lowered = " ".join(rendered.lower().replace("-", " ").split())
+    if any(marker in lowered for marker in _HAND_RUN_MARKERS):
+        return GENERIC_HINT
+    return rendered
 
 
 def _date(value: datetime | None) -> str:

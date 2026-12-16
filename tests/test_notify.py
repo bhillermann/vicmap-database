@@ -1309,18 +1309,20 @@ class HintTableTest(unittest.TestCase):
     """T-13-08: every hint is fixed text from a narrow charset with no command,
     path, host, URL or address (D-238)."""
 
-    def assert_clean(self, code: str, hint: str, *, project_name_allowed=False) -> None:
+    def assert_clean(self, code: str, hint: str) -> None:
         self.assertTrue(_HINT_CHARSET.fullmatch(hint), f"{code}: {hint!r}")
         self.assertLessEqual(len(hint), 120, code)
         lowered = hint.lower()
-        if not project_name_allowed:
-            # Our own table never names the project; two existing ReasonCode
-            # remediation hints do (recorded in the 13-02 summary).
-            self.assertNotIn("vicmap", lowered, code)
+        # WR-03: a hint never names the project, and never advises a hand run.
+        self.assertNotIn("vicmap", lowered, code)
+        self.assertNotIn("rerun", lowered, code)
         for forbidden in (*_FORBIDDEN_IN_HINTS, *_CLI_NAMES):
             self.assertNotIn(forbidden, lowered, f"{code}: {hint!r}")
         for name in _CLI_NAMES:
+            # The rendered text has its underscores turned into spaces, so the
+            # spaced and hyphenated spellings are the ones that can occur.
             self.assertNotIn(name.replace("_", "-"), lowered, f"{code}: {hint!r}")
+            self.assertNotIn(name.replace("_", " "), lowered, f"{code}: {hint!r}")
 
     def test_the_key_set_is_the_frozen_snapshot(self):
         self.assertEqual(_FROZEN_HINT_KEYS, frozenset(notify.HINTS))
@@ -1331,13 +1333,54 @@ class HintTableTest(unittest.TestCase):
                 self.assert_clean(code, hint)
 
     def test_every_reason_code_hint_follows_the_same_rule(self):
+        generic = 0
         for reason in evidence.ReasonCode:
             with self.subTest(code=reason.value):
                 hint = notify.hint_for(reason.value)
                 if reason.value in notify.HINTS:
                     continue
-                self.assertNotEqual(notify.GENERIC_HINT, hint)
-                self.assert_clean(reason.value, hint, project_name_allowed=True)
+                self.assert_clean(reason.value, hint)
+                # WR-03: the expectation is derived here, from this file's own
+                # name list, not from the notifier's marker tuple.
+                raw = evidence.remediation_hint(reason).replace("_", " ")
+                names_a_hand_run = any(
+                    marker in raw.lower()
+                    for marker in ("vicmap", "rerun", *(n.replace("_", " ") for n in _CLI_NAMES))
+                )
+                if names_a_hand_run:
+                    generic += 1
+                    self.assertEqual(notify.GENERIC_HINT, hint)
+                else:
+                    self.assertEqual(raw, hint)
+        # The rule is not vacuous: at least the reviewed hints are replaced.
+        self.assertGreaterEqual(generic, 5)
+
+    def test_the_hint_check_rejects_a_hand_run_command(self):
+        # Mutation test for WR-03: the check itself must fail on the rendered
+        # (spaced) spelling, which the old underscore-only check could not see.
+        for hint in (
+            "run adopt tables from an interactive terminal",
+            "rerun adopt tables to review the current state",
+            "review the run directory then rerun publish to resume",
+            "inspect vicmap and vicmap audit then stage a fresh run",
+            "download it with read mailbox while the link is estimated live",
+            "use run-scheduled by hand",
+        ):
+            with self.subTest(hint=hint), self.assertRaises(AssertionError):
+                self.assert_clean("mutation", hint)
+        self.assert_clean("control", "review non secret configuration")
+
+    def test_hand_run_hints_render_as_the_generic_hint(self):
+        for code in (
+            "adopt_not_interactive",
+            "adopt_target_changed",
+            "pub_target_unowned",
+            "pub_summary_failed",
+            "pub_generation_ambiguous",
+            "zip_order_downloadable",
+        ):
+            with self.subTest(code=code):
+                self.assertEqual(notify.GENERIC_HINT, notify.hint_for(code))
 
     def test_the_generic_hint_follows_the_same_rule(self):
         self.assert_clean("generic", notify.GENERIC_HINT)
