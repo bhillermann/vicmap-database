@@ -184,6 +184,22 @@ class NotifyTracerTest(unittest.TestCase):
     def write_record(self, **overrides) -> None:
         scheduled_state.write_last_run(self.root, build_record(**overrides))
 
+    def test_a_broken_unrelated_config_section_still_sends_the_email(self):
+        # WR-02: a config fault in [download] is the likeliest reason the run
+        # failed, and the operator must still hear about it.
+        self.config.write_text(
+            self.config.read_text(encoding="utf-8").replace("[download]", "[downloadx]"),
+            encoding="utf-8",
+        )
+        self.write_record()
+        factory = _Factory()
+
+        code, stdout = run_main(self.config, factory)
+
+        self.assertEqual(0, code)
+        self.assertEqual(1, len(factory.accounts[0].messages))
+        self.assertEqual("sent", json.loads(stdout.splitlines()[-1])["outcome"])
+
     def test_a_fresh_failed_record_sends_one_text_email_to_every_recipient(self):
         self.write_record()
         factory = _Factory()
@@ -1030,14 +1046,47 @@ class NotifyConfigTest(unittest.TestCase):
                     f"renotify_days = {value}\n"
                 )
 
-    def test_a_broken_shared_contract_is_still_config_invalid(self):
+    def test_a_broken_unrelated_section_does_not_stop_the_notifier_loading(self):
+        # WR-02: the notifier reads the sending address and [notify] only, so a
+        # fault in another section must not silence the failure email.
+        for name, replacement in (
+            ("[download]", "[downloadx]"),
+            ("[extraction]", "[extractionx]"),
+            ("[database]", "[databasex]"),
+        ):
+            with self.subTest(section=name):
+                path = write_config(self.root)
+                path.write_text(
+                    path.read_text(encoding="utf-8").replace(name, replacement),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(AcquisitionFailure):
+                    load_config(path)  # the full contract really is broken
+                config = load_notify_config(path)
+                self.assertEqual(RECIPIENTS, config.recipients)
+                self.assertEqual(self.mailbox, config.mailbox)
+
+    def test_a_bad_sending_address_is_still_config_invalid(self):
+        for bad in ('"no-at-sign"', '"two@@example.invalid"', '" padded@example.invalid"', "7"):
+            with self.subTest(address=bad):
+                path = write_config(self.root)
+                text = path.read_text(encoding="utf-8")
+                path.write_text(
+                    re.sub(r'(?m)^address = .*$', f"address = {bad}", text, count=1),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(AcquisitionFailure) as caught:
+                    load_notify_config(path)
+                self.assertEqual("config_invalid", caught.exception.code)
+
+    def test_a_missing_or_mistyped_mailbox_table_is_config_invalid(self):
         path = write_config(self.root)
-        path.write_text(
-            path.read_text(encoding="utf-8").replace("[download]", "[downloadx]"),
-            encoding="utf-8",
-        )
-        with self.assertRaises(AcquisitionFailure):
-            load_notify_config(path)
+        text = path.read_text(encoding="utf-8")
+        for replacement in ("[mailboxx]", "[mailbox.inner]"):
+            with self.subTest(replacement=replacement):
+                path.write_text(text.replace("[mailbox]", replacement, 1), encoding="utf-8")
+                with self.assertRaises(AcquisitionFailure):
+                    load_notify_config(path)
 
 
 # ---------------------------------------------------------------- Plan 13-02

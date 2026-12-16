@@ -884,17 +884,25 @@ def _notify_recipients(value: object, mailbox: str) -> tuple[str, ...]:
 def load_notify_config(path: Path) -> NotifyConfig:
     """Load the ``[notify]`` section ``notify_failure.py`` reads (D-236).
 
-    Calls ``load_config`` first so the shared contract still applies and the
-    sending ``[mailbox]`` address is known. The section is required here and
-    its key set must equal ``recipients``, ``label`` and ``renotify_days``
-    exactly. Recipients are one to ten distinct plain addresses, none of them
-    the mailbox (any case); the label is ``[a-z0-9-]{1,32}``; ``renotify_days``
-    is 1..365. Every fault is ``config_invalid``.
+    Reads only what the notifier needs: the sending ``[mailbox]`` address and
+    the ``[notify]`` table. It deliberately does NOT call ``load_config``
+    (WR-02): a fault in an unrelated section (download hosts, authentication
+    result lists, the output directory) is the most likely cause of a scheduled
+    run failing just after a settings change, and the notifier must still be
+    able to say so. The address gets the same ``_strict_email`` check the full
+    contract applies. The ``[notify]`` section is required here and its key set
+    must equal ``recipients``, ``label`` and ``renotify_days`` exactly.
+    Recipients are one to ten distinct plain addresses, none of them the
+    mailbox (any case); the label is ``[a-z0-9-]{1,32}``; ``renotify_days`` is
+    1..365. Every fault is ``config_invalid``.
     """
 
-    mailbox = load_config(path).mailbox
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        mailbox_table = raw["mailbox"]
+        if not isinstance(mailbox_table, dict):
+            raise AcquisitionFailure("config_invalid")
+        mailbox = _strict_email(mailbox_table["address"])
         section = raw["notify"]
         if not isinstance(section, dict) or set(section) != _NOTIFY_KEYS:
             raise AcquisitionFailure("config_invalid")
