@@ -302,9 +302,12 @@ in
         description = ''
           StartLimitIntervalSec. It must exceed (retries + 1) x (timeout +
           retryDelay), 13.5 h for the defaults, or retries never exhaust and no
-          email is sent. It should stay below the timer's shortest gap between
-          elapses, or a following night's start can be refused with
-          start-limit-hit.
+          email is sent. It must also stay below the timer's shortest gap
+          between elapses, less randomizedDelaySec, or a following night's start
+          can be refused with start-limit-hit; the build refuses a window that
+          does not (the gap is read from onCalendar in UTC, so leave an hour of
+          room if the host runs the timer in a local time with daylight saving).
+          With retries above 0, scheduler.timeout must be finite and non-zero.
         '';
       };
 
@@ -431,8 +434,11 @@ in
       internal = true;
       readOnly = true;
       description = ''
-        A script taking retries, timeout, retryDelay and retryWindow that exits 1
-        unless the window exceeds (retries + 1) x (timeout + retryDelay). It
+        A script taking retries, timeout, retryDelay and retryWindow (and
+        optionally onCalendar and randomizedDelaySec) that exits 1 unless the
+        window exceeds (retries + 1) x (timeout + retryDelay) and, when the
+        calendar is given, window + randomizedDelaySec stays below the shortest
+        gap between elapses; it also refuses a timeout of 0 or infinity. It
         compares integer microseconds from systemd-analyze timespan, so the
         parser is systemd's own and nothing is converted through a float (MOD-06,
         13-RESEARCH Pitfall 2). scheduleCheck runs it.
@@ -757,30 +763,47 @@ in
     # operator's own build fails; with retries = 0 there is no chain to bound.
     services.vicmap-database.retryWindowCheck = pkgs.writeShellApplication {
       name = "vicmap-retry-window-check";
-      runtimeInputs = [ pkgs.systemd pkgs.gawk ];
+      runtimeInputs = [ pkgs.systemd pkgs.gawk pkgs.coreutils ];
       text = ''
         retries=$1
         timeout=$2
         delay=$3
         window=$4
+        # WR-01: the timer's calendar and randomized delay are optional, so the
+        # four-argument form still checks only the lower bound.
+        calendar=''${5:-}
+        randomized=''${6:-0}
 
         # systemd's own parser is the only definition of a timespan (D-223): its
         # line "μs: <digits>" is the exact integer microsecond value.
-        micros() {
+        raw_micros() {
           local value
           value=$(systemd-analyze timespan "$1" | awk '$1 ~ /s:$/ && $2 ~ /^[0-9]+$/ { print $2 }')
           if [ -z "$value" ]; then
             echo "services.vicmap-database: systemd-analyze gave no microsecond value for a scheduler timespan" >&2
             exit 2
           fi
-          # 64-bit shell arithmetic: refuse what cannot be compared exactly
-          # (infinity is 2^64 - 1 microseconds) instead of letting it wrap.
+          printf '%s' "$value"
+        }
+        # 64-bit shell arithmetic: refuse what cannot be compared exactly
+        # (infinity is 2^64 - 1 microseconds) instead of letting it wrap.
+        micros() {
+          local value
+          value=$(raw_micros "$1")
           if [ "''${#value}" -gt 17 ]; then
             echo "services.vicmap-database: a scheduler timespan is too large to compare (use a finite value below 3000 years)" >&2
             exit 1
           fi
           printf '%s' "$value"
         }
+
+        # WR-01: TimeoutStartSec of 0 or infinity switches the timeout off, so the
+        # retry chain has no upper length and no window can be shown to cover it.
+        timeout_raw=$(raw_micros "$timeout")
+        if [ "$timeout_raw" = 0 ] || [ "''${#timeout_raw}" -gt 17 ]; then
+          echo "services.vicmap-database: scheduler.timeout must be a finite, non-zero time when scheduler.retries is above 0 (0 or infinity leaves the retry chain unbounded)" >&2
+          exit 1
+        fi
 
         timeout_us=$(micros "$timeout")
         delay_us=$(micros "$delay")
@@ -792,7 +815,34 @@ in
           echo "  retryWindow = $window_us us; bound = ($retries + 1) x ($timeout_us us + $delay_us us) = $bound us" >&2
           exit 1
         fi
-        echo "retries=$retries timeout_us=$timeout_us retry_delay_us=$delay_us window_us=$window_us bound_us=$bound"
+
+        # WR-01: the start limit counts every start inside the window, measured
+        # from the first start of a chain. A chain that spends its whole burst and
+        # is followed by the next timer start inside that window gets
+        # start-limit-hit, and the scheduled run is silently skipped. The first
+        # start can be delayed by randomizedDelaySec, so the window plus that delay
+        # must stay under the shortest gap between elapses (the calendar is read
+        # in UTC here: a local-time DST change can shorten a gap by an hour).
+        gap_note=""
+        if [ -n "$calendar" ]; then
+          randomized_us=$(micros "$randomized")
+          gap_seconds=$(
+            TZ=UTC systemd-analyze calendar --iterations=64 "$calendar" \
+              | awk '/^ *(Next elapse|Iteration #[0-9]+):/ { sub(/^[^:]*: */, ""); print }' \
+              | while IFS= read -r stamp; do date -u -d "$stamp" +%s; done \
+              | awk 'NR > 1 { d = $1 - prev; if (min == "" || d < min) min = d } { prev = $1 } END { if (min != "") print min }'
+          )
+          if [ -n "$gap_seconds" ]; then
+            gap_us=$(( gap_seconds * 1000000 ))
+            if [ $(( window_us + randomized_us )) -ge "$gap_us" ]; then
+              echo "services.vicmap-database: scheduler.retryWindow plus scheduler.randomizedDelaySec must stay below the shortest gap between timer elapses, or a following start can be refused with start-limit-hit" >&2
+              echo "  retryWindow = $window_us us; randomizedDelaySec = $randomized_us us; shortest gap = $gap_us us" >&2
+              exit 1
+            fi
+            gap_note=" gap_us=$gap_us"
+          fi
+        fi
+        echo "retries=$retries timeout_us=$timeout_us retry_delay_us=$delay_us window_us=$window_us bound_us=$bound$gap_note"
       '';
     };
 
@@ -812,7 +862,9 @@ in
             systemd-analyze timespan ${lib.escapeShellArg cfg.scheduler.retryWindow} > retry-window.txt
             ${cfg.retryWindowCheck}/bin/vicmap-retry-window-check ${toString cfg.scheduler.retries} \
               ${lib.escapeShellArg cfg.scheduler.timeout} ${lib.escapeShellArg cfg.scheduler.retryDelay} \
-              ${lib.escapeShellArg cfg.scheduler.retryWindow} > retry-window-check.txt
+              ${lib.escapeShellArg cfg.scheduler.retryWindow} \
+              ${lib.escapeShellArg cfg.scheduler.onCalendar} \
+              ${lib.escapeShellArg cfg.scheduler.randomizedDelaySec} > retry-window-check.txt
           ''}
           {
             grep -F "Normalized form" calendar.txt; grep -F "Original" timespan.txt; grep -F "Original" delay.txt

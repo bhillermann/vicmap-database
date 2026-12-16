@@ -115,9 +115,11 @@ let
     { services.vicmap-database.notify = { enable = true; recipients = [ "operator@example.invalid" ]; label = "work"; }; }
   ];
   retriesZeroFixture = evalFixture [ { services.vicmap-database.scheduler.retries = 0; } ];
-  # 5 attempts of at most 4h + 10min = 20h50min, inside a 1d window.
+  # 5 attempts of at most 4h + 10min = 20h50min, inside a 22h window that is
+  # still under the default daily calendar's 24h gap (WR-01: a 1d window would
+  # not be, and the build refuses it).
   retriesFixture = evalFixture [
-    { services.vicmap-database.scheduler = { retries = 4; retryDelay = "10min"; retryWindow = "1d"; }; }
+    { services.vicmap-database.scheduler = { retries = 4; retryDelay = "10min"; retryWindow = "22h"; }; }
   ];
   withNotify = extra: evalFixture [ { services.vicmap-database.notify = { enable = true; } // extra; } ];
   notifyUnitOf = fixture: fixture.systemd.services.vicmap-database-notify;
@@ -1156,8 +1158,8 @@ in
         ++ expect "retries = 0 fixture has failed assertions" (failedMessages zero == [ ])
         ++ expect "retries 4: StartLimitBurst is not 5" ((unitOf retriesFixture).unitConfig.StartLimitBurst == 5)
         ++ expect "retries 4: RestartSec is not 10min" ((unitOf retriesFixture).serviceConfig.RestartSec == "10min")
-        ++ expect "retries 4: StartLimitIntervalSec is not 1d"
-          ((unitOf retriesFixture).unitConfig.StartLimitIntervalSec == "1d")
+        ++ expect "retries 4: StartLimitIntervalSec is not 22h"
+          ((unitOf retriesFixture).unitConfig.StartLimitIntervalSec == "22h")
         ++ expect "retries 4 fixture has failed assertions" (failedMessages retriesFixture == [ ]);
 
       # NOTIF-02: the notify unit is the shared sandbox plus exactly four own keys.
@@ -1409,7 +1411,7 @@ in
       DELAY_CHECK = delayFixture.services.vicmap-database.scheduleCheck;
       # MOD-06 (D-244): the retry window check. RETRY_CHECK is the script; the two
       # fixtures below must build (retries = 0 runs no window check at all, and
-      # retries 4 with 10min and 1d fits: 5 x 4h10min = 20h50min < 24h).
+      # retries 4 with 10min and 22h fits: 5 x 4h10min = 20h50min < 22h < 24h).
       RETRY_CHECK = defaultFixture.services.vicmap-database.retryWindowCheck;
       ZERO_CHECK = retriesZeroFixture.services.vicmap-database.scheduleCheck;
       RETRIES_CHECK = retriesFixture.services.vicmap-database.scheduleCheck;
@@ -1426,7 +1428,7 @@ in
       grep -q "Original: 30min" "$DEFAULT_CHECK" || fail "default check output lacks the retry delay"
       test -f "$ZERO_CHECK" || fail "retries = 0 schedule check did not build"
       if grep -q "Original: 16h" "$ZERO_CHECK"; then fail "retries = 0 still timespan-checked the retry window"; fi
-      grep -q "Original: 1d" "$RETRIES_CHECK" || fail "retries 4 check output lacks its 1d window"
+      grep -q "Original: 22h" "$RETRIES_CHECK" || fail "retries 4 check output lacks its 22h window"
       if systemd-analyze timespan abc >/dev/null 2>&1; then fail "timespan 'abc' exited zero"; fi
       if systemd-analyze calendar nonsense >/dev/null 2>&1; then fail "calendar nonsense exited zero"; fi
       if systemd-analyze calendar "" >/dev/null 2>&1; then fail "calendar with an empty argument exited zero"; fi
@@ -1452,6 +1454,43 @@ in
       window_ok 2 1000y 0 94672800000000001us || fail "a window one microsecond over a 17-digit bound was refused"
       # What cannot be compared exactly is refused, not wrapped.
       if window_ok 2 infinity 30min 16h; then fail "an infinite timeout was accepted"; fi
+
+      # WR-01: the window must stay under the shortest gap between timer elapses,
+      # less randomizedDelaySec. The default daily calendar has a 24h gap.
+      daily="*-*-* 02:00:00"
+      window_ok 2 4h 30min 16h "$daily" 0 || fail "a 16h window under a 24h gap was refused"
+      window_ok 4 4h 10min 22h "$daily" 0 || fail "the 22h retries fixture under a 24h gap was refused"
+      if window_ok 4 4h 10min 1d "$daily" 0; then fail "a 1d window as wide as the 24h gap was accepted"; fi
+      if window_ok 4 4h 10min 25h "$daily" 0; then fail "a 25h window over the 24h gap was accepted"; fi
+      window_ok 2 4h 30min 16h "$daily" 7h || fail "16h plus a 7h delay under a 24h gap was refused"
+      if window_ok 2 4h 30min 16h "$daily" 9h; then fail "16h plus a 9h delay reaching the 24h gap was accepted"; fi
+      # The smallest gap counts, not the first: Mon..Fri has a 24h gap and a 72h one.
+      if window_ok 2 4h 30min 30h "Mon..Fri *-*-* 03:30:00" 0; then fail "a 30h window over the 24h weekday gap was accepted"; fi
+      window_ok 2 4h 30min 16h "Mon..Fri *-*-* 03:30:00" 0 || fail "a 16h window under the weekday calendar was refused"
+      # A weekly timer has room for a wide window.
+      window_ok 2 4h 30min 3d "Sun *-*-* 02:00:00" 0 || fail "a 3d window under a weekly gap was refused"
+      # A calendar with a single elapse has no following start to collide with.
+      window_ok 2 4h 30min 16h "2099-01-01 00:00:00" 0 || fail "a one-off calendar was refused"
+      # An unparseable calendar is an error, not a pass.
+      if window_ok 2 4h 30min 16h "nonsense" 0; then fail "an unparseable calendar was accepted"; fi
+      message=$("$retry_check" 4 4h 10min 1d "$daily" 0 2>&1 >/dev/null) && fail "the wide-window case exited zero"
+      case "$message" in
+        *scheduler.retryWindow*start-limit-hit*) ;;
+        *) fail "the wide-window refusal does not explain the start limit: $message" ;;
+      esac
+      # WR-01: a timeout of 0 or infinity leaves the chain unbounded.
+      if window_ok 2 0 30min 16h "$daily" 0; then fail "a zero timeout was accepted"; fi
+      if window_ok 2 infinity 30min 16h "$daily" 0; then fail "an infinite timeout with a calendar was accepted"; fi
+      message=$("$retry_check" 2 0 30min 16h 2>&1 >/dev/null) && fail "the zero-timeout case exited zero"
+      case "$message" in
+        *scheduler.timeout*finite*) ;;
+        *) fail "the zero-timeout refusal does not name scheduler.timeout: $message" ;;
+      esac
+      message=$("$retry_check" 2 infinity 30min 16h 2>&1 >/dev/null) && fail "the infinite-timeout case exited zero"
+      case "$message" in
+        *scheduler.timeout*finite*) ;;
+        *) fail "the infinite-timeout refusal is not the accurate message: $message" ;;
+      esac
 
       # D-238: the journal pointer's time format is one systemd's own parser reads.
       systemd-analyze timestamp "2026-12-14 02:00:00 UTC" >/dev/null 2>&1 || fail "the journal pointer's timestamp format does not parse"
