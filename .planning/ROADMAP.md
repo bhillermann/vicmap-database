@@ -125,7 +125,7 @@ Plans:
   4. Sending cannot loop or mask a failure: `saveToSentItems=false`, the module rejects `automations@` as a recipient, the notify unit has no `OnFailure=` of its own, and a failed send is logged without changing the job's failure status. A repeated failure with the same fingerprint is not re-sent until the re-notify interval passes, and if de-duplication itself errors the email is still sent
   5. After the bounded retries (`Restart=on-failure` with a start limit) are exhausted, the failure notification still fires once, proven by a VM test
 
-**Plans**: 5/6 plans executed
+**Plans**: 6/6 plans executed
 
 Plans:
 **Wave 1**
@@ -140,7 +140,7 @@ Plans:
 - [x] 13-05-PLAN.md — Evaluation assertions (mailbox never a recipient), unit/loader/opnix checks, build-time retry-window check (wave 3)
 
 **Wave 4** *(blocked on 13-03 and 13-05; operator checkpoint)*
-- [ ] 13-06-PLAN.md — Old-credential guard, live 202/403 acceptance with a redacted record, operator run (CRED-02) (wave 4, checkpoint)
+- [x] 13-06-PLAN.md — Old-credential guard, live 202/403 acceptance with a redacted record, operator run (CRED-02) (wave 4, checkpoint)
 **Research flag**: Yes. Operator action plus live verification (RBAC propagation, the 202/403 acceptance record, `Message.send()` behaviour with app-only auth and its `False`-on-error return); `Restart=on-failure` with `OnFailure=` on systemd 261.1 (VM test); the redaction fuzz oracle design. The body must tolerate reason codes added later by Phases 14 and 15 (generic fallback pointer, pinned by a test).
 
 ### Phase 14: Database Server Readiness
@@ -181,7 +181,7 @@ Phases execute in numeric order: 11 → 12 → 13 → 14 → 15
 |-------|-----------|----------------|--------|-----------|
 | 11. Packaged Scheduled Run | v0.3 | 10/10 | Complete    | 2026-12-07 |
 | 12. NixOS Module | v0.3 | 6/6 | Complete    | 2026-12-11 |
-| 13. Scoped Credential and Failure Email | v0.3 | 5/6 | In Progress | - |
+| 13. Scoped Credential and Failure Email | v0.3 | 6/6 | In Progress | - |
 | 14. Database Server Readiness | v0.3 | 0/TBD | Not started | - |
 | 15. Operator-Resolved Orders | v0.3 | 0/TBD | Not started | - |
 
