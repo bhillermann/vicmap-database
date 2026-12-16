@@ -1361,6 +1361,14 @@ in
       ++ refused "eleven recipients" "1 to 10" (withNotify { recipients = distinctRecipients 11; })
       ++ refusedRecipients "display name" "notify.recipients[0]" [ "Op <op@example.invalid>" ]
       ++ refusedRecipients "no dot in the domain" "notify.recipients[0]" [ "op@example" ]
+      ++ refusedRecipients "doubled dot in the local part" "notify.recipients[0]" [ "a..b@example.invalid" ]
+      ++ refusedRecipients "leading dot in the local part" "notify.recipients[0]" [ ".a@example.invalid" ]
+      ++ refusedRecipients "trailing dot in the local part" "notify.recipients[0]" [ "a.@example.invalid" ]
+      ++ refusedRecipients "domain label starting with a hyphen" "notify.recipients[0]" [ "a@-example.invalid" ]
+      ++ refusedRecipients "domain label ending with a hyphen" "notify.recipients[0]" [ "a@example-.invalid" ]
+      ++ refusedRecipients "numeric top-level label" "notify.recipients[0]" [ "a@1.2" ]
+      ++ refusedRecipients "local part over 64 characters" "notify.recipients[0]"
+        [ "${lib.concatStrings (lib.replicate 65 "a")}@example.invalid" ]
       ++ refusedRecipients "line break" "notify.recipients[0]" [ "op@example.invalid\nBcc: x@example.invalid" ]
       ++ refusedRecipients "over 254 characters" "notify.recipients[0]"
         [ "${lib.concatStrings (lib.replicate 60 "a")}@${lib.concatStrings (lib.replicate 63 "b")}.${lib.concatStrings (lib.replicate 63 "c")}.${lib.concatStrings (lib.replicate 63 "d")}.example.invalid" ]

@@ -100,11 +100,19 @@ let
   envFile = cfg.environmentFile;
 
   # NOTIF-02 / D-236: the loader's recipient rule (vicmap_acquire/config.py
-  # _NOTIFY_RECIPIENT) as an anchored POSIX ERE for builtins.match. Plain
+  # _NOTIFY_RECIPIENT_PATTERN) as an anchored POSIX ERE for builtins.match. Plain
   # addresses only: no display name, no space, no CR or LF, one @, a dotted
-  # domain. The messages below name indices, never an address.
+  # domain, and the shape Graph's sendMail accepts (WR-04): no leading, trailing
+  # or doubled dot in the local part, domain labels that start and end with a
+  # letter or digit, a final label that starts with a letter. The local-part
+  # length (at most 64) is checked separately below because an ERE cannot bound
+  # it across the dots. tests/test_notify_recipient_pattern.py compares this text
+  # with the loader's and asks Nix itself whether the two accept the same strings.
+  # The messages below name indices, never an address.
   notifyRecipientPattern =
-    "[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(\\.[A-Za-z0-9-]{1,63})+";
+    "[A-Za-z0-9_%+-]+(\\.[A-Za-z0-9_%+-]+)*"
+    + "@([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\.)+"
+    + "[A-Za-z][A-Za-z0-9-]{0,61}[A-Za-z0-9]";
   notifyLabelPattern = "[a-z0-9-]{1,32}";
   recipients = cfg.notify.recipients;
   lowerRecipients = map lib.toLower recipients;
@@ -115,7 +123,8 @@ let
     (index:
       let recipient = builtins.elemAt recipients index; in
       builtins.stringLength recipient > 254
-      || builtins.match notifyRecipientPattern recipient == null)
+      || builtins.match notifyRecipientPattern recipient == null
+      || builtins.stringLength (builtins.head (lib.splitString "@" recipient)) > 64)
     (lib.range 0 (builtins.length recipients - 1));
   # What the module renders into settings.notify; the assertion below refuses any
   # other value, so a hand-set table cannot drift from the notify options.

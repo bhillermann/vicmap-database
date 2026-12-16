@@ -91,10 +91,22 @@ _LINK_RETENTION_DAYS_BOUNDS = (1, 90)
 # commented, so a host that never enables notifications sends nothing.
 _NOTIFY_KEYS = frozenset({"recipients", "label", "renotify_days"})
 # A plain address only: no display name, no space, no CR or LF, one @, a dotted
-# domain. Stricter than _strict_email because it ends up in a To: header.
-_NOTIFY_RECIPIENT = re.compile(
-    r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})+"
+# domain. Stricter than _strict_email because it ends up in a To: header, and
+# shaped to what Graph's sendMail accepts (WR-04): dot-separated local atoms (no
+# leading, trailing or doubled dot), domain labels that start and end with a
+# letter or digit, and a final label that starts with a letter (so "a@1.2" and
+# "a@x.c-" are refused). The text is a plain POSIX ERE with no lookaround so
+# nix/module.nix can carry the identical pattern for builtins.match; the
+# local-part length (at most 64) is checked separately in both places because
+# an ERE cannot bound it across the dots. tests/test_notify_recipient_pattern.py
+# keeps the two copies in step.
+_NOTIFY_RECIPIENT_PATTERN = (
+    r"[A-Za-z0-9_%+-]+(\.[A-Za-z0-9_%+-]+)*"
+    r"@([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+"
+    r"[A-Za-z][A-Za-z0-9-]{0,61}[A-Za-z0-9]"
 )
+_NOTIFY_RECIPIENT = re.compile(_NOTIFY_RECIPIENT_PATTERN)
+_MAX_NOTIFY_RECIPIENT_LOCAL_LENGTH = 64
 _NOTIFY_LABEL = re.compile(r"[a-z0-9-]{1,32}")
 _MAX_NOTIFY_RECIPIENTS = 10
 _MAX_NOTIFY_RECIPIENT_LENGTH = 254
@@ -860,6 +872,7 @@ def _notify_recipients(value: object, mailbox: str) -> tuple[str, ...]:
         if (
             len(item) > _MAX_NOTIFY_RECIPIENT_LENGTH
             or _NOTIFY_RECIPIENT.fullmatch(item) is None
+            or len(item.partition("@")[0]) > _MAX_NOTIFY_RECIPIENT_LOCAL_LENGTH
         ):
             raise AcquisitionFailure("config_invalid")
     # Distinct, and never the sending mailbox itself: NOTIF-02, no mail loop.
