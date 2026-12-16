@@ -24,7 +24,7 @@ All fixes were made in an isolated worktree, committed one per finding, then fas
 
 ## Fixed Issues
 
-### WR-04: Recipient pattern accepts addresses Graph rejects
+### WR-04: Recipient pattern accepts addresses Graph rejects, so a typo gives a permanent silent send failure
 
 **Files modified:** `vicmap_acquire/config.py`, `nix/module.nix`, `nix/checks.nix`, `tests/test_notify_recipient_pattern.py` (new)
 **Commit:** 78431d4
@@ -47,7 +47,7 @@ All fixes were made in an isolated worktree, committed one per finding, then fas
 - A separate test requires the Nix pattern text and `config._NOTIFY_RECIPIENT_PATTERN` to be identical. The Nix test skips if `nix-instantiate` is not on the PATH.
 - Mutation check: changing the Nix domain-label part back to the loose form made two tests fail (text parity and Nix versus oracle). The file was restored.
 
-### WR-03: Hint-content test cannot detect hand-run CLI names
+### WR-03: The hint-content test cannot detect hand-run CLI names, and several rendered hints name them
 
 **Files modified:** `vicmap_acquire/notify.py`, `tests/test_notify.py`
 **Commit:** 8d6fcc0
@@ -61,7 +61,7 @@ All fixes were made in an isolated worktree, committed one per finding, then fas
 - New mutation test `test_the_hint_check_rejects_a_hand_run_command` feeds the old offending hints to `assert_clean` and requires it to fail.
 - With the `notify.py` change stashed, the reason-code test failed for 10+ codes. It passes with the fix.
 
-### WR-02: Notifier depends on the whole vicmap.toml loading cleanly
+### WR-02: The notifier depends on the whole `vicmap.toml` loading cleanly, so a config fault produces no email
 
 **Files modified:** `vicmap_acquire/config.py`, `tests/test_notify.py`
 **Commit:** 441a571
@@ -74,7 +74,7 @@ All fixes were made in an isolated worktree, committed one per finding, then fas
   - An end-to-end test in `NotifyTracerTest` breaks `[download]` and requires `notify_failure.main` to send one email with `outcome: sent`.
 - With the `config.py` change stashed, the end-to-end test failed. It passes with the fix.
 
-### WR-01: `retryWindow` upper bound not enforced; fixture window could refuse the next start
+### WR-01: `retryWindow` upper bound is not enforced, and a shipped check fixture uses a window that can refuse the next night's start
 
 **Files modified:** `nix/module.nix`, `nix/checks.nix`
 **Commit:** 105487b
