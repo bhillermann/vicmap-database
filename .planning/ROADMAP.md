@@ -37,7 +37,7 @@
 
 - [x] **Phase 11: Packaged Scheduled Run** - One packaged `run_scheduled` command runs retention, the batch, the completion check and the staging prune outside the dev shell, with a documented exit contract, `last-run.json` and a `run_finished` event (completed 2026-12-07)
 - [x] **Phase 12: NixOS Module** - `services.vicmap-database` produces a hardened timer and oneshot service under a static user, with TOML settings, secrets kept out of the store, an operator wrapper, offline flake checks and a VM test (completed 2026-12-11)
-- [ ] **Phase 13: Scoped Credential and Failure Email** - A project-owned app registration scoped to `automations@` by Exchange RBAC sends exactly one safe, closed-vocabulary failure email per failed run
+- [x] **Phase 13: Scoped Credential and Failure Email** - A project-owned app registration scoped to `automations@` by Exchange RBAC sends exactly one safe, closed-vocabulary failure email per failed run (completed 2026-12-16)
 - [ ] **Phase 14: Database Server Readiness** - The batch refuses to load into a database whose disk cannot hold the order (same-host or remote), and a fresh server can be provisioned idempotently
 - [ ] **Phase 15: Operator-Resolved Orders** - Operator can mark inventory orders resolved (auditable, evidence-bound, report-only), so a resolved standing action stops failing the scheduled run
 
@@ -125,7 +125,7 @@ Plans:
   4. Sending cannot loop or mask a failure: `saveToSentItems=false`, the module rejects `automations@` as a recipient, the notify unit has no `OnFailure=` of its own, and a failed send is logged without changing the job's failure status. A repeated failure with the same fingerprint is not re-sent until the re-notify interval passes, and if de-duplication itself errors the email is still sent
   5. After the bounded retries (`Restart=on-failure` with a start limit) are exhausted, the failure notification still fires once, proven by a VM test
 
-**Plans**: 6/6 plans executed
+**Plans**: 6/6 plans complete
 
 Plans:
 **Wave 1**
@@ -181,7 +181,7 @@ Phases execute in numeric order: 11 → 12 → 13 → 14 → 15
 |-------|-----------|----------------|--------|-----------|
 | 11. Packaged Scheduled Run | v0.3 | 10/10 | Complete    | 2026-12-07 |
 | 12. NixOS Module | v0.3 | 6/6 | Complete    | 2026-12-11 |
-| 13. Scoped Credential and Failure Email | v0.3 | 6/6 | In Progress | - |
+| 13. Scoped Credential and Failure Email | v0.3 | 6/6 | Complete    | 2026-12-16 |
 | 14. Database Server Readiness | v0.3 | 0/TBD | Not started | - |
 | 15. Operator-Resolved Orders | v0.3 | 0/TBD | Not started | - |
 
