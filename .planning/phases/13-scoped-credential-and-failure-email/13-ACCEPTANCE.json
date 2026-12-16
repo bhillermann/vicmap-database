@@ -1,0 +1,12 @@
+{
+  "mailbox": "automations",
+  "notifier_send": "sent",
+  "other_mailbox": "other-mailbox",
+  "read_as_mailbox": 200,
+  "read_as_other_mailbox": 403,
+  "recipient": "recipient",
+  "recorded_at": "2026-12-16T06:33:59Z",
+  "schema_version": 1,
+  "send_as_mailbox": 202,
+  "send_as_other_mailbox": 403
+}

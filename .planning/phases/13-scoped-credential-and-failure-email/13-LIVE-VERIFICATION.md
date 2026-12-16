@@ -98,13 +98,39 @@ Answer yes or no for each.
 
 ## 6. Acceptance
 
+Decided 2026-12-16 from the record `13-ACCEPTANCE.json` (recorded_at
+2026-12-16T06:33:59Z) and the operator's confirmations. The live run reported
+"Ran 5 tests in 2.256s / OK".
+
 | Check | Expected | Observed | Result |
 |-------|----------|----------|--------|
-| AC-1 read as automations@ | 200 | | |
-| AC-2 send as automations@ | 202 | | |
-| AC-3 read as other mailbox | 403 | | |
-| AC-4 send as other mailbox | 403 | | |
-| AC-5 notifier send, one plain-text email from automations@ arrived (OPS-05 live) | sent, arrived | | |
-| AC-6 neither email in automations@ Sent Items (NOTIF-02 saveToSentItems false) | absent | | |
-| AC-7 no Entra Mail.* application permission (SC1) | none | | |
-| AC-8 python -m unittest tests.test_credential_guard passes (D-254) | ok | | |
+| AC-1 read as automations@ | 200 | 200 | PASS |
+| AC-2 send as automations@ | 202 | 202 | PASS |
+| AC-3 read as other mailbox | 403 | 403 | PASS |
+| AC-4 send as other mailbox | 403 | 403 | PASS |
+| AC-5 notifier send, one plain-text email from automations@ arrived (OPS-05 live) | sent, arrived | notifier_send sent; probe and notifier emails both arrived (yes) | PASS |
+| AC-6 neither email in automations@ Sent Items (NOTIF-02 saveToSentItems false) | absent | absent in Sent Items (yes) | PASS |
+| AC-7 no Entra Mail.* application permission (SC1) | none | none on API permissions or Enterprise applications (yes) | PASS |
+| AC-8 python -m unittest tests.test_credential_guard passes (D-254) | ok | Ran 7 tests, OK | PASS |
+
+Also confirmed by the operator: no third email arrived from the other-mailbox
+probe (the refusal sent nothing).
+
+## Run log
+
+- First attempt: a typo in the module name stopped the run with an ImportError
+  before any Graph contact. It wrote no record and is not an acceptance result.
+- Second attempt: the full run above, 5 tests OK, record written.
+
+## Gaps
+
+None. Every row is PASS, including the refusal status on the other mailbox
+(403, so research assumption A1 held for this tenant).
+
+## Sign-off
+
+2026-12-16: the operator confirmed the no-consent check, both emails arrived,
+neither is in automations@ Sent Items, and no third email arrived. Claude decided
+AC-1..AC-8 from the record and those confirmations. CRED-02 and the live half of
+OPS-05 are accepted. Out of scope here (13-CONTEXT Deferred Ideas): server-side
+attestation and revoking the old secret.
