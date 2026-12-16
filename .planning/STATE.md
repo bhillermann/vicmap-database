@@ -22,10 +22,10 @@ progress:
 
 ## Project Reference
 
-See: .planning/PROJECT.md (updated 2026-12-11)
+See: .planning/PROJECT.md (updated 2026-12-16)
 
 **Core value:** Vicmap updates must reach the correct PostGIS layers automatically without exposing users to partial, invalid, or duplicate data loads.
-**Current focus:** Phase 13 — Scoped Credential and Failure Email
+**Current focus:** Phase 14 — Database Server Readiness
 
 ## Position
 
@@ -44,24 +44,25 @@ See: .planning/PROJECT.md (updated 2026-12-11)
 - 2026-09-30: v0.2 roadmap created — Phases 6-10 (Inbox Inventory, Classification & Report; Audit Foundation & Legacy Adoption; Operator-Supplied Zip Ingestion; Batch Orchestrator; Baseline Completion Report). 25/25 v0.2 requirements mapped, no orphans. Ready for /gsd-plan-phase 6.
 - 2026-11-04: Phase 6 (Inbox Inventory, Classification and Report) complete: 7/7 plans; verification, security and validation passed; code review converged. INV-01..06, RPT-01a, RPT-02a, RPT-03 validated; RPT-01b/RPT-02b moved to Phase 9. Transitioned to Phase 7.
 - 2026-12-01: v0.3 roadmap created — Phases 11-15 (Packaged Scheduled Run; NixOS Module; Scoped Credential and Failure Email; Database Server Readiness; Operator-Resolved Orders). 33/33 v0.3 requirements mapped, no orphans. Ready for /gsd-discuss-phase 11.
+- 2026-12-16: Phase 13 (Scoped Credential and Failure Email) complete: 6/6 plans, verification passed 5/5, live acceptance AC-1..AC-8 PASS. CRED-02, OPS-05, NOTIF-01..03, MOD-06 validated. Review WR-01..WR-04 open (advisory). Transitioned to Phase 14.
 
 ## Current Position
 
-Phase: 13 (Scoped Credential and Failure Email) — EXECUTING
+Phase: 14 (Database Server Readiness) — Ready to plan
 Plan: Not started
-Status: Phase complete — ready for verification
+Status: Ready to plan
 Last activity: 2026-12-16 — Phase 13 complete, transitioned to Phase 14
 
-Progress: [██████░░░░] 60% of v0.3 phases (2/5); 16/16 planned plans complete
+Progress: [██████░░░░] 60% of v0.3 phases (3/5); 22/22 planned plans complete
 
 
 ## Session
 
-**Last session:** 2026-12-16T06:38:28.542Z
+**Last session:** 2026-12-16T06:56:00Z
 **Stopped at:** Phase 13 complete, ready to plan Phase 14
 **Resume file:** None
 
-Next: /gsd-discuss-phase 11, then /gsd-plan-phase 11. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention now also covers `runs/` under RET-04 and D-216, so they become would_delete once 14 days old)
+Next: /gsd-discuss-phase 14, then /gsd-plan-phase 14. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention now also covers `runs/` under RET-04 and D-216, so they become would_delete once 14 days old)
 
 ## Performance Metrics
 
@@ -388,10 +389,12 @@ None.
 - [Phase 6] D-112 accepted residual risk: a forged legacy-shape Authentication-Results header can count on an inbound path where Exchange adds no header of its own (all 413 observed messages carry exactly one Exchange-stamped header).
 - [Phase 6] IN-01: the `newer_unauthenticated_message` note is sender-influenceable. In Phase 9 it must mean "needs operator review", never a permanent download refusal; any hold must clear on operator acknowledgement or a newer authenticated delivery.
 - [Phase 8] Review IN-06: the "kept drop file is a run failure" rule (`zip_drop_file_not_removed`, exit 1) lives only in ingest_zip.py's renderer; Phase 9's batch must apply it when it calls `process_drop_folder`, and give a re-saved-file case a hint that does not say "remove by hand".
-- [v0.3] Exchange RBAC for the new app registration (`vicmap_database_365_credentials`): Phase 12's live run read the inbox with it on 2026-12-11. Phase 13 must still prove the scoping (CRED-02); SC5-8 only showed the deployed client ID is not the old tenant-wide one
-- [Phase 11] Review WR-01 (re-review 2026-12-07, advisory): on `RunLockUnavailable` the cycle still reads and writes `last-run.json` without holding `.scheduled.lock`, and can advance `last_success`. Narrow trigger (non-EAGAIN flock errno while another cycle holds the lock); untested. Triage before Phase 13 relies on `last-run.json`
+- [Phase 11] Review WR-01 (re-review 2026-12-07, advisory): on `RunLockUnavailable` the cycle still reads and writes `last-run.json` without holding `.scheduled.lock`, and can advance `last_success`. Narrow trigger (non-EAGAIN flock errno while another cycle holds the lock); untested. Phase 13's notifier now reads `last-run.json`, so triage this
 - [Phase 12] Review WR-01..WR-03 (advisory, dispositions open in 12-REVIEW-DISPOSITION.md): the settings secret denylist is name-only and misses some names and URL passwords; `randomizedDelaySec` isn't validated; `dropDir` assertions miss /tmp, /proc, /nix and state-file collisions
 - [Phase 12] Live run left an `unclassified_mail` standing condition (completion scan): the operator should check the inbox. Opnix rotation during a running cycle is still unobserved (OBS-2 partial)
+- [Phase 13] Review WR-02 (advisory, triage first): the notifier loads the whole `vicmap.toml`, so a config fault in an unrelated section gives `notify_config_invalid` and no email, silently, on the one failure class the email cannot otherwise report
+- [Phase 13] Review WR-01 (advisory): the `retryWindow` upper bound is not enforced; a window of a day or more can refuse the next night's start as `start-limit-hit` (default 16h is safe; the retries fixture uses 1d)
+- [Phase 13] Review WR-03/WR-04 (advisory): the hint-content test cannot detect spaced CLI names; the recipient pattern accepts some addresses Graph rejects, giving a permanent send failure. Dispositions open in 13-REVIEW-DISPOSITION.md (also IN-01..IN-05)
 - [v0.3] Failure-only email cannot detect a timer that never fired; `last_success` (RUN-03) is the hook for external monitoring. Accepted gap
 
 ## Accumulated Context
@@ -410,7 +413,8 @@ None.
 
 - Check the inbox for the mail behind the `unclassified_mail` standing condition (Phase 12 live run, 2026-12-11)
 - Triage Phase 12 review WR-01..WR-03 (fix now with /gsd-code-review 12 --fix, or defer)
-- Plan Phase 13 with /gsd-discuss-phase 13, then /gsd-plan-phase 13
+- Triage Phase 13 review WR-01..WR-04, WR-02 first (fix with /gsd-code-review 13 --fix, or defer in 13-REVIEW-DISPOSITION.md)
+- Plan Phase 14 with /gsd-discuss-phase 14, then /gsd-plan-phase 14
 
 
 ## Deferred Items

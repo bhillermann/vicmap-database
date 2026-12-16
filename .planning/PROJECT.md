@@ -2,7 +2,7 @@
 
 ## What This Is
 
-Vicmap Database is an automated delivery pipeline for spatial datasets used by Vegetation Link's GIS work. It reads the `automations@vegetationlink.com.au` inbox for Vicmap order updates, downloads ready geodatabase packages (or takes operator-supplied zips for expired links), discovers their spatial layers, and safely refreshes the corresponding PostGIS tables, with a durable audit trail. v0.1 proved this for one order; v0.2 loaded a verified baseline of every order in the inbox through one batch command and proved it complete. v0.3 makes it installable on the server as a NixOS module and runs it unattended on a systemd timer.
+Vicmap Database is an automated delivery pipeline for spatial datasets used by Vegetation Link's GIS work. It reads the `automations@vegetationlink.com.au` inbox for Vicmap order updates, downloads ready geodatabase packages (or takes operator-supplied zips for expired links), discovers their spatial layers, and safely refreshes the corresponding PostGIS tables, with a durable audit trail. v0.1 proved this for one order; v0.2 loaded a verified baseline of every order in the inbox through one batch command and proved it complete. v0.3 makes it installable on the server as a NixOS module, runs it unattended on a systemd timer, and emails the operator once when a run fails.
 
 ## Core Value
 
@@ -30,7 +30,7 @@ Vicmap updates must reach the correct PostGIS layers automatically without expos
 - Failure-only email through Microsoft Graph (OPS-05). The `Mail.Send` scoping is decided in research and needs operator sign-off
 - Backlog folded in: 999.6 superseded-zip retention, 999.5 DB-server disk check, 999.3 operator-resolved orders, 999.2 DB bootstrap
 
-**Key context:** The Graph credential is read-only but tenant-wide today, and Mail.Send changes that trust posture. `day`/`frequency` became a single OnCalendar string, so there is no fortnightly skip guard. Phase numbering continues from 11.
+**Key context:** Phase 13 replaced the tenant-wide read-only Graph credential with a project-owned registration that Exchange RBAC scopes to `automations@` for read and send; another mailbox is refused with 403. `day`/`frequency` became a single OnCalendar string, so there is no fortnightly skip guard. Phase numbering continues from 11.
 
 ## Requirements
 
@@ -54,10 +54,11 @@ Vicmap updates must reach the correct PostGIS layers automatically without expos
 - ✓ Operator can confirm baseline completion: every downloadable or expired order published and readable by `vicmap_reader`, proven by a real reader login (RPT-04) — v0.2 (Phase 10)
 - ✓ One packaged command (`packages.default`) runs a complete unattended cycle (artifact and report retention, batch, completion check, staging prune) from any directory, with a documented exit contract, a single `run_finished` journal line and a machine-readable `last-run.json` written only by the `.scheduled.lock` holder (PKG-01/02, RUN-01..04, RET-01..04) — v0.3 (Phase 11)
 - ✓ Repo installs as a flake input: `nixosModules.default` with `services.vicmap-database` options gives a hardened oneshot unit plus timer running as a static service user. Settings render to an immutable store TOML, and evaluation refuses secret-bearing settings. Secrets come from an `environmentFile` or from opnix through `LoadCredential=`. `sudo vicmap-database <cmd>` runs hand commands in the unit's own sandbox. Proven by 12 offline flake checks and NixOS VM tests, and live on the work server on 2026-12-11 (SC5 8/8 PASS, 26m04s) (PKG-03, RUN-05, MOD-01..05, MOD-07, CRED-01) — v0.3 (Phase 12)
+- ✓ A failed run is retried (default 2 retries, 30 min apart, timeouts never retried), then `OnFailure=` starts a send-only notifier that emails 1 to 10 operator recipients once. The email is closed-vocabulary and redacted, lists failures, escalated and other standing actions, fixed hints and a journal pointer, and repeats are suppressed for `renotifyDays` unless the failure changes or a healthy run intervenes. Proven by a differential oracle (0 leaks over 2500 poisoned scenarios, 13 mutants killed; 0 de-dup disagreements over 5864 cases), the `vm-notify` VM test and evaluation assertions (OPS-05, NOTIF-01..03, MOD-06) — v0.3 (Phase 13)
+- ✓ The project-owned Graph registration (`vicmap_database_365_credentials`) is scoped to `automations@` by Exchange RBAC: it reads and sends there, gets 403 on another mailbox, and the old tenant-wide item is referenced nowhere in the repo (guard test). Live acceptance AC-1..AC-8 passed on 2026-12-16 (CRED-02) — v0.3 (Phase 13)
 
 ### Active
 
-- [ ] Failure-only email (OPS-05) and the RBAC-scoped Graph credential (CRED-02, MOD-06) — v0.3 (Phase 13). The timer and journal logging shipped in Phase 12.
 - [ ] Superseded-zip retention, DB-server disk check, operator-resolved orders, DB bootstrap (999.6, 999.5, 999.3, 999.2) — v0.3
 
 ### Out of Scope
@@ -90,13 +91,13 @@ Known issues and debt:
 ## Constraints
 
 - **Runtime**: Python in a Nix-managed environment — extend the existing reproducible flake rather than relying on ambient dependencies (direnv loads it; never `nix develop path:.`)
-- **Mailbox identity**: Monitor `automations@vegetationlink.com.au` using Microsoft application credentials — this is the dedicated delivery mailbox. The credential is read-only but tenant-wide (it is not scoped to this mailbox)
+- **Mailbox identity**: Monitor `automations@vegetationlink.com.au` using Microsoft application credentials — this is the dedicated delivery mailbox. The project-owned registration is scoped to this mailbox by Exchange RBAC (read and send); the old tenant-wide credential is not used
 - **Trust boundary**: Validate configured Vicmap senders (with a passing DKIM/DMARC/compauth verdict) before following links — mailbox receipt alone is insufficient authorization
 - **Target database**: PostgreSQL with PostGIS — audit state and published spatial layers share the operational database platform
 - **Layer naming**: Normalize discovered source layer names to lowercase `snake_case` in a configured schema — target selection must be deterministic and safe for PostgreSQL identifiers
 - **Availability**: Publish through staging and atomic replacement — readers must never observe partially loaded data
 - **Idempotency**: Persist message, order, artifact, checksum, and load outcomes in Postgres — daily retries must not duplicate completed work
-- **Operations**: Run daily under systemd with journal logging and failure email — unattended operation must remain diagnosable (OPS-05, not yet built)
+- **Operations**: Run daily under systemd with journal logging and failure email — unattended operation must remain diagnosable (OPS-05, built in Phase 13)
 
 ## Key Decisions
 
@@ -108,7 +109,7 @@ Known issues and debt:
 | Prove reader write-denial with a real zero-row INSERT probe, never grant-metadata | A DEFAULT VALUES probe could not reach the not-denied branch on this schema (gid has no default) | ✓ Good — v0.1 Phase 4; reused per table by the v0.2 completion check |
 | Store delivery and load audit state in Postgres | Provides durable idempotency and a queryable operational history | ✓ Good — v0.2 Phases 7 and 9: `vicmap_audit` ownership, runs, outcomes, publication markers; `show_audit.py` |
 | Trust configured sender addresses or domains | Establishes a practical boundary before accepting emailed download links | ✓ Good — v0.1 Phase 1; strengthened by binding to a passing DKIM/DMARC/compauth verdict |
-| Report through journald and failure-only email | Keeps routine operation observable without creating success-notification noise | — Pending (OPS-05) |
+| Report through journald and failure-only email | Keeps routine operation observable without creating success-notification noise | ✓ Good — Phase 13; the notifier runs only from `OnFailure=`, so no code path sends on success |
 | Close legacy cleanup (Phase 5) as satisfied by manual action | Operator removed abandoned WFS tables manually; live 2026-09-28 catalog check found none, so building approval-gated deletion tooling had no targets | ✓ Good — CLN-01–CLN-05 satisfied; deletion tool deferred (EXT-03) |
 | Prove publication provenance with a durable per-layer marker row (`vicmap_audit.publication`) plus a matching live pg_class OID, never by table name or staging absence | A crash after COMMIT left published tables that a re-run could neither safely re-promote nor distinguish from foreign ones (WINDOWS #16) | ✓ Good — v0.1 Phase 05.1; the v0.2 batch and completion check both key on marker + OID |
 | Accept PROJ's Helmert selection over the vendored ICSM grid for GDA94↔GDA2020 | PROJ rates Helmert more accurate; real-point difference ~2 mm | ⚠️ Revisit — backlog 999.1, pending whether consumers need grid-accurate coordinates |
@@ -123,6 +124,10 @@ Known issues and debt:
 | D-226: opnix secrets reach the unit only through `LoadCredential=` and a launcher that reads `$CREDENTIALS_DIRECTORY`; exactly one secret source per host, enforced by assertion | Secret values never enter the store, `Environment=`, argv or the journal; an empty or missing credential fails closed | ✓ Good — Phase 12; VM planted-value scans clean, live run used the scoped item |
 | D-218: operator hand runs go through `sudo vicmap-database <cmd>` → `systemd-run` with the unit's own sandbox, and the wrapper always supplies `--config` | One sandbox definition, so a hand run can't escape the hardening or point at another config | ✓ Good — Phase 12; VM identity parity, live `--conf` refusal exit 2 |
 | D-230: a `.batch.lock` stand-down leaves `last-run.json` and `standing.json` as it found them | A stand-down overwrote a prior failure record, masking it | ✓ Good — Phase 12 |
+| Phase 13: retry a failed run in place (`Restart=on-failure`, `RestartMode=direct`, start-limit burst), and let only start-limit exhaustion trigger `OnFailure=`; `RestartPreventExitStatus = 143 SIGTERM SIGKILL` (MOD-06) | One email per failed night, not one per attempt; a timeout must not be re-run | ✓ Good — `vm-notify` proves three attempts then one email, no retry on timeout; accepted side effect: an OOM kill notifies at once (A8) |
+| Phase 13: the notifier fails open — an unreadable record, de-dup state or composition bug still sends; state is written only after Graph confirms the send (D-246..D-249) | A missed failure email is worse than a duplicate | ✓ Good — at most one extra email from clock skew; review WR-02 notes a config fault in another section still sends nothing |
+| Phase 13: `last-run.json` gains an additive `invocation_id` (D-240), and a record with any malformed order ID is untrusted as a whole | The notifier must tell a fresh record from a stale one without trusting part of a document | ✓ Good — readers accept the 11-key and 12-key files |
+| Phase 13: Graph scoping by Exchange RBAC on a new registration, proven live by read and send on `automations@` and 403 elsewhere; probe sends go only to the operator (CRED-02, D-253) | Mail.Send on the old tenant-wide credential would have let it send as anyone | ✓ Good — AC-1..AC-8 PASS 2026-12-16; record holds status codes and placeholders only |
 | Prove completion by a real `vicmap_reader` login per table (select, GiST probe, denied insert, reltuples within 5%), never by the ledger alone (D-184..D-187) | A ledger row can say "published" while grants or tables are broken | ✓ Good — Phase 10; 28/28 live on dev and work server; review fixes made unclassified mail and reader faults fail closed |
 
 ## Evolution
@@ -143,4 +148,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-12-11 after Phase 12*
+*Last updated: 2026-12-16 after Phase 13*
