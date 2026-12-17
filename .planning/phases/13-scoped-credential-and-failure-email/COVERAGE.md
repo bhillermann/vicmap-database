@@ -24,4 +24,4 @@
 | mailbox settings, rules, categories | OPT-OUT | not needed - no mailbox configuration is changed by this project |
 | subscriptions / change notifications (webhooks) | OPT-OUT | not needed - the scheduled run polls; no inbound endpoint exists |
 | delegated (user) auth | OPT-OUT | explicitly out of scope - REQUIREMENTS Out of Scope (needs interactive sign-in) |
-| Exchange RBAC management (New-ManagementRoleAssignment, Test-ServicePrincipalAuthorization) | OPT-OUT | not needed in code - operator-side tenant configuration, already in place (D-250) |
+| Exchange RBAC management (role assignment, service-principal authorization test) | OPT-OUT | not needed in code - operator-side tenant configuration, already in place (D-250) |
