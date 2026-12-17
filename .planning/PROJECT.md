@@ -125,7 +125,7 @@ Known issues and debt:
 | D-218: operator hand runs go through `sudo vicmap-database <cmd>` → `systemd-run` with the unit's own sandbox, and the wrapper always supplies `--config` | One sandbox definition, so a hand run can't escape the hardening or point at another config | ✓ Good — Phase 12; VM identity parity, live `--conf` refusal exit 2 |
 | D-230: a `.batch.lock` stand-down leaves `last-run.json` and `standing.json` as it found them | A stand-down overwrote a prior failure record, masking it | ✓ Good — Phase 12 |
 | Phase 13: retry a failed run in place (`Restart=on-failure`, `RestartMode=direct`, start-limit burst), and let only start-limit exhaustion trigger `OnFailure=`; `RestartPreventExitStatus = 143 SIGTERM SIGKILL` (MOD-06) | One email per failed night, not one per attempt; a timeout must not be re-run | ✓ Good — `vm-notify` proves three attempts then one email, no retry on timeout; accepted side effect: an OOM kill notifies at once (A8) |
-| Phase 13: the notifier fails open — an unreadable record, de-dup state or composition bug still sends; state is written only after Graph confirms the send (D-246..D-249) | A missed failure email is worse than a duplicate | ✓ Good — at most one extra email from clock skew; review WR-02 notes a config fault in another section still sends nothing |
+| Phase 13: the notifier fails open — an unreadable record, de-dup state or composition bug still sends; state is written only after Graph confirms the send (D-246..D-249) | A missed failure email is worse than a duplicate | ✓ Good — at most one extra email from clock skew; review fix WR-02 (2026-12-17) made the notifier read only `[mailbox]` and `[notify]`, so a fault in another config section no longer stops the email |
 | Phase 13: `last-run.json` gains an additive `invocation_id` (D-240), and a record with any malformed order ID is untrusted as a whole | The notifier must tell a fresh record from a stale one without trusting part of a document | ✓ Good — readers accept the 11-key and 12-key files |
 | Phase 13: Graph scoping by Exchange RBAC on a new registration, proven live by read and send on `automations@` and 403 elsewhere; probe sends go only to the operator (CRED-02, D-253) | Mail.Send on the old tenant-wide credential would have let it send as anyone | ✓ Good — AC-1..AC-8 PASS 2026-12-16; record holds status codes and placeholders only |
 | Prove completion by a real `vicmap_reader` login per table (select, GiST probe, denied insert, reltuples within 5%), never by the ledger alone (D-184..D-187) | A ledger row can say "published" while grants or tables are broken | ✓ Good — Phase 10; 28/28 live on dev and work server; review fixes made unclassified mail and reader faults fail closed |
@@ -148,4 +148,4 @@ This document evolves at phase transitions and milestone boundaries.
 4. Update Context with current state
 
 ---
-*Last updated: 2026-12-16 after Phase 13*
+*Last updated: 2026-12-17 after Phase 13 review fixes and UAT*
