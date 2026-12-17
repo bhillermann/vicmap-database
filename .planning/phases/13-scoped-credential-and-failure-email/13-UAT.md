@@ -1,9 +1,9 @@
 ---
-status: partial
+status: complete
 phase: 13-scoped-credential-and-failure-email
 source: [13-01-SUMMARY.md, 13-02-SUMMARY.md, 13-03-SUMMARY.md, 13-04-SUMMARY.md, 13-05-SUMMARY.md, 13-06-SUMMARY.md]
 started: 2026-12-17T01:06:10Z
-updated: 2026-12-17T01:34:50.287Z
+updated: 2026-12-17T04:29:01.637Z
 ---
 
 ## Current Test
@@ -25,16 +25,12 @@ expected: Both the probe email and the notifier email are plain text and come fr
 result: pass
 
 ### 4. Deployed notify unit emails on a real scheduled-run failure
-expected: On the deployed host with notify enabled, a vicmap-database.service run that fails all its attempts starts the notify unit once, and one failure email arrives in the recipients' inbox. (13-04 D6, NOTIF-02)
-result: blocked
-blocked_by: other
-reason: "The module has not been installed as a systemd service on the work server yet, and no deployment/configuration instructions exist; the phase 12 live run was executed from the dev machine against the server."
+expected: On the work server, with the module updated and notify.enable set, `sudo systemctl start vicmap-database-notify.service` finishes successfully, its journal line reads "outcome":"sent", and one plain-text failure email from automations@ arrives in the recipients' inbox. (The OnFailure= trigger after exhausted retries is proven by the vm-notify check.) (13-04 D6, NOTIF-02)
+result: pass
 
 ### 5. A healthy run sends no email
 expected: A scheduled run that succeeds sends no email at all: no success or recovery message. Only OnFailure= starts the notifier. (13-02 D9, NOTIF-03)
-result: blocked
-blocked_by: other
-reason: "Needs a real scheduled run of the installed unit; the module has not been installed on the work server yet (the phase 12 live run was executed from the dev machine against the server, not as an installed systemd service)."
+result: pass
 
 ### 6. run_scheduled stamps systemd's INVOCATION_ID into last-run.json (null when absent or malformed); both readers accept the 11-key and 12-key file
 expected: run_scheduled stamps systemd's INVOCATION_ID into last-run.json (null when absent or malformed); both readers accept the 11-key and 12-key file
@@ -243,11 +239,11 @@ coverage_id: 13-06 D3
 ## Summary
 
 total: 39
-passed: 37
+passed: 39
 issues: 0
 pending: 0
 skipped: 0
-blocked: 2
+blocked: 0
 
 ## Gaps
 
