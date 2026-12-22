@@ -119,6 +119,8 @@ All phase behaviors have automated verification.
 
 **Re-audit 2026-12-07** (after gap-closure plans 11-08..11-10): 7 new tasks mapped, all COVERED; 777 mapped tests green in 45 s; 18 targeted WR-01/WR-02 tests green. No packaging change, so `tests.test_packaged_smoke` not re-run.
 
+**Re-audit 2026-12-23** (stale-verification resume; Phase 12/13 changed `flake.nix`, `run_scheduled.py` and shared tests): all 24 tasks still mapped, 0 gaps; 797 mapped tests across 14 modules green in 30 s; `tests.test_packaged_smoke` 13 tests green in 16 s at HEAD 322c5a3.
+
 ## Validation Audit 2026-12-04
 
 | Metric | Count |
