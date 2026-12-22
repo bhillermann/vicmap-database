@@ -1,85 +1,110 @@
 ---
 phase: 11-packaged-scheduled-run
-reviewed: 2026-12-07T05:30:00Z
+reviewed: 2026-12-23T00:00:00Z
 depth: standard
-files_reviewed: 6
+files_reviewed: 2
 files_reviewed_list:
   - run_scheduled.py
-  - tests/test_run_scheduled.py
   - tests/test_scheduled.py
-  - tests/test_scheduled_classify_differential.py
-  - tests/test_scheduled_contract.py
-  - vicmap_acquire/scheduled.py
 findings:
   critical: 0
   warning: 1
-  info: 3
-  total: 4
+  info: 6
+  total: 7
 status: issues_found
 ---
 
 # Phase 11: Code Review Report
 
-**Reviewed:** 2026-12-07T05:30:00Z
+**Reviewed:** 2026-12-23T00:00:00Z
 **Depth:** standard
-**Files Reviewed:** 6
+**Files Reviewed:** 2
 **Status:** issues_found
 
 ## Summary
 
-This is an incremental re-review after gap-closure plans 11-08, 11-09 and 11-10. I read the six files in full and the diff since `3b1f512`. I also ran `tests.test_scheduled`, `tests.test_run_scheduled`, `tests.test_scheduled_classify_differential` and `tests.test_scheduled_contract` (248 tests, all OK).
+This is an incremental re-review of the two Phase 11 files that Phases 12 and 13 changed after the previous review (commit a097688). `run_scheduled.py` is a thin wrapper, so I read the code it drives (`vicmap_acquire/scheduled.py` `run_cycle`, `_execute` and `_conclude`) to judge whether the changed hunks keep Phase 11's contracts. I ran `python -m unittest tests.test_scheduled`: 113 tests, all OK.
 
-**WR-01 (`.scheduled.lock` stand-down touching state files): confirmed fixed.** `run_cycle` sets `write_state = False` only on `RunLockHeld`. `_conclude` then skips both `read_last_success` and `write_last_run` and only emits `run_finished`. `standing.json` is only touched inside `_execute`, which a stand-down never reaches. The tests prove it with call-spies on all four `scheduled_state` functions, an on-disk absence check, and a nested stand-down fired inside the holder's final emit that checks the holder's bytes are unchanged.
+The changed hunks are small:
+- `run_scheduled.py`: a docstring-only change.
+- `tests/test_scheduled.py`: a 0600 to 0640 expectation, one rewritten stand-down test, and two new tests.
 
-**WR-02 (retention/staging closing must echo the request): confirmed fixed, and correct against the real children.** `Step.closing` supplies the expectation. `_output_is_inconsistent` compares every field strictly. The bool-vs-int hole is closed because `evidence._require_count` rejects bools. I checked the expected values against what the real scripts emit:
-- `prune_artifacts._finished` emits `mode="delete" if args.yes else "list"` and the three `[scheduled]` values from `load_scheduled_config`.
-- `prune_staging` emits `mode="drop" if args.yes else "list"` and `int(args.older_than.total_seconds())`, which equals `days * 86400` for the `Nd` form the cycle passes.
+**Contracts preserved:**
+- **Single `run_finished` line.** `_conclude` is the only emitter. The new `.batch.lock` stand-down (D-230) still goes through it exactly once, and the tests check that it is the last stdout line.
+- **`last-run.json` rules.** `run_cycle` clears `write_state` on the `.scheduled.lock` stand-down and, since commit 3818c1c, on a `.batch.lock` stand-down, which is detected via `verdict is _STOOD_DOWN` after `_execute`. `_conclude` then neither reads nor writes `last-run.json`. `standing.json` is not reached because `_execute` returns before `read_standing`. The new tests prove this with spies on all four `scheduled_state` functions, an on-disk absence check, and a byte-for-byte check that a healthy record's `last_success` is neither rewritten nor rolled back.
+- **Closing-event mode/policy cross-check.** The `Step.closing` and `_output_is_inconsistent` code is unchanged since the last review, and the cross-check is still enforced strictly.
+- **Mode 0640 (D-232).** The test change matches the code. `scheduled_state` and `report.py` use `fchmod`, so the mode is umask-independent. `test_scheduled_state` and `test_report_modes` cover the umask side.
 
-The cycle can therefore not fail every night on a mismatch in production, and the contract tests exercise the real children. The `classify_step` guard on the `expected_closing` key set cannot be skipped silently. The lock-skip rule (A1) still runs before the consistency check, so a lock-held prune is still `skipped`.
+**Earlier findings, checked against current code:**
+- The earlier WR-01 (stand-down touching state files) is still fixed, and now also holds for `.batch.lock`.
+- The earlier WR-02 (closing must echo the request) is still fixed.
+- Of the findings open in the previous report, the unusable-lock warning (WR-01) and IN-01, IN-02 and IN-03 are all still present in the code. They are carried forward below with updated line numbers and keep their IDs.
 
-No Critical issues. One Warning (a partial application of the WR-01 principle) and three Info items remain. None of them re-reports an item in 11-REVIEW-DISPOSITION.md, except where stated.
+The open items in `11-REVIEW-DISPOSITION.md` that this review does not report (WR-03, WR-04, IN-04 to IN-07) are not re-examined here. They sit in other files. The new findings use IN-08 to IN-10 so that no existing ID is reused.
+
+No Critical issues.
 
 ## Warnings
 
-### WR-01: An unusable `.scheduled.lock` still reads and writes `last-run.json` without holding the lock
+### WR-01: An unusable `.scheduled.lock` still reads and writes `last-run.json` without holding the lock (carried forward)
 
-**File:** `vicmap_acquire/scheduled.py:1451-1454` (flows into `_conclude`, lines 1542-1547)
-**Issue:** The WR-01 fix rests on "only the lock holder may write `last-run.json`". The `except runlock.RunLockUnavailable` branch leaves `write_state = True`, so a process that never acquired `.scheduled.lock` does a read-modify-write of `last-run.json`. It reads `last_success` and replaces the file with a `failed` / `scheduled_lock_unavailable` record.
+**File:** `vicmap_acquire/scheduled.py:1463-1466` (flows into `_conclude`, lines 1564-1569)
+**Issue:** The stand-down rule is "only the lock holder, or a cycle that ran, writes `last-run.json`". The `except runlock.RunLockUnavailable` branch leaves `write_state = True`. A process that never acquired `.scheduled.lock` therefore calls `read_last_success` and then replaces `last-run.json` with a `failed` / `scheduled_lock_unavailable` record.
 
-`RunLockUnavailable` is not only "file cannot be opened". `runlock.acquire_run_lock` also raises it for any non-EAGAIN `flock` errno (for example ENOLCK on a network or odd filesystem) and when `flock` is interrupted five times in a row. In those cases another cycle can legitimately be holding the lock. The unlocked write can then replace the holder's record. The holder's own final write may land before or after it, so the final file is nondeterministic. The carried-forward `last_success` is also read without the lock, so a lock-free reader/writer race can regress it.
+`RunLockUnavailable` is not only "the file cannot be opened". `runlock.acquire_run_lock` also raises it for a non-EAGAIN `flock` errno (for example ENOLCK on a network or odd filesystem) and when `flock` is interrupted repeatedly. In those cases another cycle can be the real holder. The unlocked write can then clobber the holder's record, and the holder's own final write may land before or after it, so the final file is nondeterministic. The `last_success` carried forward is also read with no lock held, so it can regress.
 
-The module docstring documents this on purpose ("every early failure ... an unusable lock ... still write `last-run.json`"). The trade-off is surfacing the lock fault to the operator versus the WR-01 invariant. The invariant is now only partly honoured, and no test pins the unusable-lock path in either direction.
+This is partly deliberate. The module docstring says an unusable lock still writes `last-run.json`, and `tests/test_run_scheduled.py:1180-1200` pins the symlink-at-lock-path case, where the record is written as `failed`. That test covers the "cannot open" cause. Nothing covers the flock-errno cause, where a live holder may exist, and nothing checks that `last_success` is not read or advanced in this branch.
 
-**Fix:** Decide the policy explicitly and test it. The minimal option is to keep the write (the operator needs to see the fault) but make it not touch `last_success` for a lock the process never held. Pass `previous_success` through unchanged, or skip the read and write null, only in this branch. Alternatively set `write_state = False` here too, and rely on the `run_finished` line and exit 1 as the signal. In either case add a test that makes `acquire_run_lock` raise `RunLockUnavailable` and asserts the chosen behaviour. For example:
+**Fix:** Keep the write, since the operator needs to see the fault, but make it not touch `last_success` for a lock the process never held. For example, carry a flag on the verdict or on `write_state` so `_conclude` writes `last_success=None`, or leaves `last_success` unchanged without reading it. Alternatively, treat it like the `RunLockHeld` case:
 
 ```python
 except runlock.RunLockUnavailable:
     verdict = CycleVerdict("failed", 1, False, ("scheduled_lock_unavailable",), ())
-    write_state = False   # or: write a record that never reads/advances last_success
+    write_state = False   # the run_finished line and exit 1 are the signal
 ```
+
+If the alternative is chosen, update the symlink test in `tests/test_run_scheduled.py` accordingly. In either case add a test with `acquire_run_lock` patched to raise `RunLockUnavailable` that asserts the chosen behaviour.
 
 ## Info
 
-### IN-01: `expected` is rebound to a different type inside `_output_is_inconsistent`
+### IN-01: `expected` is rebound to a different type inside `_output_is_inconsistent` (carried forward)
 
-**File:** `vicmap_acquire/scheduled.py:684`
-**Issue:** The parameter `expected: Mapping[str, object]` (the requested closing values, used at line 679) is reassigned in the `batch` branch to a `str`: `expected = _BATCH_RESULT_FOR_RETURNCODE[returncode]`. It is harmless today because the parameter is not read afterwards. Shadowing the very parameter this gap-closure introduced invites a later edit that reads it after the batch block and compares against a string. A type checker also flags the rebinding.
-**Fix:** Rename the local, for example `expected_result = _BATCH_RESULT_FOR_RETURNCODE[returncode]`, and compare `closing["result"] != expected_result`.
+**File:** `vicmap_acquire/scheduled.py:686`
+**Issue:** The parameter `expected: Mapping[str, object]` (line 665, used for the retention and staging cross-check) is reassigned in the `batch` branch to a `str`: `expected = _BATCH_RESULT_FOR_RETURNCODE[returncode]`. It is harmless today because the parameter is not read afterwards, but a later edit that reads it after the batch block would compare against a string, and a type checker flags the rebinding.
+**Fix:** Rename the local, for example `expected_result`, and compare `closing["result"] != expected_result`.
 
-### IN-02: A generic exception in `_conclude` discards a pending SIGTERM verdict (exit 1, not 143)
+### IN-02: A generic exception in `_conclude` discards a pending SIGTERM verdict (carried forward)
 
-**File:** `vicmap_acquire/scheduled.py:1550-1551`
-**Issue:** The `except Exception` after `write(...)` replaces the verdict with `CycleVerdict("failed", 1, False, (_INTERNAL_FAILURE,), ())`. If the cycle was terminated (`record.terminated`) and `build_last_run` or `read_last_success` raises something other than `StateWriteFailed`, the process exits 1 with outcome `failed` instead of 143 / `killed`. The failed steps' codes and standing set are also dropped from `run_finished`. This is the same family as the open IN-07 (a non-`StateWriteFailed` error while building `last-run.json`). It is a different consequence, the lost killed status, and IN-07 does not mention it.
-**Fix:** Build the fallback from the existing flags, for example `aggregate(ran, **{**record.flags(), "internal_failure": True})` when `ran` is non-empty. For the empty case keep `killed` / 143 when `verdict.outcome == "killed"`, as `_with_state_write_failed` already does. Better, reuse `_with_state_write_failed`'s structure with an `internal_failure` flag.
+**File:** `vicmap_acquire/scheduled.py:1572-1573`
+**Issue:** The `except Exception` after `write(...)` replaces the verdict with `CycleVerdict("failed", 1, False, (_INTERNAL_FAILURE,), ())`. If the cycle was terminated and `build_last_run` or `read_last_success` raises something other than `StateWriteFailed`, the process exits 1 with outcome `failed` instead of 143 / `killed`. The failed steps' codes and the standing set are also dropped from `run_finished`.
+**Fix:** Rebuild the fallback from the existing flags, for example `aggregate(ran, **{**record.flags(), "internal_failure": True})` when `ran` is non-empty. In the empty case keep `killed` / 143 when `verdict.outcome == "killed"`, as `_with_state_write_failed` does.
 
-### IN-03: `config_path.parent.resolve()` and `is_dir()` run outside the try block that guarantees one `run_finished`
+### IN-03: `config_path.parent.resolve()` and the `is_dir()` check sit where nothing converts an error into the one `run_finished` line (carried forward, updated)
 
-**File:** `vicmap_acquire/scheduled.py:1428-1436`
-**Issue:** The module docstring promises that every invocation that gets past argument parsing emits exactly one `run_finished` line. `Path.resolve()` and `Path.is_dir()` sit before the `try`. A symlink loop (`RuntimeError`, or `OSError` on newer Pythons) or an odd filesystem error there would escape `run_cycle` as a traceback with no `run_finished` line and no `last-run.json`. The window is narrow, but it is the one path out of `run_cycle` that breaks the stated contract.
-**Fix:** Move the `config_root` derivation and the `is_dir()` check inside the existing `try`. Alternatively wrap them and map any `OSError` or `RuntimeError` to the `preflight_failed` / `config_invalid` verdict already used for a missing directory.
+**File:** `vicmap_acquire/scheduled.py:1430, 1446-1448`
+**Issue:** The module docstring promises exactly one `run_finished` line for every invocation that gets past argument parsing. `Path.resolve()` at line 1430 is still outside any handler. A symlink loop (`RuntimeError`, or `OSError` on newer Pythons) escapes `run_cycle` as a traceback with no `run_finished` line and no `last-run.json`. `is_dir()` is now inside a `try`, but that `try` has only a `finally`, so it handles nothing for this purpose. The `clock()` call at line 1428 and the `INVOCATION_ID` parsing sit outside the `try` too, though they are not realistic failure points.
+**Fix:** Derive `config_root` inside the cycle and map `OSError` or `RuntimeError` to the existing `preflight_failed` / `config_invalid` verdict. For example, wrap `config_path.parent.resolve()` and `is_dir()` together and fall back to `False`.
+
+### IN-08: A stand-down is recognised by object identity, far from where it is produced
+
+**File:** `vicmap_acquire/scheduled.py:1361, 1488-1489`
+**Issue:** `_execute` signals a `.batch.lock` stand-down by returning the module singleton `_STOOD_DOWN`. `run_cycle` then sets `write_state = False` with `if verdict is _STOOD_DOWN`. The correctness of D-230 depends on that identity surviving unchanged. If someone later routes the verdict through `dataclasses.replace`, a copy, or a helper such as `_with_state_write_failed`, or compares by value, the check silently becomes false. The cycle would then rewrite `last-run.json` as `skipped_lock_held` and roll back `last_success`, which is exactly the masking D-230 forbids. The new tests would catch it, but the coupling is implicit.
+**Fix:** Make the intent explicit, for example a `stood_down: bool` field on `CycleVerdict`, or let `_execute` return `(verdict, write_state)`. At minimum, comment at line 1361 that identity is load-bearing.
+
+### IN-09: `run_scheduled.py` docstring has an over-long rewrapped line and an ambiguous phrase
+
+**File:** `run_scheduled.py:16-21`
+**Issue:** The edit left line 21 at about 95 characters (`standing.json, so the holder's record is never replaced. Output is closed-vocabulary only:`), while the rest of the docstring wraps at about 80. Also, "so the holder's record is never replaced" now covers the `.batch.lock` case, where a hand batch run holds that lock. A hand batch run never writes `last-run.json`, so "the holder's record" is not what is protected there. The real guarantee is that the previous cycle's record is neither replaced nor has its `last_success` rolled back.
+**Fix:** Rewrap, and reword to "so the previous record, and its `last_success`, is never replaced".
+
+### IN-10: The batch-lock stand-down is tested by four near-identical copies of a 10-line `run_cycle` call
+
+**File:** `tests/test_scheduled.py:1843-1869, 1981-2051`
+**Issue:** `test_a_batch_lock_stand_down_leaves_the_file_alone`, `test_a_batch_lock_stand_down_reads_and_writes_no_state_file` and `test_a_batch_lock_stand_down_keeps_a_healthy_records_last_success` each hand-roll the same hold-the-lock, `run_cycle`, release sequence. Their assertions overlap: the first and second both assert `skipped_lock_held`, no step ran, and no `last-run.json`. They differ only in the seeded state and the spies. Copy-pasted setup drifts. For example, only the second asserts that the `run_finished` line is the last line and appears once, and only the third checks the holder's bytes. The first test (`standing.json` seeds) never asserts the single-line contract. The tests are correct as written.
+**Fix:** Extract a helper such as `stand_down_on_batch_lock(self, **kwargs)` that returns `(code, lines, runner)`. Fold the single-line and last-line assertion into it so every stand-down test checks the `run_finished` contract.
 
 ---
 
-_Reviewed: 2026-12-07T05:30:00Z_
+_Reviewed: 2026-12-23T00:00:00Z_
 _Reviewer: Claude (gsd-code-reviewer)_
 _Depth: standard_
