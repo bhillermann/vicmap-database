@@ -1,9 +1,9 @@
 ---
-status: diagnosed
+status: complete
 phase: 11-packaged-scheduled-run
 source: [11-VERIFICATION.md, 11-01-SUMMARY.md, 11-02-SUMMARY.md, 11-03-SUMMARY.md, 11-04-SUMMARY.md, 11-05-SUMMARY.md, 11-06-SUMMARY.md, 11-07-SUMMARY.md]
 started: 2026-12-04T05:10:00Z
-updated: 2026-12-07T03:40:00Z
+updated: 2026-12-22T22:01:57.097Z
 ---
 
 ## Current Test
@@ -68,7 +68,9 @@ blocked: 0
 
 - gap_id: G-11-2a
   truth: "A cycle that stands down on the held .scheduled.lock never writes last-run.json or standing.json; only the lock holder records state (WR-01)"
-  status: failed
+  status: resolved
+  resolved_by: 11-08-PLAN.md
+  resolved_at: 2026-12-23
   reason: "User reported: fix both. Review warning WR-01: a stood-down second invocation overwrites the holder's last-run.json without the lock, masking a prior failure (reproduced) and racing the holder's final write"
   severity: major
   test: 2
@@ -93,7 +95,9 @@ blocked: 0
   debug_session: .planning/debug/standdown-overwrites-last-run.md
 - gap_id: G-11-2b
   truth: "The classifier rejects a retention or staging_prune closing event whose mode or policy values disagree with what the cycle requested (WR-02)"
-  status: failed
+  status: resolved
+  resolved_by: 11-10-PLAN.md
+  resolved_at: 2026-12-23
   reason: "User reported: fix both. Review warning WR-02: retention closing line with mode list or wrong keep/day values, or staging_prune_finished with mode list or wrong older_than_seconds, is classified ok and advances last_success"
   severity: major
   test: 2
