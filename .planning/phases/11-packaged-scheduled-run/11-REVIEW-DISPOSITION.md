@@ -6,19 +6,31 @@ findings:
   - id: WR-01
     severity: warning
     disposition: open
-    title: "An unusable `.scheduled.lock` still reads and writes `last-run.json` without holding the lock"
+    title: "An unusable `.scheduled.lock` still reads and writes `last-run.json` without holding the lock (carried forward)"
   - id: IN-01
     severity: info
     disposition: open
-    title: "`expected` is rebound to a different type inside `_output_is_inconsistent`"
+    title: "`expected` is rebound to a different type inside `_output_is_inconsistent` (carried forward)"
   - id: IN-02
     severity: info
     disposition: open
-    title: "A generic exception in `_conclude` discards a pending SIGTERM verdict (exit 1, not 143)"
+    title: "A generic exception in `_conclude` discards a pending SIGTERM verdict (carried forward)"
   - id: IN-03
     severity: info
     disposition: open
-    title: "`config_path.parent.resolve()` and `is_dir()` run outside the try block that guarantees one `run_finished`"
+    title: "`config_path.parent.resolve()` and the `is_dir()` check sit where nothing converts an error into the one `run_finished` line (carried forward, updated)"
+  - id: IN-08
+    severity: info
+    disposition: open
+    title: "A stand-down is recognised by object identity, far from where it is produced"
+  - id: IN-09
+    severity: info
+    disposition: open
+    title: "`run_scheduled.py` docstring has an over-long rewrapped line and an ambiguous phrase"
+  - id: IN-10
+    severity: info
+    disposition: open
+    title: "The batch-lock stand-down is tested by four near-identical copies of a 10-line `run_cycle` call"
   - id: WR-02
     severity: warning
     disposition: fixed
@@ -47,9 +59,9 @@ findings:
     severity: info
     disposition: open
     title: "A non-`StateWriteFailed` error while building `last-run.json` leaves the previous file in place"
-open: 10
-total: 11
-recorded: 2026-12-07T05:19:19.245Z
+open: 13
+total: 14
+recorded: 2026-12-22T21:23:05.492Z
 ---
 
 # Phase 11: Code Review Disposition
@@ -60,6 +72,9 @@ recorded: 2026-12-07T05:19:19.245Z
 | IN-01 | info | open | - |
 | IN-02 | info | open | - |
 | IN-03 | info | open | - |
+| IN-08 | info | open | - |
+| IN-09 | info | open | - |
+| IN-10 | info | open | - |
 | WR-02 | warning | fixed | 11-09, 11-10 (G-11-2b) (not in the current review) |
 | WR-03 | warning | open | - (not in the current review) |
 | WR-04 | warning | open | - (not in the current review) |
