@@ -1,6 +1,6 @@
 ---
 phase: 11-packaged-scheduled-run
-verified: 2026-12-07T06:00:00Z
+verified: 2026-12-23T09:00:00Z
 status: passed
 score: 5/5 must-haves verified
 covered_files:
@@ -49,103 +49,95 @@ covered_files:
   - "vicmap_acquire/runlock.py"
   - "vicmap_acquire/scheduled.py"
   - "vicmap_acquire/scheduled_state.py"
-covered_digest: "v4:sha256:de647f8115405f0d8b31ef3c27f2597a61a1b86241e41160a2b7b1c8aa1528c2"
+covered_digest: "v4:sha256:41e8b84180a9d166f6473e4e22f005da97f356d6e801c2e35b6caf8772c8d90b"
 behavior_unverified: 0
 overrides_applied: 0
 re_verification:
-  previous_status: human_needed
+  previous_status: passed
   previous_score: 5/5
-  gaps_closed:
-    - "G-11-2a / review WR-01 (old): a .scheduled.lock stand-down no longer reads or writes last-run.json or standing.json (plan 11-08)"
-    - "G-11-2b / review WR-02 (old): a retention or staging_prune closing event whose mode or policy differs from what the cycle requested is failed with step_output_unrecognised (plans 11-09, 11-10)"
+  gaps_closed: []
   gaps_remaining: []
   regressions: []
 advisory:
-  - finding: "New review WR-01 (id reused): on RunLockUnavailable the cycle leaves write_state True, so a process that never took .scheduled.lock reads and writes last-run.json (scheduled.py 1451-1454, 1542-1547) with a failed / scheduled_lock_unavailable record"
+  - finding: "Review WR-01 (still open in 11-REVIEW-DISPOSITION.md): on RunLockUnavailable the cycle leaves write_state True, so a process that never took .scheduled.lock reads and writes last-run.json with a failed / scheduled_lock_unavailable record (scheduled.py 1445, 1463-1467, 1564-1572)"
     category: architectural
-    reason: "Outside the phase must-haves: RUN-03 and ROADMAP SC4 bind only a run that holds the lock and a run that stands down because another run holds it; an unusable lock is neither. The behaviour is the documented, plan-approved design (11-08 key decision, module docstring). No failing test or reproduced defect: the interleaving needs a non-EAGAIN flock errno (for example ENOLCK) while another cycle holds the lock. Triage in 11-REVIEW-DISPOSITION.md as fix or deferred"
+    reason: "Outside the phase must-haves: RUN-03 and ROADMAP SC4 bind a run that holds the lock and a run that stands down because another run holds it; an unusable lock is neither. The behaviour is the documented, plan-approved design (11-08 key decision) and LockFaultTest pins the failure record. The harmful interleaving needs a non-EAGAIN flock errno while another cycle holds the lock; no failing test or reproduction exists"
     evidence_status: "none provided (judgement-tier, no red test)"
 ---
 
 # Phase 11: Packaged Scheduled Run Verification Report
 
 **Phase Goal:** The operator can run one packaged command that performs a complete unattended cycle (artifact and report retention, batch, completion check, staging prune) from any directory outside the dev shell, and gets a correct exit status and a machine-readable outcome.
-**Verified:** 2026-12-07T06:00:00Z
+**Verified:** 2026-12-23T09:00:00Z
 **Status:** passed
-**Re-verification:** Yes, after gap closure (plans 11-08, 11-09, 11-10 for UAT gaps G-11-2a and G-11-2b)
+**Re-verification:** Yes. The previous report (2026-12-07) was stale: `.gitignore`, `flake.nix`, `run_scheduled.py`, `vicmap_acquire/scheduled.py`, `vicmap_acquire/config.py`, `vicmap_acquire/evidence.py`, `vicmap.toml`, `tests/test_packaged_smoke.py`, `tests/test_repository_policy.py` and others were changed by Phases 12 and 13. Every truth was re-checked against HEAD (`2b47497`), not carried over.
 
 ## Goal Achievement
 
-The two UAT gaps are closed in code, in tests and in the planning documents, and I reproduced each fix by running the code rather than reading SUMMARY.md. The five roadmap success criteria still hold after the gap-closure changes (no regression). The two human items of the earlier report are discharged: the live credentialed cycle was run by the operator and recorded as `pass` in 11-UAT.md test 1 (exit 0, `run_finished` last, outcome `completed`, `last_success` advanced), and the WR-01/WR-02 disposition was answered "fix both" and both fixes are verified here.
+The phase goal still holds at HEAD. The later-phase changes (NixOS module, `vicmap-notify-failure`, `[notify]` config, `INVOCATION_ID` binding in `last-run.json`) added code around the Phase 11 contract and did not break it. The packaged smoke test now expects 14 wrappers (the 13 from plan 11-07 plus Phase 13's notifier); that is an intended extension, and the test asserts the exact set.
 
-### Gap closure verification
-
-**G-11-2a (old WR-01): a stand-down on `.scheduled.lock` must not touch state files. CLOSED.**
-
-- Code: `run_cycle` (scheduled.py 1443-1451) sets `write_state = False` only in `except runlock.RunLockHeld` for `.scheduled.lock`. `RunLockUnavailable` and the missing-config-directory verdict keep `write_state = True` (not keyed on `lock is None`, as the plan required). `_conclude` (1523-1551) gates both `read_last_success` and `write_last_run` behind `if write_state:` and still emits the single `run_finished`. `.batch.lock` start-up stand-down and the A1 mid-cycle `batch_lock_held` skip are untouched and still write.
-- Independent behavioural check (in-process, scratch, `python -I`): with a prior `last-run.json` and a real holder on `.scheduled.lock`, `run_cycle` returned 0, the file was byte-identical, no `.tmp` appeared, exactly one `run_finished` was printed (`skipped_lock_held`, exit 0, four `not_run`). With no prior file, the file stayed absent.
-- Behavioural tests (behavior-dependent truth, so a passing test is required and was run): `ScheduledLockStandDownStateTest` (no read/no write call-spies, stand-down fired inside the holder's final emit for both a failed and a healthy holder, missing-config-directory guard), `LockStandDownTest.test_a_scheduled_lock_stand_down_keeps_a_prior_failed_record`, `..._with_no_previous_file_writes_nothing`, plus the batch-lock regression tests. All 24 named gap-closure tests pass.
-- Docs amended and consistent: D-200 (CONTEXT), REQUIREMENTS.md RUN-03 ("Each scheduled run that holds the scheduled lock writes ...; a run that stands down ... writes no state file"), ROADMAP SC4, module docstring, `run_scheduled.py`. The `.batch.lock` start-up masking is recorded as an out-of-scope todo (`.planning/todos/pending/2026-12-07-batch-lock-standdown-can-mask-a-prior-failure.md`, present).
-
-**G-11-2b (old WR-02): the classifier must reject a closing event that does not echo the requested mode and policy. CLOSED.**
-
-- Code: `Step` has a fourth field `closing` set on every `STEPS` row (retention: `mode=delete`, the three `[scheduled]` values; staging_prune: `mode=drop`, `older_than_seconds = staging_retention_days * 86400`; batch/completion `{}`). `_run_step` passes `step.closing(cfg)` (1157), `classify_step` raises `ValueError` unless the key set equals `_EXPECTED_CLOSING_FIELDS[step]` (so the cross-check cannot be skipped silently), and `_output_is_inconsistent` compares every field right after `closing = closings[0]`. Order: the A1 lock-skip rule runs before the check, so a lock-held prune is still `skipped`.
-- Independent behavioural check (real `evidence` constructors, expectation taken from the production `STEPS` row): correct retention and staging closings classify `ok`; retention `mode=list`, `keep_superseded=99`, `report_retention_days=1`, `run_retention_days=3650`, staging `mode=list` and `older_than_seconds=3600` each classify `failed` with `step_output_unrecognised`; omitting the expectation raises `ValueError`.
-- Real-child agreement (guards against a nightly false failure): `tests.test_scheduled_contract` drives real `prune_artifacts.main` and `prune_staging.main` against the production `STEPS` expectation; `prune_staging` N days equals N*86400 at 1, 14, 30 and 3650; a real `prune_artifacts` without `--yes` classifies failed. Pass.
-- Oracle side (11-10): `REQUEST_FLAGS` wrong-value shapes rendered through the real constructors, oracle's own contradiction rule, echo-back mutant caught (`HarnessSensitivityTest`), `ImportIndependenceTest` still passes. 524 tests OK in the eight scheduled modules.
-- Dispositions: WR-02 `fixed` in 11-REVIEW-DISPOSITION.md, F2 research row amended.
-
-### Observable Truths (ROADMAP success criteria, regression check)
+### Observable Truths (ROADMAP success criteria)
 
 | # | Truth | Status | Evidence |
 |---|-------|--------|----------|
-| 1 | From a non-repo directory under `env -i`, every packaged CLI starts with GDAL on PATH and `PROJ_DATA` incl. the ICSM grid; dev shell and package share one Python environment | VERIFIED | `tests.test_packaged_smoke` re-run: 12 tests OK (builds `.#default`, `env -i` from an empty dir, `nix eval` identity of dev-shell and package env). `flake.nix` and wrapper files unchanged by 11-08..10 (`git diff 99c4335..HEAD` touches only `scheduled.py` and `run_scheduled.py` in product code) |
-| 2 | `run_scheduled` runs retention, batch, completion, staging prune in order; a hard-failed step does not stop later steps and the exit is non-zero | VERIFIED | `STEPS` order unchanged; `_execute` loop unchanged; `HardFailureTest` and `tests.test_run_scheduled` pass in the 524-test run. New: a retention closing in list mode makes the cycle exit 1 while later steps still run (`UnrecognisedOutputTest`) |
-| 3 | Awaiting-zip order and `batch_lock_held` overlap follow a documented exit contract; an injected hard failure in any step exits non-zero | VERIFIED | Contract table in the `scheduled.py` docstring now also states that a `.scheduled.lock` stand-down writes no state file; A1 skip still `completed_with_skips`, `last_success` unchanged (regression tests pass); differential oracle plus contract tests pass |
-| 4 | Every run that holds the scheduled lock leaves an atomic `last-run.json` (a run standing down on that lock leaves the holder's file untouched); exactly one closed-vocabulary `run_finished` with no secrets, hosts, paths, URLs or mail metadata | VERIFIED | Stand-down behaviour reproduced above (one `run_finished`, file untouched). Holder path unchanged: `scheduled_state` 59 state tests pass, canary tests pass. Preflight and symlink-lock faults still write a failed record (`LockFaultTest`) |
-| 5 | Retention keeps last N superseded zips, deletes only strict `superseded-<ts>` dirs, never a live zip or through a symlink, under the run lock, dry run; reports older than N days; staging older than N days (14) | VERIFIED | `tests.test_artifact_retention`, `..._differential`, `test_prune_artifacts`, `test_inventory_config`, `test_repository_policy`: 233 tests OK. `prune_artifacts.py` and `artifact_retention.py` unchanged since the first verification. Staging argv `--older-than 14d --yes` unchanged and now also cross-checked against the child's closing event |
+| 1 | From a non-repo directory under `env -i`, every packaged CLI starts with GDAL on PATH and `PROJ_DATA` incl. the ICSM grid; dev shell and package share one Python environment | VERIFIED | `flake.nix` builds one `pythonEnv` (line 98), `packages.default` wraps each CLI with `makeWrapper ${pythonEnv}/bin/python` plus `--set PROJ_DATA` and prefixed GDAL (lines 142-186), dev shell reuses `pythonEnv` (line 206). I re-ran `python -m unittest tests.test_packaged_smoke`: 13 tests OK (builds git flake `.#default`; covers exact wrapper set, usage from an empty environment, `env -i` GDAL/PROJ/dependencies, PATH-shadowing and PYTHONPATH-shadowing resistance, preflight failure from a non-repo directory, list-mode prune deleting nothing, dev-shell/package env identity) |
+| 2 | `run_scheduled` runs retention, batch, completion, staging prune in order; a hard-failed step does not stop later steps and the exit is non-zero | VERIFIED | `STEPS` tuple (scheduled.py 242-266) holds the four rows in that order; `HardFailureTest` and `tests.test_run_scheduled` pass in the 777-test run |
+| 3 | Awaiting-zip order and `batch_lock_held` overlap follow a documented exit contract; an injected hard failure in any step exits non-zero | VERIFIED | `StandingExitTest`, `MidCycleLockTest`, `StaysHardTest`, `HardFailureTest`, differential oracle `test_scheduled_classify_differential` and `test_scheduled_contract` (real-CLI) all pass |
+| 4 | Every run that holds the scheduled lock leaves an atomic `last-run.json` (a stand-down leaves the holder's file untouched), per-step outcomes, closed-vocabulary codes, `last_success`; exactly one closed-vocabulary `run_finished` with no secrets, hosts, paths, URLs or mail metadata | VERIFIED | Code: `run_cycle` sets `write_state = False` only on `RunLockHeld` (and for a `.batch.lock` start-up stand-down, D-230); `_conclude` gates `read_last_success` and `write_last_run` behind `if write_state` and always emits one `run_finished`. My own `python -I` run (see spot-checks) reproduced both stand-down cases. State/canary tests (`test_scheduled_state`, `test_evidence`) pass |
+| 5 | Retention keeps last N superseded zips, deletes only strict `superseded-<ts>` dirs, never a live zip or through a symlink, under the run lock, with a dry run; reports older than N days; staging older than N days (14) | VERIFIED | `prune_artifacts.py` takes `runlock.acquire_run_lock(run_root)` (line 162); `artifact_retention.py` judges every entry by `lstat` with `follow_symlinks=False` and `dir_fd` opens; `STEPS` staging row passes `--older-than <N>d --yes`; `test_artifact_retention`, `..._differential`, `test_prune_artifacts`, `test_inventory_config`, `test_repository_policy` pass; packaged list-mode prune deletes nothing (smoke) |
 
-**Score:** 5/5 roadmap success criteria verified, 0 behavior-unverified. Gap truths G-11-2a and G-11-2b are both VERIFIED (above).
+**Score:** 5/5 truths verified, 0 behavior-unverified. Behavior-dependent truths (state transitions, stand-down gating) are backed by named tests that passed plus my own in-process reproduction, not by symbol presence.
+
+### Closure of UAT gaps G-11-2a and G-11-2b (11-UAT.md still says `diagnosed`)
+
+11-UAT.md test 2 is recorded as `issue` ("fix both") with status `diagnosed`. Gap-closure plans 11-08, 11-09 and 11-10 addressed it. Checked against the code at HEAD:
+
+- **G-11-2a (WR-01, stand-down must not write state): CLOSED in code.** The `RunLockHeld` branch sets `write_state = False`, and `_conclude` does not read or write `last-run.json` when it is False. The `.batch.lock` start-up stand-down follows the same rule (D-230). RUN-03 and SC4 are amended to match. The residual path is the different `RunLockUnavailable` case, tracked below as an advisory.
+- **G-11-2b (WR-02, closing mode/policy cross-check): CLOSED in code.** `Step.closing` is set on every `STEPS` row (retention: `mode=delete` plus the three policy values; staging: `mode=drop`, `older_than_seconds = staging_retention_days * 86400`). `_run_step` passes `step.closing(cfg)` to `classify_step`, which raises `ValueError` unless the key set equals `_EXPECTED_CLOSING_FIELDS[step]`, and `_output_is_inconsistent` compares each field. Tests at `test_scheduled.py` 976-1047 cover wrong mode and wrong policy values for both steps; 11-REVIEW-DISPOSITION.md marks WR-02 `fixed`.
+
+The UAT file itself still needs updating by `verify-work` (not edited here).
 
 ### Required Artifacts
 
 | Artifact | Expected | Status | Details |
 |----------|----------|--------|---------|
-| `vicmap_acquire/scheduled.py` | `write_state` gate; `Step.closing`; `expected_closing` cross-check | VERIFIED | Substantive and wired from `run_cycle` / `_run_step` / `classify_step`; no TBD/FIXME/XXX markers in the phase's reviewed files |
-| `run_scheduled.py` | Docstring matches the new rule | VERIFIED | Changed by 11-08 |
-| `tests/test_scheduled.py`, `tests/test_run_scheduled.py`, `tests/test_scheduled_contract.py`, `tests/test_scheduled_classify_differential.py` | Pin both fixes | VERIFIED | Gap-closure classes listed above all pass |
-| All earlier artifacts (`prune_artifacts.py`, `artifact_retention.py`, `scheduled_state.py`, `runlock.py`, `config.py`, `evidence.py`, `flake.nix`, `vicmap.toml`) | As in the first verification | VERIFIED (unchanged) | Their test modules pass: 233 + 12 + 524 tests |
+| `run_scheduled.py` | Packaged entrypoint (91 lines) | VERIFIED | Wired as a wrapper in `flake.nix` `clis`; `tests.test_run_scheduled` passes |
+| `vicmap_acquire/scheduled.py` (1608 lines) | STEPS, classifier, `run_cycle`, `_conclude` | VERIFIED | Substantive and wired; no TBD/FIXME/XXX |
+| `prune_artifacts.py`, `vicmap_acquire/artifact_retention.py` | Retention tool | VERIFIED | Lock, lstat-only, dry-run default (`--yes` required) |
+| `vicmap_acquire/scheduled_state.py`, `runlock.py`, `evidence.py`, `config.py` | State file, locks, events, `[scheduled]` loader | VERIFIED | Their test modules pass |
+| `vicmap.toml` `[scheduled]` | Shipped defaults | VERIFIED | `test_scheduled_config`, `test_inventory_config` pass |
+| `flake.nix` `packages.default` | One wrapper per CLI over shared `pythonEnv` | VERIFIED | 13 smoke tests pass |
+| `.gitignore` | State files ignored | VERIFIED | `test_repository_policy` passes |
 
 ### Key Link Verification
 
 | From | To | Via | Status |
 |------|----|-----|--------|
-| `run_cycle` `except RunLockHeld` | `_conclude(write_state=False)` | keyword argument (line 1480) | WIRED |
-| `_conclude` | `read_last_success` / `write_last_run` | gated by `if write_state` | WIRED |
-| `STEPS[*].closing` | `_run_step` | `step.closing(cfg)` into `classify_step(expected_closing=...)` (1157) | WIRED |
-| `classify_step` | `_output_is_inconsistent` | `expected` argument, compared per field | WIRED |
-| `prune_artifacts` / `prune_staging` closing events | `STEPS` expectation | real-CLI contract tests | WIRED |
+| `run_cycle` `except RunLockHeld` | `_conclude(write_state=False)` | `write_state` keyword | WIRED |
+| `_conclude` | `read_last_success` / `write_last_run` | `if write_state:` gate | WIRED |
+| `STEPS[*].closing` | `classify_step(expected_closing=...)` | `_run_step` (line 1159) | WIRED |
+| `classify_step` | `_output_is_inconsistent` | per-field comparison (line 685) | WIRED |
+| `prune_artifacts.main` | run lock | `acquire_run_lock(run_root)` (line 162) | WIRED |
+| `flake.nix` wrappers | `pythonEnv` | `makeWrapper` | WIRED |
 
 ### Data-Flow Trace (Level 4)
 
 | Artifact | Data | Source | Real data | Status |
 |----------|------|--------|-----------|--------|
-| `_output_is_inconsistent` expectation | `step.closing(cfg)` | `ScheduledConfig` from `vicmap.toml` `[scheduled]` | Yes (same values the child reads and echoes) | FLOWING |
-| `last-run.json` on a stand-down | none (not written) | n/a | n/a (intended) | VERIFIED by absence check |
+| closing-event expectation | `step.closing(cfg)` | `ScheduledConfig` loaded from `vicmap.toml` `[scheduled]` | Yes, same values the child reads and echoes (real-CLI contract tests agree) | FLOWING |
+| `last-run.json` | `build_last_run(...)` | step results from real child output | Yes; live acceptance run 2026-12-07 produced a real record | FLOWING |
 
 ### Behavioral Spot-Checks
 
 | Behavior | Command | Result | Status |
 |----------|---------|--------|--------|
-| Stand-down leaves prior file byte-identical, single `run_finished` | in-process `run_cycle` with a real `.scheduled.lock` holder | `file unchanged: True`, 1 event, `skipped_lock_held`, exit 0, no tmp | PASS |
-| Stand-down with no prior file writes nothing | same, empty dir | directory holds only `vicmap.toml` and `.scheduled.lock` | PASS |
-| Wrong mode or policy rejected | `classify_step` with real constructors, 6 mismatch shapes | all `failed`/`step_output_unrecognised`; correct shapes `ok` | PASS |
-| Missing expectation refused | `classify_step("retention", run)` | `ValueError` | PASS |
-| Scheduled modules (8) | `python -m unittest tests.test_scheduled tests.test_run_scheduled tests.test_scheduled_classify_differential tests.test_scheduled_contract tests.test_scheduled_state tests.test_scheduled_config tests.test_scheduled_standing_differential tests.test_evidence` | 524 tests OK | PASS |
-| Retention/config/policy modules (5) | `tests.test_artifact_retention ..._differential test_inventory_config test_prune_artifacts test_repository_policy` | 233 tests OK | PASS |
-| Packaged smoke | `tests.test_packaged_smoke` | 12 tests OK | PASS |
-
-I did not re-run the plans' source mutations (`write_state = True`, comparison replaced by `if False`) because that would edit product code; the summaries report 9 and 11 failing tests respectively, and my own in-process checks above independently show the fixed behaviour.
+| Stand-down leaves prior `last-run.json` byte-identical, emits one `run_finished` | `python -I` scratch script: `run_cycle` with a real holder on `.scheduled.lock` and a prior file | rc 0, one `run_finished` `skipped_lock_held`, file unchanged True, no tmp file | PASS |
+| Stand-down with no prior file writes nothing | same, fresh dir | dir holds only `.scheduled.lock` and `vicmap.toml`, rc 0 | PASS |
+| Missing closing expectation refused | `classify_step("retention", None)` | `ValueError` | PASS |
+| Phase 11 modules (13) | `python -m unittest tests.test_scheduled tests.test_run_scheduled tests.test_scheduled_classify_differential tests.test_scheduled_contract tests.test_scheduled_state tests.test_scheduled_config tests.test_scheduled_standing_differential tests.test_evidence tests.test_artifact_retention tests.test_artifact_retention_differential tests.test_inventory_config tests.test_prune_artifacts tests.test_repository_policy` | 777 tests OK | PASS |
+| Packaged smoke | `python -m unittest tests.test_packaged_smoke` | 13 tests OK | PASS |
+| Gap-closure classes | `ScheduledLockStandDownStateTest`, `UnrecognisedTest`, `test_scheduled_classify_differential` | 48 tests OK | PASS |
+| Full suite (cited from the caller, not re-run by me) | `python -m unittest discover -s tests -t .` | 2827 OK, 4 skipped | CITED |
 
 ### Probe Execution
 
@@ -155,52 +147,41 @@ SKIPPED: no `scripts/*/tests/probe-*.sh` probes are declared by the phase plans.
 
 | Requirement | Source Plan(s) | Status | Evidence |
 |-------------|----------------|--------|----------|
-| PKG-01 | 11-07 | SATISFIED | smoke test, unchanged |
-| PKG-02 | 11-07 | SATISFIED | smoke test, unchanged |
-| RUN-01 | 11-01, 11-04, 11-06 | SATISFIED | STEPS order and `_execute` loop unchanged |
-| RUN-02 | 11-01, 11-04, 11-06, 11-09, 11-10 | SATISFIED | wrong mode/policy is now a hard failure; oracle agrees |
-| RUN-03 | 11-01, 11-02, 11-06, 11-08 | SATISFIED | requirement text amended to the holder-only rule and verified |
-| RUN-04 | 11-01, 11-04, 11-06 | SATISFIED | one `run_finished` on every path including the stand-down |
-| RET-01 | 11-02, 11-03, 11-09 | SATISFIED | unchanged; retention closing now cross-checked |
-| RET-02 | 11-02, 11-03, 11-09 | SATISFIED | unchanged |
-| RET-03 | 11-01, 11-02, 11-04, 11-09 | SATISFIED | staging age cross-checked (N days == N*86400) |
-| RET-04 | 11-05, 11-09 | SATISFIED | unchanged |
+| PKG-01 | 11-07 | SATISFIED | `packages.default` wrappers; smoke test (13 OK) incl. `env -i` from a non-repo directory |
+| PKG-02 | 11-07 | SATISFIED | one `pythonEnv` shared by package and dev shell; env-identity smoke test |
+| RUN-01 | 11-01, 11-04, 11-06, 11-09 | SATISFIED | `STEPS` order; `_execute` loop continues after a failure |
+| RUN-02 | 11-01, 11-04, 11-06, 11-09, 11-10 | SATISFIED | exit contract tables, oracle, wrong mode/policy is a hard failure |
+| RUN-03 | 11-01, 11-02, 11-06, 11-08 | SATISFIED | atomic `last-run.json` by the lock holder; stand-down writes nothing (reproduced) |
+| RUN-04 | 11-01, 11-04, 11-06 | SATISFIED | single `run_finished` on every path, canary tests pass |
+| RET-01 | 11-02, 11-03, 11-09 | SATISFIED | keep-N, strict names, lstat-only, lock, dry-run default |
+| RET-02 | 11-02, 11-03, 11-09 | SATISFIED | report-age retention tests pass |
+| RET-03 | 11-01, 11-02, 11-04, 11-09 | SATISFIED | staging argv `--older-than 14d --yes`, cross-checked N days == N*86400 |
+| RET-04 | 11-05, 11-09 | SATISFIED | runs/ retention with keep-latest-proof (D-216); live preview accepted (UAT 7) |
 
-All 10 phase requirement IDs appear in at least one PLAN `requirements:` field and are defined in REQUIREMENTS.md with a `Phase 11` row marked Complete. No orphaned Phase 11 IDs (PKG-03 and RUN-05 belong to Phase 12).
+All 10 requirement IDs are claimed by at least one PLAN `requirements:` field and are marked `[x]` and Complete in REQUIREMENTS.md. No orphaned Phase 11 requirements (PKG-03 and RUN-05 belong to Phase 12).
 
 ### Anti-Patterns Found
 
 | File | Line | Pattern | Severity | Impact |
 |------|------|---------|----------|--------|
-| `vicmap_acquire/scheduled.py` | 1451-1454, 1542-1547 | New review WR-01: `RunLockUnavailable` leaves `write_state` True, so a never-locked process does a read-modify-write of `last-run.json` | WARNING, advisory (see below) | Not a must-have failure; see judgement |
-| `vicmap_acquire/scheduled.py` | 684 | IN-01 `expected` rebound to a `str` in the batch branch | INFO | Harmless today; the parameter is not read afterwards |
-| `vicmap_acquire/scheduled.py` | 1550-1551 | IN-02 generic exception in `_conclude` drops a pending SIGTERM verdict (exit 1 not 143) | INFO | Same family as IN-07, narrow |
-| `vicmap_acquire/scheduled.py` | 1428-1436 | IN-03 `resolve()` / `is_dir()` outside the one-`run_finished` try block | INFO | Narrow (symlink loop) |
-| other | - | WR-03, WR-04, IN-04..IN-07 from earlier reviews, still `open` | WARNING/INFO | None falsifies a truth (as in the first verification) |
+| `vicmap_acquire/scheduled.py` | 1463-1467, 1564-1572 | Review WR-01: `RunLockUnavailable` leaves `write_state` True, so a never-locked process read-modify-writes `last-run.json` | WARNING, advisory | Not a must-have failure; see judgement |
+| `vicmap_acquire/scheduled.py` | various | IN-01 (rebound `expected`), IN-02, IN-03, IN-08..IN-10, WR-03, WR-04 and older infos, all `open` in 11-REVIEW-DISPOSITION.md | WARNING/INFO | None falsifies a truth |
 
-### Judgement: new review WR-01 (unusable `.scheduled.lock` still writes state)
+No `TBD`, `FIXME` or `XXX` markers in the phase's product files (grep over `run_scheduled.py`, `prune_artifacts.py`, `scheduled.py`, `artifact_retention.py`, `scheduled_state.py`, `runlock.py`, `flake.nix`).
 
-**Verdict: a separate advisory finding, not a gap against the phase must-haves.** Reasons:
+### Judgement: review WR-01 (unusable `.scheduled.lock` still writes state)
 
-1. **RUN-03 and ROADMAP SC4 do not cover it.** As amended, they bind exactly two cases: a run that holds `.scheduled.lock` writes `last-run.json`; a run that stands down because another run holds that lock writes no state file. A process whose lock is unusable (symlink at the lock path, unopenable file, non-EAGAIN `flock` errno) neither holds the lock nor lost it to another run, so neither clause is violated. SC4's "every run that holds the scheduled lock" is vacuous for it.
-2. **D-200 is unaffected.** D-200 speaks of the lock being *held* by another cycle at start; the unusable case is D-202 territory (an early hard failure that writes a failed record with `last_success` carried forward), which the module docstring states on purpose.
-3. **It was a deliberate decision, not an oversight.** The UAT gap's own `missing` list and 11-08's key decision say `RunLockUnavailable` and the missing-config-directory verdict "keep writing their failed records"; `LockFaultTest` pins the symlink case (exit 1, `scheduled_lock_unavailable`, `last-run.json` outcome `failed`). The review's statement that the path is untested is only half right: the failure record is tested, the interleaving with a concurrent holder is not.
-4. **The harmful interleaving is narrow and unreproduced.** It needs another cycle legitimately holding the lock while this process gets a non-EAGAIN `flock` errno (ENOLCK) or five consecutive EINTRs. For the realistic unusable-lock causes (symlink, permissions, not a directory) no holder can exist. The review offers no failing test, and I did not find one, so under the evidence gate this is advisory, recorded in the `advisory:` frontmatter.
-5. **Goal impact is nil.** Each run's exit code (1) and its single `run_finished` remain correct; only a hypothetical lost-update on `last-run.json` is at stake, and the monitoring signal (a failed exit plus the journal event) is preserved.
-
-Recommendation, not a gate: triage the row in 11-REVIEW-DISPOSITION.md as `fixed` (apply the review's minimal option: do not read or advance `last_success` for a lock never held, plus a test that makes `acquire_run_lock` raise `RunLockUnavailable`) or `deferred` with the narrow-trigger reason, before Phase 13 relies on `last-run.json`.
+Advisory, not a gap against the must-haves. RUN-03 and SC4 bind a run that holds the lock and a run that loses it to another holder; a run whose lock is unusable (symlink at the lock path, unopenable file, non-EAGAIN `flock` errno) is neither. The behaviour is the documented 11-08 design, and `LockFaultTest` pins the failure record. The harmful interleaving needs a legitimate holder to exist while this process gets a non-EAGAIN errno such as ENOLCK; the realistic unusable-lock causes have no holder. No red test or reproduction exists, so under the evidence gate it stays advisory. Exit code (1) and the single `run_finished` stay correct. Recommended triage (not a gate): fix by not reading or advancing `last_success` for a lock never held, or mark `deferred` with the narrow-trigger reason, before Phase 13 or later relies on `last-run.json` for staleness decisions.
 
 ### Human Verification Required
 
-None outstanding. The earlier items were discharged: the live credentialed cycle is recorded in 11-UAT.md test 1 (`pass`, with run duration, exit 0, outcome `completed`, `last_success` 2026-12-07T02:08:12Z; the standing path was not exercised live because no such mail or orders existed, and it remains covered by the contract tests with fake runtimes), and the WR-01/WR-02 disposition was decided ("fix both") and verified closed above.
+None outstanding. The live credentialed acceptance run is recorded as `pass` in 11-UAT.md test 1 (2026-12-07: packaged `vicmap-run-scheduled` from `/tmp`, exit 0, `run_finished` last line, outcome `completed`, all four steps ok, `last_success` advanced). The standing-condition path was not exercised live (no such mail or orders existed) and is covered by the contract tests with fake runtimes.
 
 ### Gaps Summary
 
-No gaps. G-11-2a and G-11-2b are closed in code and tests, no success criterion or requirement regressed, and all 10 requirement IDs are accounted for. The one new review warning (unusable-lock write) is advisory and outside the must-haves.
-
-Note for the orchestrator: `covered_digest` was computed after the last product change with `verification.fingerprint`; if `phase.complete` re-stales this file, refresh the digest last.
+No gaps. All five roadmap success criteria and all ten requirement IDs hold at HEAD after the Phase 12 and 13 changes. G-11-2a and G-11-2b are closed in code and tests. The unusable-lock write (WR-01) is an open advisory outside the must-haves. Housekeeping for the orchestrator: 11-UAT.md still reads `status: diagnosed` and should be reconciled by `verify-work`.
 
 ---
 
-_Verified: 2026-12-07T06:00:00Z_
+_Verified: 2026-12-23T09:00:00Z_
 _Verifier: Claude (gsd-verifier)_
