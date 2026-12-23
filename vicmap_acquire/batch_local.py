@@ -15,6 +15,9 @@ Four jobs, all about what is on this machine's disk:
   mount points (review WR-02).
 - ``database_space_local``: the Phase 14 database disk gate for a local
   PostgreSQL (D-255, D-258, D-260), measured after unpack and before staging.
+- ``database_space_system_stats``: the remote gate that reads the server's own
+  mount (D-262) and applies the local rule, kind ``free``. Its probe is
+  injected.
 - ``database_space_budget``: the remote size-budget gate (D-261), which
   compares the database's size plus the order against a configured ceiling and
   reports kind ``budget``, never ``free``. Its probe is injected.
@@ -632,3 +635,40 @@ def database_space_budget(
     measured = max(0, max_database_bytes - size)
     outcome = "passed" if measured >= required else "insufficient"
     return DatabaseSpaceResult(outcome, "budget", unpacked, required, measured)
+
+
+# -- D-260, D-262: the database disk gate (system_stats mode) ------------------
+
+
+def database_space_system_stats(
+    run_directory: Path,
+    multiple: int,
+    min_free_bytes: int,
+    *,
+    disk_free,
+) -> DatabaseSpaceResult:
+    """D-262: does the server's own mount hold this order?
+
+    The same rule as local mode: ``max(multiple x the run folder's unpacked
+    bytes, min_free_bytes)`` against the free space ``disk_free()`` reports,
+    kind ``free``, equal passes. ``disk_free`` is injected and returns every
+    nonzero-size row for the configured mount; with more than one the lowest
+    is measured. Zero rows, a probe that raises ``MeasurementFailed`` and a
+    run folder that cannot be read are ``unmeasurable``, never ``passed``
+    (D-260, RESEARCH Pitfall 9). This function never touches a database.
+    """
+
+    try:
+        unpacked = unpacked_bytes(run_directory)
+    except OSError:
+        return DatabaseSpaceResult("unmeasurable", "free", None, None, None)
+    required = required_free_bytes(unpacked, multiple, min_free_bytes)
+    try:
+        values = tuple(disk_free())
+    except MeasurementFailed:
+        return DatabaseSpaceResult("unmeasurable", "free", unpacked, required, None)
+    if not values:
+        return DatabaseSpaceResult("unmeasurable", "free", unpacked, required, None)
+    lowest = min(values)
+    outcome = "passed" if lowest >= required else "insufficient"
+    return DatabaseSpaceResult(outcome, "free", unpacked, required, lowest)

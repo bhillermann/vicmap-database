@@ -119,6 +119,7 @@ _DATABASE_DISK_KEYS = MappingProxyType(
     {
         "off": frozenset({"mode"}),
         "local": frozenset({"mode", "paths", "multiple", "min_free_bytes"}),
+        "system_stats": frozenset({"mode", "mount_point", "multiple", "min_free_bytes"}),
         "budget": frozenset({"mode", "multiple", "max_database_bytes"}),
     }
 )
@@ -804,39 +805,60 @@ def load_batch_config(path: Path) -> BatchConfig:
 class DatabaseDiskConfig:
     """D-259: the database disk gate's settings, one mode at a time.
 
-    ``mode`` is ``off`` (no gate), ``local``, or ``budget``. ``paths`` and
-    ``min_free_bytes`` are set only for ``local``; ``multiple`` for ``local``
-    and ``budget``; ``max_database_bytes`` only for ``budget`` (D-261).
+    ``mode`` is ``off`` (no gate), ``local``, ``system_stats`` or ``budget``.
+    ``paths`` is set only for ``local``; ``mount_point`` (a mount on the
+    remote server, as a string) only for ``system_stats`` (D-262);
+    ``multiple`` for every mode but ``off``; ``min_free_bytes`` for ``local``
+    and ``system_stats``; ``max_database_bytes`` only for ``budget`` (D-261).
     """
 
     mode: str
     paths: tuple[Path, ...] = ()
     multiple: int | None = None
     min_free_bytes: int | None = None
+    mount_point: str | None = None
     max_database_bytes: int | None = None
 
 
-def _database_disk_paths(value: object) -> tuple[Path, ...]:
-    """A non-empty list of distinct absolute paths, checked by shape only.
+def _database_disk_path_text(item: str) -> str:
+    """One absolute, clean path string, checked by shape only (D-259, D-260).
 
-    Unlike ``_free_space_check_paths`` nothing here touches the filesystem
-    (D-260): a path that is missing or unreadable at run time must become a
-    per-order ``database_free_space_unmeasurable`` skip, not a refusal to
-    load, and a development or test host has no ``/var/lib/postgresql``.
+    Nothing here touches the filesystem: a path that is missing or unreadable
+    at run time must become a per-order ``database_free_space_unmeasurable``
+    skip, not a refusal to load, and a development or test host has no
+    ``/var/lib/postgresql``. The root path alone is allowed; any other
+    trailing slash, empty, ``.`` or ``..`` component is not.
     """
+
+    if not item.startswith("/") or (
+        item != "/" and any(part in {"", ".", ".."} for part in item.split("/")[1:])
+    ):
+        raise AcquisitionFailure("config_invalid")
+    return item
+
+
+def _database_disk_paths(value: object) -> tuple[Path, ...]:
+    """A non-empty list of distinct absolute paths, checked by shape only."""
 
     paths: list[Path] = []
     for item in _string_list(value):
-        # The root path alone is allowed; any other trailing slash is not.
-        if not item.startswith("/") or (
-            item != "/" and any(part in {"", ".", ".."} for part in item.split("/")[1:])
-        ):
-            raise AcquisitionFailure("config_invalid")
-        path = Path(item)
+        path = Path(_database_disk_path_text(item))
         if path in paths:
             raise AcquisitionFailure("config_invalid")
         paths.append(path)
     return tuple(paths)
+
+
+def _database_disk_mount_point(value: object) -> str:
+    """D-262: one absolute clean path naming a mount on the remote server.
+
+    The same shape rules as one entry of ``paths`` and no existence check. It
+    stays a ``str``, not a ``Path``: it is matched exactly against the
+    ``mount_point`` column of ``pg_sys_disk_info()`` and means nothing on
+    this host.
+    """
+
+    return _database_disk_path_text(_strict_string(value))
 
 
 def load_database_disk_config(path: Path) -> DatabaseDiskConfig:
@@ -848,8 +870,9 @@ def load_database_disk_config(path: Path) -> DatabaseDiskConfig:
     holds only ``mode``; ``local`` holds ``paths`` (distinct absolute paths,
     shape only, never checked for existence), ``multiple`` (1 to 100) and
     ``min_free_bytes`` (1 byte to 1 PiB); ``budget`` holds ``multiple`` and
-    ``max_database_bytes`` (1 byte to 1 PiB, D-261). Every fault is
-    ``config_invalid``.
+    ``max_database_bytes`` (1 byte to 1 PiB, D-261); ``system_stats`` holds
+    ``mount_point`` (one absolute clean path, shape only, D-262), ``multiple``
+    and ``min_free_bytes``. Every fault is ``config_invalid``.
     """
 
     load_config(path)
@@ -867,6 +890,17 @@ def load_database_disk_config(path: Path) -> DatabaseDiskConfig:
             raise AcquisitionFailure("config_invalid")
         if mode == "off":
             return DatabaseDiskConfig(mode="off")
+        if mode == "system_stats":
+            return DatabaseDiskConfig(
+                mode="system_stats",
+                mount_point=_database_disk_mount_point(section["mount_point"]),
+                multiple=_bounded_integer(
+                    section["multiple"], *_FREE_SPACE_MULTIPLE_BOUNDS
+                ),
+                min_free_bytes=_bounded_integer(
+                    section["min_free_bytes"], *_MIN_FREE_BYTES_BOUNDS
+                ),
+            )
         if mode == "budget":
             return DatabaseDiskConfig(
                 mode="budget",

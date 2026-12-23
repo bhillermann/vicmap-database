@@ -1637,6 +1637,13 @@ class BatchDatabase(Protocol):
         runtime maps it to ``MeasurementFailed`` (D-260)."""
         ...
 
+    def disk_free(self, mount_point: str) -> tuple[int, ...]:
+        """D-262: the ``free_space`` of every nonzero-size
+        ``pg_sys_disk_info()`` row for ``mount_point``, over the loader's
+        connection. Zero rows is an empty tuple; an ``audit.AuditFailure``
+        propagates and the production runtime maps it (D-260)."""
+        ...
+
 
 _READY_NOTIFICATION = "ready_notification"
 
@@ -1890,6 +1897,12 @@ class ProductionDatabase:
         # maps an audit.AuditFailure to MeasurementFailed (D-260).
         with audit.read_transaction(self._audit_policy, self._loader_password) as cursor:
             return audit.read_database_size(cursor)
+
+    def disk_free(self, mount_point: str) -> tuple[int, ...]:
+        # D-262: needs EXECUTE on pg_sys_disk_info(), granted only by the
+        # opt-in vicmap-provision-db --enable-system-stats (D-267).
+        with audit.read_transaction(self._audit_policy, self._loader_password) as cursor:
+            return audit.read_disk_info(cursor, mount_point=mount_point)
 
     def published(self, order_id: str, sha256: str) -> bool:
         try:
@@ -2233,6 +2246,26 @@ def production_runtime(
                 disk_config.paths,
                 disk_config.multiple,
                 disk_config.min_free_bytes,
+            )
+
+    elif disk_config.mode == "system_stats":
+        # D-262: the server's own mount through the loader's connection, the
+        # local rule, kind free. Any audit fault or malformed value is
+        # unmeasurable (D-260); the mount point stays in the probe argument.
+        def free() -> tuple[int, ...]:
+            try:
+                return database.disk_free(disk_config.mount_point)
+            except (audit.AuditFailure, ValueError):
+                raise batch_local.MeasurementFailed() from None
+
+        def ensure_database_space(
+            discovered: DiscoveredRun,
+        ) -> batch_local.DatabaseSpaceResult:
+            return batch_local.database_space_system_stats(
+                discovered.run_directory,
+                disk_config.multiple,
+                disk_config.min_free_bytes,
+                disk_free=free,
             )
 
     elif disk_config.mode == "budget":

@@ -1107,7 +1107,7 @@ def read_staging_tables(cursor, *, staging_schema: str) -> tuple[tuple[str, int]
 
 # D-261: the budget mode of the database disk gate. The statement needs only
 # CONNECT on the database, so the loader's normal connection can run it. The
-# server's disk is never measured through COPY FROM PROGRAM, a superuser
+# server's disk is never measured through a shell-out from SQL, a superuser
 # connection or an untrusted-language helper (REQUIREMENTS Out of Scope).
 _DATABASE_SIZE_SQL = "SELECT pg_database_size(current_database())"
 
@@ -1126,14 +1126,59 @@ def read_database_size(cursor) -> int:
 
     A missing row, ``None``, a bool, a non-integer or a negative value raises
     ``ReadFailed``: the caller treats a malformed size as unmeasurable and
-    never guesses one.
+    never guesses one. A driver error also becomes ``ReadFailed`` here, so the
+    result is closed whether or not the cursor sits inside ``read_transaction``.
     """
 
-    cursor.execute(_DATABASE_SIZE_SQL)
-    row = cursor.fetchone()
+    try:
+        cursor.execute(_DATABASE_SIZE_SQL)
+        row = cursor.fetchone()
+    except psycopg.Error:
+        raise ReadFailed() from None
     if row is None or len(row) != 1:
         raise ReadFailed()
     return _non_negative_int(row[0])
+
+
+# D-262: system_stats mode. pg_sys_disk_info() belongs to the system_stats
+# extension; EXECUTE on it is granted only to monitor_system_stats, and the
+# loader joins that role only through vicmap-provision-db --enable-system-stats
+# (D-267). The mount is matched exactly and a zero-size mount never counts, so
+# the filter sits in the statement itself. The mount point is a bound
+# parameter, never part of the text.
+_DISK_INFO_SQL = (
+    "SELECT free_space FROM pg_sys_disk_info() "
+    "WHERE mount_point = %s AND total_space > 0"
+)
+
+
+def read_disk_info(cursor, *, mount_point: str) -> tuple[int, ...]:
+    """The ``free_space`` of every nonzero-size row for ``mount_point`` (D-262).
+
+    Read only, over the loader's own connection. Zero rows is an empty tuple:
+    ``pg_sys_disk_info()`` returns nothing when ``/etc/mtab`` cannot be opened
+    and skips many filesystem types, and the caller turns that into
+    ``unmeasurable`` (RESEARCH Pitfall 9). A missing function or extension, a
+    missing grant and any other driver error raise ``ReadFailed``, and so does
+    a ``None``, bool, non-integer or negative value: the caller never guesses.
+    No driver text and no mount point ever rides on the exception. Never
+    a shell-out from SQL, a superuser connection or an untrusted-language
+    helper (REQUIREMENTS Out of Scope).
+    """
+
+    if not isinstance(mount_point, str):
+        raise ValueError("mount_point must be a string")
+    try:
+        cursor.execute(_DISK_INFO_SQL, (mount_point,))
+        rows = cursor.fetchall()
+    except psycopg.Error:
+        raise ReadFailed() from None
+    values: list[int] = []
+    for row in rows:
+        if len(row) != 1:
+            raise ReadFailed()
+        values.append(_non_negative_int(row[0]))
+    return tuple(values)
 
 
 # Review WR-03: the operator's explicit staging prune (prune_staging.py). The

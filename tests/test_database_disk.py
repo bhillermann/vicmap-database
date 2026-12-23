@@ -20,6 +20,7 @@ Every gate result carries byte counts and closed strings only (T-14-03).
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import os
 import tempfile
@@ -27,7 +28,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from vicmap_acquire import audit, batch_local, evidence, staging
+import read_mailbox
+from vicmap_acquire import audit, batch, batch_local, evidence, publish, staging
 
 from tests import test_batch
 
@@ -713,6 +715,98 @@ class DiskInfoProbeTest(unittest.TestCase):
             audit.read_disk_info(Raising([]), mount_point=self.MOUNT)
         self.assertNotIn("leaked-text", str(caught.exception))
         self.assertNotIn(self.MOUNT, str(caught.exception))
+
+
+class ProbeStatementTest(unittest.TestCase):
+    """T-14-14: the probes are plain SELECTs. Nothing shells out from SQL,
+    runs as a superuser or calls an untrusted-language helper."""
+
+    def test_both_statements_are_plain_selects_with_no_shell_out(self):
+        for name in ("_DATABASE_SIZE_SQL", "_DISK_INFO_SQL"):
+            statement = getattr(audit, name)
+            with self.subTest(name):
+                self.assertTrue(statement.startswith("SELECT "))
+                upper = statement.upper()
+                for forbidden in ("PROGRAM", "COPY", "DBLINK", "PLPYTHON", "PLPERL", "LANGUAGE"):
+                    self.assertNotIn(forbidden, upper)
+
+    def test_the_new_modules_import_no_driver(self):
+        for module in (batch_local, batch):
+            source = Path(module.__file__).read_text(encoding="utf-8")
+            with self.subTest(module=module.__name__):
+                self.assertNotIn("import psycopg", source)
+                self.assertNotIn("from psycopg", source)
+
+
+class ProductionProbeWiringTest(unittest.TestCase):
+    """ProductionDatabase runs each probe inside ``audit.read_transaction``
+    with the LOADER password (never the reader's), and lets an audit failure
+    propagate for the runtime to map."""
+
+    def setUp(self):
+        c = read_mailbox.load_database_config(test_batch.SHIPPED_CONFIG)
+        connection = dict(
+            host=c.host, port=c.port, dbname=c.dbname, user=c.user,
+            connect_timeout_seconds=c.connect_timeout_seconds,
+            statement_timeout_seconds=c.statement_timeout_seconds,
+            lock_timeout_seconds=c.lock_timeout_seconds,
+        )
+        self.audit_policy = audit.AuditPolicy(publish_schema=c.publish_schema, **connection)
+        self.database = batch.ProductionDatabase(
+            staging_policy=staging.StagingPolicy(
+                staging_schema=c.staging_schema, publish_schema=c.publish_schema,
+                target_srid=c.target_srid, index_columns=c.index_columns, gt=c.gt,
+                **connection,
+            ),
+            publish_policy=publish.PublishPolicy(
+                staging_schema=c.staging_schema, publish_schema=c.publish_schema,
+                target_srid=c.target_srid, reader_user=c.reader_user, **connection,
+            ),
+            audit_policy=self.audit_policy,
+            loader_password=test_batch.DB_PASSWORD,
+            reader_password=test_batch.READER_PASSWORD,
+            fingerprint_hex_chars=16,
+        )
+        self.opened = []
+        self.cursor = object()
+
+    def _transaction(self):
+        @contextlib.contextmanager
+        def transaction(policy, password):
+            self.opened.append((policy, password))
+            yield self.cursor
+
+        return transaction
+
+    def test_database_size_reads_over_the_loader_connection(self):
+        seen = []
+        with mock.patch.object(audit, "read_transaction", self._transaction()), mock.patch.object(
+            audit, "read_database_size", lambda cursor: seen.append(cursor) or 42
+        ):
+            self.assertEqual(42, self.database.database_size())
+        self.assertEqual([(self.audit_policy, test_batch.DB_PASSWORD)], self.opened)
+        self.assertEqual([self.cursor], seen)
+
+    def test_disk_free_reads_over_the_loader_connection_for_the_mount(self):
+        seen = []
+        with mock.patch.object(audit, "read_transaction", self._transaction()), mock.patch.object(
+            audit, "read_disk_info", lambda cursor, *, mount_point: seen.append(mount_point) or (7, 9)
+        ):
+            self.assertEqual((7, 9), self.database.disk_free("/srv/x"))
+        self.assertEqual([(self.audit_policy, test_batch.DB_PASSWORD)], self.opened)
+        self.assertEqual(["/srv/x"], seen)
+
+    def test_an_audit_failure_propagates_unchanged(self):
+        def failing(_cursor, **_kwargs):
+            raise audit.PrivilegeDenied()
+
+        with mock.patch.object(audit, "read_transaction", self._transaction()):
+            with mock.patch.object(audit, "read_database_size", failing):
+                with self.assertRaises(audit.PrivilegeDenied):
+                    self.database.database_size()
+            with mock.patch.object(audit, "read_disk_info", failing):
+                with self.assertRaises(audit.PrivilegeDenied):
+                    self.database.disk_free("/srv/x")
 
 
 class ProbeDatabase(test_batch.FakeDatabase):

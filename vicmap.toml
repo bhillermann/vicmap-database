@@ -132,6 +132,20 @@ report_dir = "reports"
 # with database_insufficient_space. There is no floor, and the result is
 # reported as a size budget (kind budget), never as free space. A probe that
 # fails skips the order with database_free_space_unmeasurable.
+#
+# D-262: for a database server whose disk this host cannot see, mode =
+# "system_stats" reads the server's own mount through pg_sys_disk_info(). The
+# keys are:
+#   mount_point = "/"
+#   multiple = 6
+#   min_free_bytes = 21474836480
+# It applies the same max(multiple x unpacked, min_free_bytes) rule as local
+# and is reported as free space. mount_point is one absolute path on the
+# server, matched exactly against the mount_point the server reports. It needs
+# the system_stats extension on the server and the loader in
+# monitor_system_stats, which only vicmap-provision-db --enable-system-stats
+# grants (D-267). A mount the server does not list, or a zero-size one, is
+# unmeasurable: the order is skipped with database_free_space_unmeasurable.
 [database_disk]
 mode = "off"
 
