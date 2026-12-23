@@ -13,6 +13,8 @@ Four jobs, all about what is on this machine's disk:
 - ``download_space_ok`` and ``unpack_space_ok``: the two free-space checks
   (D-165, D-166), and ``extra_space_ok``, the operator's optional extra
   mount points (review WR-02).
+- ``database_space_local``: the Phase 14 database disk gate for a local
+  PostgreSQL (D-255, D-258, D-260), measured after unpack and before staging.
 
 This module never writes to ``artifacts/``: it only re-hashes the zip there.
 It has no database access of its own. The publication classification and
@@ -30,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping
 
-from vicmap_acquire import extraction, manifest
+from vicmap_acquire import evidence, extraction, manifest
 from vicmap_acquire.batch_plan import (
     LocalZip,
     LocalZipState,
@@ -477,3 +479,110 @@ def extra_space_ok(
         if free < required:
             return False
     return True
+
+
+# -- D-255, D-258, D-260: the database disk gate (local mode) ------------------
+
+
+@dataclass(frozen=True)
+class DatabaseSpaceResult:
+    """One database disk measurement: byte counts and closed strings only.
+
+    No path, mount name or host is ever carried (D-263, T-14-03).
+    ``outcome`` is ``passed``, ``insufficient`` or ``unmeasurable``; ``kind``
+    is ``free`` for this plan (``budget`` is plan 14-04). A count that was not
+    measured is ``None``.
+    """
+
+    outcome: str
+    kind: str
+    unpacked_bytes: int | None
+    required_bytes: int | None
+    measured_bytes: int | None
+
+    def __post_init__(self) -> None:
+        if self.outcome not in evidence._DATABASE_SPACE_OUTCOMES:
+            raise ValueError("outcome must be passed, insufficient or unmeasurable")
+        if self.kind not in {"free", "budget"}:
+            raise ValueError("kind must be free or budget")
+        for name in ("unpacked_bytes", "required_bytes", "measured_bytes"):
+            value = getattr(self, name)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or value < 0
+            ):
+                raise ValueError(f"{name} must be None or a non-negative integer")
+
+
+def unpacked_bytes(run_directory: Path) -> int:
+    """Summed ``lstat`` sizes of ``run_directory`` and everything under it.
+
+    Like ``_tree_bytes`` it never follows a symlink, but an ``OSError``
+    propagates instead of being skipped: an undercount could pass an order
+    that does not fit (D-260).
+    """
+
+    total = 0
+    pending = [os.fspath(run_directory)]
+    while pending:
+        current = pending.pop()
+        info = os.lstat(current)
+        total += info.st_size
+        if stat.S_ISDIR(info.st_mode):
+            with os.scandir(current) as entries:
+                pending.extend(entry.path for entry in entries)
+    return total
+
+
+def required_free_bytes(unpacked: int, multiple: int, floor: int) -> int:
+    """D-255: ``max(multiple x unpacked bytes, floor)``."""
+
+    return max(multiple * unpacked, floor)
+
+
+def _device_of(path: Path) -> int:
+    return os.stat(path).st_dev
+
+
+def database_space_local(
+    run_directory: Path,
+    paths: tuple[Path, ...],
+    multiple: int,
+    min_free_bytes: int,
+    *,
+    disk_usage=shutil.disk_usage,
+    device_of=_device_of,
+) -> DatabaseSpaceResult:
+    """D-255, D-258, D-260: does every configured filesystem hold this order?
+
+    The requirement is ``max(multiple x the run folder's unpacked bytes,
+    min_free_bytes)``, measured against the lowest free space among the
+    configured paths. Each path is measured exactly as given, with no
+    nearest-ancestor fallback (``statvfs`` needs only search permission on the
+    path's prefix, RESEARCH Pitfall 8), and paths on one device (``st_dev``)
+    are measured once (D-258). Equal passes. A run folder that cannot be read,
+    a path that cannot be measured and an empty path tuple are all
+    ``unmeasurable``, never ``passed`` (D-260). This function never raises
+    for a measurement fault.
+    """
+
+    try:
+        unpacked = unpacked_bytes(run_directory)
+    except OSError:
+        return DatabaseSpaceResult("unmeasurable", "free", None, None, None)
+    required = required_free_bytes(unpacked, multiple, min_free_bytes)
+    if not paths:
+        return DatabaseSpaceResult("unmeasurable", "free", unpacked, required, None)
+    seen: set[int] = set()
+    lowest: int | None = None
+    for path in paths:
+        try:
+            device = device_of(path)
+            if device in seen:
+                continue
+            free = disk_usage(path).free
+        except OSError:
+            return DatabaseSpaceResult("unmeasurable", "free", unpacked, required, None)
+        seen.add(device)
+        lowest = free if lowest is None else min(lowest, free)
+    outcome = "passed" if lowest is not None and lowest >= required else "insufficient"
+    return DatabaseSpaceResult(outcome, "free", unpacked, required, lowest)

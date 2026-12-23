@@ -215,6 +215,9 @@ class ReasonCode(str, Enum):
     BATCH_INSUFFICIENT_SPACE_FOR_UNPACK = "batch_insufficient_space_for_unpack"
     BATCH_ARTIFACT_ORDER_CONFLICT = "batch_artifact_order_conflict"
     BATCH_CLEANUP_FAILED = "batch_cleanup_failed"
+    # Phase 14 (D-255 to D-263): the database disk gate.
+    DATABASE_INSUFFICIENT_SPACE = "database_insufficient_space"
+    DATABASE_FREE_SPACE_UNMEASURABLE = "database_free_space_unmeasurable"
     # Phase 10 (D-185, D-190): the baseline completion check.
     COMPLETION_REPORT_WRITE_FAILED = "completion_report_write_failed"
     # Phase 11 (D-210, D-215): artifact retention.
@@ -652,6 +655,16 @@ _FAILURE_POLICY = MappingProxyType(
             Stage.BATCH,
             "delete_the_unpacked_delivery_left_in_the_run_folder",
         ),
+        # Phase 14, D-255: the database disk cannot hold this order's load.
+        ReasonCode.DATABASE_INSUFFICIENT_SPACE: (
+            Stage.BATCH,
+            "free_disk_space_on_the_database_server_then_rerun",
+        ),
+        # Phase 14, D-260: the check could not measure, so it is broken, not full.
+        ReasonCode.DATABASE_FREE_SPACE_UNMEASURABLE: (
+            Stage.BATCH,
+            "check_the_database_disk_check_settings_then_rerun",
+        ),
         # Phase 10, D-185: the completion report is the deliverable.
         ReasonCode.COMPLETION_REPORT_WRITE_FAILED: (
             Stage.BATCH,
@@ -669,6 +682,15 @@ _FAILURE_POLICY = MappingProxyType(
         ),
     }
 )
+
+
+# Phase 14 (D-259, D-263): the database disk gate's closed sets. The four mode
+# names are fixed by D-259 (the loader accepts system_stats and budget from
+# plan 14-04); a space check is a free-space or a budget measurement, or was
+# not checked; one measurement either passed, fell short or could not be made.
+_DATABASE_DISK_MODES = frozenset({"off", "local", "system_stats", "budget"})
+_DATABASE_SPACE_KINDS = frozenset({"free", "budget", "not_checked"})
+_DATABASE_SPACE_OUTCOMES = frozenset({"passed", "insufficient", "unmeasurable"})
 
 
 # Phase 9 closed sets. Each is mirrored exactly by a batch_plan enum

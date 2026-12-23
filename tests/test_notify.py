@@ -546,7 +546,7 @@ class NotifyVocabularyTest(unittest.TestCase):
                 self.assertEqual(frozenset(), getattr(evidence, name) & reserved)
 
     def test_reason_codes_are_unchanged(self):
-        self.assertEqual(95, len(evidence.ReasonCode))
+        self.assertEqual(97, len(evidence.ReasonCode))
 
     def test_notify_finished_holds_exactly_its_six_keys(self):
         event = evidence.SuccessEvent.notify_finished(

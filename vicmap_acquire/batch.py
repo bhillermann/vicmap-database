@@ -83,6 +83,7 @@ from vicmap_acquire.config import (
     AcquisitionFailure,
     load_batch_config,
     load_config,
+    load_database_disk_config,
     load_inventory_config,
     load_operator_zip_config,
 )
@@ -240,6 +241,8 @@ class OrderOutcome:
     target_table: str | None = None
     owner_order_id: str | None = None
     review_ack: tuple[str, ...] = ()
+    # Phase 14 (D-255): the database disk measurement, when the gate ran.
+    database_space: batch_local.DatabaseSpaceResult | None = None
 
 
 class BatchLedger(Protocol):
@@ -302,6 +305,11 @@ class BatchRuntime:
     # Review WR-04: the guarded cleanup of a recognised order's run folder,
     # by order ID and run timestamp; None skips it.
     cleanup_run: Callable[[str, str], int] | None = None
+    # Phase 14 (D-256): the database disk gate, run after unpack and before
+    # staging; None runs no gate (mode off, and every existing runtime).
+    ensure_database_space: (
+        Callable[[DiscoveredRun], batch_local.DatabaseSpaceResult] | None
+    ) = None
 
 
 # ------------------------------------------------------------ local state
@@ -456,6 +464,14 @@ class _Progress:
     target_tables: tuple[str, ...] = ()
     link_age_seconds: int | None = None
     download_result: str | None = None
+    database_space: batch_local.DatabaseSpaceResult | None = None
+
+
+# Phase 14 (D-255, D-260): a gate result that is not a pass, as its reason.
+_DATABASE_SPACE_REASONS = {
+    "insufficient": ReasonCode.DATABASE_INSUFFICIENT_SPACE,
+    "unmeasurable": ReasonCode.DATABASE_FREE_SPACE_UNMEASURABLE,
+}
 
 
 def _failed_outcome(
@@ -509,6 +525,7 @@ def _failed_outcome(
         download_result=progress.download_result,
         target_table=target_table,
         owner_order_id=owner_order_id,
+        database_space=progress.database_space,
     )
 
 
@@ -550,6 +567,18 @@ def process_order(
             progress.run_ts = discovered.run_timestamp
             progress.target_tables = discovered.target_tables
             runtime.preflight_ownership(order_id, discovered)
+            if runtime.ensure_database_space is not None:
+                # D-256: after unpack, before staging. A skip keeps the zip,
+                # sidecar, intake rows and run folder, as the D-166 skips keep
+                # the zip and every other post-unpack failure keeps its run
+                # folder (D-168).
+                space = runtime.ensure_database_space(discovered)
+                progress.database_space = space
+                if space.outcome != "passed":
+                    raise StepFailure(
+                        _DATABASE_SPACE_REASONS[space.outcome],
+                        status=OrderRunStatus.SKIPPED_DISK_SPACE,
+                    )
             # Review CR-01: the lock is re-checked before each mutating step,
             # not only at the order boundary, because an order can run for a
             # long time (download, unpack, stage). A lost lock is a
@@ -608,6 +637,7 @@ def process_order(
             target_tables=progress.target_tables,
             link_age_seconds=progress.link_age_seconds,
             download_result=progress.download_result,
+            database_space=progress.database_space,
         )
 
     if action is PlannedAction.RECOGNISE_PUBLISHED:
@@ -2038,6 +2068,7 @@ def production_runtime(
     discovery_config = read_mailbox.load_discovery_config(config_path)
     database_config = read_mailbox.load_database_config(config_path)
     batch_config = load_batch_config(config_path)
+    disk_config = load_database_disk_config(config_path)
 
     try:
         timeouts = {
@@ -2178,6 +2209,20 @@ def production_runtime(
                 status=OrderRunStatus.SKIPPED_DISK_SPACE,
             )
 
+    ensure_database_space = None
+    if disk_config.mode == "local":
+        # D-255, D-256: local mode exists only when configured, never
+        # inferred. Called through the module attribute so tests can patch it.
+        def ensure_database_space(
+            discovered: DiscoveredRun,
+        ) -> batch_local.DatabaseSpaceResult:
+            return batch_local.database_space_local(
+                discovered.run_directory,
+                disk_config.paths,
+                disk_config.multiple,
+                disk_config.min_free_bytes,
+            )
+
     def load_drop_dir() -> Path | None:
         """IN-03: ``drop_dir`` only through ``load_operator_zip_config``, whose
         overlap rule covers artifacts/, runs/ and reports/. No table is an
@@ -2297,4 +2342,5 @@ def production_runtime(
         ),
         owned_tables=lambda order_id: tuple(database.owned_tables(order_id)),
         leftovers=leftovers,
+        ensure_database_space=ensure_database_space,
     )

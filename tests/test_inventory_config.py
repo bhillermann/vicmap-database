@@ -502,6 +502,7 @@ class OperatorZipsConfigTest(_ConfigCase):
             [
                 "batch",
                 "database",
+                "database_disk",
                 "discovery",
                 "download",
                 "extraction",

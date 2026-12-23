@@ -886,8 +886,10 @@ class RunFinishedEventTest(unittest.TestCase):
 
     def test_the_scheduled_events_add_no_stage_and_only_the_two_retention_reasons(self):
         # 93 at 11-01 (run_finished and artifact_retention_finished added no
-        # reason); 11-03 added retention_anomaly and retention_delete_failed.
-        self.assertEqual((95, 24), (len(list(ReasonCode)), len(list(evidence.Stage))))
+        # reason); 11-03 added retention_anomaly and retention_delete_failed;
+        # 14-01 added the two database disk reasons, database_insufficient_space
+        # and database_free_space_unmeasurable.
+        self.assertEqual((97, 24), (len(list(ReasonCode)), len(list(evidence.Stage))))
 
 
 class ArtifactRetentionFinishedEventTest(unittest.TestCase):

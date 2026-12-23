@@ -102,6 +102,29 @@ report_dir = "reports"
 # label = "vicmap-database"
 # renotify_days = 3
 
+# D-259, D-255: the database disk gate. The batch can stop an order before it
+# loads when the database server's disk cannot hold it. mode is one of off,
+# local, system_stats and budget, and each mode takes only its own keys. This
+# tracked file ships off, so a development checkout checks nothing and the
+# report says the database disk was not checked. The NixOS module chooses
+# local for a PostgreSQL on a loopback host, at evaluation; the batch never
+# infers it at run time. For local the keys are:
+#   paths = ["/var/lib/postgresql"]
+#   multiple = 6
+#   min_free_bytes = 21474836480
+# D-255: after unpack and before staging, every listed filesystem must have
+# at least max(multiple x the run folder's unpacked bytes, min_free_bytes)
+# free, or the order is skipped with database_insufficient_space and the next
+# order still runs. D-257: 6 comes from the dev database, where the live
+# tables were 2.32 times the unpacked size (RESEARCH Spike 1); the live and
+# the staged copies coexist until the swap, so 4.64, and 6 leaves 29 percent.
+# WAL belongs in the 20 GiB floor (RESEARCH Spike 2). D-258: each path is
+# measured exactly as given, never the versioned data directory, and paths on
+# one filesystem count once. D-260: a path that cannot be measured skips the
+# order with database_free_space_unmeasurable; it never passes.
+[database_disk]
+mode = "off"
+
 # D-211: the scheduled run's retention and escalation policy. It is read only
 # by run_scheduled.py and prune_artifacts.py, and the Phase 12 module settings
 # render into it; it carries exactly these five integers and nothing else
@@ -139,8 +162,9 @@ standing_escalation_days = 14
 # Windows drive behind it. Two optional keys, set together or not at all, add
 # a check before every download and unpack: each listed directory (absolute,
 # existing, measured as given) must have at least min_free_bytes free. The
-# database server's own disk is never checked from here (D-169); the report
-# says database_free_space "not_checked". To turn it on, uncomment the two
+# database server's own disk is checked only by [database_disk], when its mode
+# is not off (D-169 superseded); the report says database_free_space
+# "not_checked" otherwise. To turn the two extra keys on, uncomment the two
 # lines at the end of this file (keep them below free_space_multiple).
 [batch]
 free_space_multiple = 5

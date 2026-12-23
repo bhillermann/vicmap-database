@@ -335,6 +335,8 @@ class EvidenceContractTest(unittest.TestCase):
             "batch_insufficient_space_for_unpack": "batch",
             "batch_artifact_order_conflict": "db_audit",
             "batch_cleanup_failed": "batch",
+            "database_insufficient_space": "batch",
+            "database_free_space_unmeasurable": "batch",
             "completion_report_write_failed": "batch",
             "retention_anomaly": "batch",
             "retention_delete_failed": "batch",
@@ -1857,9 +1859,9 @@ class Phase051VocabularyTest(unittest.TestCase):
             "publication_summary", evidence.Stage.PUBLICATION_SUMMARY.value
         )
 
-    def test_totals_are_24_stages_and_95_reasons(self):
+    def test_totals_are_24_stages_and_97_reasons(self):
         self.assertEqual(24, len(list(evidence.Stage)))
-        self.assertEqual(95, len(list(evidence.ReasonCode)))
+        self.assertEqual(97, len(list(evidence.ReasonCode)))
 
     def test_each_new_reason_renders_exactly_event_stage_reason_hint(self):
         for reason in (
@@ -1945,9 +1947,9 @@ class Phase07VocabularyTest(unittest.TestCase):
                     self._rendered(evidence.SafeFailure(evidence.ReasonCode(reason))),
                 )
 
-    def test_totals_are_24_stages_and_95_reasons(self):
+    def test_totals_are_24_stages_and_97_reasons(self):
         self.assertEqual(24, len(list(evidence.Stage)))
-        self.assertEqual(95, len(list(evidence.ReasonCode)))
+        self.assertEqual(97, len(list(evidence.ReasonCode)))
 
     def test_safe_failure_names_the_table_and_its_owner(self):
         payload = self._rendered(
@@ -2107,9 +2109,9 @@ class Phase06VocabularyTest(unittest.TestCase):
             stream.getvalue(),
         )
 
-    def test_totals_are_24_stages_and_95_reasons(self):
+    def test_totals_are_24_stages_and_97_reasons(self):
         self.assertEqual(24, len(list(evidence.Stage)))
-        self.assertEqual(95, len(list(evidence.ReasonCode)))
+        self.assertEqual(97, len(list(evidence.ReasonCode)))
 
     def test_success_event_renders_exactly_the_documented_keys(self):
         stream = io.StringIO()
@@ -2595,9 +2597,9 @@ class Phase08VocabularyTest(unittest.TestCase):
                     self._rendered(evidence.SafeFailure(evidence.ReasonCode(reason))),
                 )
 
-    def test_totals_are_24_stages_and_95_reasons(self):
+    def test_totals_are_24_stages_and_97_reasons(self):
         self.assertEqual(24, len(list(evidence.Stage)))
-        self.assertEqual(95, len(list(evidence.ReasonCode)))
+        self.assertEqual(97, len(list(evidence.ReasonCode)))
 
     def test_success_event_values_are_never_stage_values(self):
         stages = {stage.value for stage in evidence.Stage}
@@ -2876,9 +2878,9 @@ class Phase09VocabularyTest(unittest.TestCase):
                     self._rendered(evidence.SafeFailure(evidence.ReasonCode(reason))),
                 )
 
-    def test_totals_are_24_stages_and_95_reasons(self):
+    def test_totals_are_24_stages_and_97_reasons(self):
         self.assertEqual(24, len(list(evidence.Stage)))
-        self.assertEqual(95, len(list(evidence.ReasonCode)))
+        self.assertEqual(97, len(list(evidence.ReasonCode)))
 
     def test_success_event_values_are_never_stage_values(self):
         stages = {stage.value for stage in evidence.Stage}
@@ -3336,9 +3338,9 @@ class Phase10VocabularyTest(unittest.TestCase):
         self.assertEqual({stage.value for stage in evidence.Stage}, used_stages)
         self.assertEqual(set(evidence.ReasonCode), set(evidence._FAILURE_POLICY))
 
-    def test_totals_are_24_stages_and_95_reasons(self):
+    def test_totals_are_24_stages_and_97_reasons(self):
         self.assertEqual(24, len(list(evidence.Stage)))
-        self.assertEqual(95, len(list(evidence.ReasonCode)))
+        self.assertEqual(97, len(list(evidence.ReasonCode)))
 
     def test_success_event_values_are_never_stage_values(self):
         stages = {stage.value for stage in evidence.Stage}
@@ -3742,9 +3744,9 @@ class Phase11VocabularyTest(unittest.TestCase):
         self.assertEqual({stage.value for stage in evidence.Stage}, used_stages)
         self.assertEqual(set(evidence.ReasonCode), set(evidence._FAILURE_POLICY))
 
-    def test_the_vocabulary_totals_are_24_stages_and_95_reasons(self):
+    def test_the_vocabulary_totals_are_24_stages_and_97_reasons(self):
         self.assertEqual(24, len(list(evidence.Stage)))
-        self.assertEqual(95, len(list(evidence.ReasonCode)))
+        self.assertEqual(97, len(list(evidence.ReasonCode)))
 
     def test_success_event_names_are_never_stage_values(self):
         stages = {stage.value for stage in evidence.Stage}
@@ -4107,6 +4109,60 @@ class Phase11VocabularyTest(unittest.TestCase):
             with self.subTest(event=dict(event)["event"]):
                 for forbidden in ("/", "http", "graph_message_id", "subject", "url"):
                     self.assertNotIn(forbidden, rendered)
+
+
+class Phase14VocabularyTest(unittest.TestCase):
+    """14-01: the two database disk reasons and the gate's closed sets,
+    pinned as literals so a drift in this module breaks a test."""
+
+    NEW_REASONS = {
+        "database_insufficient_space": (
+            "batch",
+            "free_disk_space_on_the_database_server_then_rerun",
+        ),
+        "database_free_space_unmeasurable": (
+            "batch",
+            "check_the_database_disk_check_settings_then_rerun",
+        ),
+    }
+
+    def _failure(self, event):
+        stream = io.StringIO()
+        evidence.render_failure(event, stream=stream)
+        return json.loads(stream.getvalue())
+
+    def test_there_are_exactly_two_new_reasons(self):
+        self.assertEqual(2, len(self.NEW_REASONS))
+
+    def test_the_new_reasons_extend_the_closed_vocabulary(self):
+        vocabulary = evidence.reason_stage_vocabulary()
+        for reason, (stage, _hint) in self.NEW_REASONS.items():
+            self.assertEqual(stage, vocabulary.get(reason))
+
+    def test_each_new_reason_renders_exactly_event_stage_reason_hint(self):
+        for reason, (stage, hint) in self.NEW_REASONS.items():
+            self.assertEqual(
+                {"event": "failure", "hint": hint, "reason": reason, "stage": stage},
+                self._failure(evidence.SafeFailure(evidence.ReasonCode(reason))),
+            )
+
+    def test_the_vocabulary_totals_are_24_stages_and_97_reasons(self):
+        self.assertEqual(24, len(list(evidence.Stage)))
+        self.assertEqual(97, len(list(evidence.ReasonCode)))
+
+    def test_the_database_disk_closed_sets_are_pinned(self):
+        self.assertEqual(
+            frozenset({"off", "local", "system_stats", "budget"}),
+            evidence._DATABASE_DISK_MODES,
+        )
+        self.assertEqual(
+            frozenset({"free", "budget", "not_checked"}),
+            evidence._DATABASE_SPACE_KINDS,
+        )
+        self.assertEqual(
+            frozenset({"passed", "insufficient", "unmeasurable"}),
+            evidence._DATABASE_SPACE_OUTCOMES,
+        )
 
 
 if __name__ == "__main__":

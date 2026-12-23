@@ -18,6 +18,7 @@ import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from urllib.parse import urlsplit
 
 from vicmap_acquire.evidence import ReasonCode, SafeFailure
@@ -55,7 +56,7 @@ _HOSTNAME = re.compile(
 _INVENTORY_KEYS = {"expiry_margin_seconds", "link_retention_days", "report_dir"}
 # D-152: sections load_config tolerates but never reads; each has its own loader.
 _OPTIONAL_SECTIONS = frozenset(
-    {"inventory", "operator_zips", "batch", "scheduled", "notify"}
+    {"inventory", "operator_zips", "batch", "scheduled", "notify", "database_disk"}
 )
 _OPERATOR_ZIP_KEYS = frozenset({"drop_dir"})
 # D-165: the batch's unpack check; 1..100 is a typo guard (OK0VUZ measured 4.18).
@@ -113,6 +114,14 @@ _MAX_NOTIFY_RECIPIENT_LENGTH = 254
 # D-247: 3 days is the shipped default (rendered by the module); 1..365 is a
 # typo guard.
 _RENOTIFY_DAYS_BOUNDS = (1, 365)
+# D-259: the database disk gate. Each mode loads exactly its own keys; the
+# remote modes (system_stats, budget) are added by plan 14-04.
+_DATABASE_DISK_KEYS = MappingProxyType(
+    {
+        "off": frozenset({"mode"}),
+        "local": frozenset({"mode", "paths", "multiple", "min_free_bytes"}),
+    }
+)
 _ALLOWED_OUTPUT_NAMES = frozenset({"artifacts"})
 _ALLOWED_REPORT_DIR_NAMES = frozenset({"reports"})
 _REASON_ALIASES = {
@@ -770,6 +779,90 @@ def load_batch_config(path: Path) -> BatchConfig:
             free_space_check_paths=_free_space_check_paths(
                 section["free_space_check_paths"]
             ),
+            min_free_bytes=_bounded_integer(
+                section["min_free_bytes"], *_MIN_FREE_BYTES_BOUNDS
+            ),
+        )
+    except AcquisitionFailure:
+        raise
+    except (
+        OSError,
+        UnicodeError,
+        tomllib.TOMLDecodeError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
+        raise AcquisitionFailure("config_invalid") from None
+
+
+@dataclass(frozen=True)
+class DatabaseDiskConfig:
+    """D-259: the database disk gate's settings, one mode at a time.
+
+    ``mode`` is ``off`` (no gate) or ``local`` (this plan). ``paths``,
+    ``multiple`` and ``min_free_bytes`` are set only for ``local``.
+    """
+
+    mode: str
+    paths: tuple[Path, ...] = ()
+    multiple: int | None = None
+    min_free_bytes: int | None = None
+
+
+def _database_disk_paths(value: object) -> tuple[Path, ...]:
+    """A non-empty list of distinct absolute paths, checked by shape only.
+
+    Unlike ``_free_space_check_paths`` nothing here touches the filesystem
+    (D-260): a path that is missing or unreadable at run time must become a
+    per-order ``database_free_space_unmeasurable`` skip, not a refusal to
+    load, and a development or test host has no ``/var/lib/postgresql``.
+    """
+
+    paths: list[Path] = []
+    for item in _string_list(value):
+        # The root path alone is allowed; any other trailing slash is not.
+        if not item.startswith("/") or (
+            item != "/" and any(part in {"", ".", ".."} for part in item.split("/")[1:])
+        ):
+            raise AcquisitionFailure("config_invalid")
+        path = Path(item)
+        if path in paths:
+            raise AcquisitionFailure("config_invalid")
+        paths.append(path)
+    return tuple(paths)
+
+
+def load_database_disk_config(path: Path) -> DatabaseDiskConfig:
+    """Load the optional ``[database_disk]`` section (D-259, D-260).
+
+    Calls ``load_config`` first so the shared contract still applies. No
+    section is mode ``off``. Otherwise ``mode`` must name a known mode and the
+    section must hold exactly that mode's keys, no more and no fewer: ``off``
+    holds only ``mode``; ``local`` holds ``paths`` (distinct absolute paths,
+    shape only, never checked for existence), ``multiple`` (1 to 100) and
+    ``min_free_bytes`` (1 byte to 1 PiB). Every fault is ``config_invalid``.
+    """
+
+    load_config(path)
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+        if "database_disk" not in raw:
+            return DatabaseDiskConfig(mode="off")
+        section = raw["database_disk"]
+        if not isinstance(section, dict):
+            raise AcquisitionFailure("config_invalid")
+        mode = section.get("mode")
+        if not isinstance(mode, str) or mode not in _DATABASE_DISK_KEYS:
+            raise AcquisitionFailure("config_invalid")
+        if set(section) != _DATABASE_DISK_KEYS[mode]:
+            raise AcquisitionFailure("config_invalid")
+        if mode == "off":
+            return DatabaseDiskConfig(mode="off")
+        return DatabaseDiskConfig(
+            mode="local",
+            paths=_database_disk_paths(section["paths"]),
+            multiple=_bounded_integer(section["multiple"], *_FREE_SPACE_MULTIPLE_BOUNDS),
             min_free_bytes=_bounded_integer(
                 section["min_free_bytes"], *_MIN_FREE_BYTES_BOUNDS
             ),
