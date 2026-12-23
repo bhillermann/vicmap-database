@@ -42,6 +42,177 @@ SET log_min_error_statement = 'panic';
 \getenv loader_pw VICMAP_DB_PASSWORD
 \getenv reader_pw VICMAP_READER_PASSWORD
 
+-- Everything from here to the first CREATE or ALTER is a guard: it fails
+-- closed before anything has changed.
+--
+-- \getenv leaves an unset variable unset, so :{?var} is the existence test.
+SELECT (:{?loader_pw} AND :{?reader_pw}) AS have_vars \gset
+\if :have_vars
+\else
+DO $guard$
+BEGIN
+    RAISE EXCEPTION 'precondition failed: VICMAP_DB_PASSWORD and VICMAP_READER_PASSWORD must both be set';
+END
+$guard$;
+\endif
+
+-- Research Pitfall 4: an empty password would clear the role's password to
+-- NULL with only a NOTICE.
+SELECT (length(:'loader_pw') > 0 AND length(:'reader_pw') > 0) AS pw_ok \gset
+\if :pw_ok
+\else
+DO $guard$
+BEGIN
+    RAISE EXCEPTION 'precondition failed: a password value is empty';
+END
+$guard$;
+\endif
+
+SELECT EXISTS (SELECT FROM pg_available_extensions WHERE name = 'postgis') AS has_postgis \gset
+\if :has_postgis
+\else
+DO $guard$
+BEGIN
+    RAISE EXCEPTION 'precondition failed: the postgis extension is not installed on this server (NixOS: add it to services.postgresql.extensions)';
+END
+$guard$;
+\endif
+
+-- D-267: system_stats is opt-in (-v enable_system_stats=1, from
+-- vicmap-provision-db --enable-system-stats).
+\if :{?enable_system_stats}
+\else
+\set enable_system_stats 0
+\endif
+\if :enable_system_stats
+SELECT EXISTS (SELECT FROM pg_available_extensions WHERE name = 'system_stats') AS has_system_stats \gset
+\if :has_system_stats
+\else
+DO $guard$
+BEGIN
+    RAISE EXCEPTION 'precondition failed: the system_stats extension is not installed on this server (NixOS: add it to services.postgresql.extensions)';
+END
+$guard$;
+\endif
+\endif
+
+-- D-266: drift fails closed. A role, schema or table that already exists with
+-- more privilege than this file would ever give it is never silently
+-- rewritten; the operator fixes it by hand. The blocks below use no psql
+-- variable and look every object up in the catalog, so a fresh database
+-- passes them.
+--
+-- The two roles: no privileged attribute, and LOGIN.
+DO $guard$
+DECLARE
+    r record;
+BEGIN
+    FOR r IN
+        SELECT rolname FROM pg_roles
+        WHERE rolname IN ('vicmap_loader', 'vicmap_reader')
+          AND (rolsuper OR rolcreatedb OR rolcreaterole OR rolreplication OR rolbypassrls)
+    LOOP
+        RAISE EXCEPTION 'drift: role % has an attribute it must not have (SUPERUSER, CREATEDB, CREATEROLE, REPLICATION or BYPASSRLS); fix it by hand', r.rolname;
+    END LOOP;
+    FOR r IN
+        SELECT rolname FROM pg_roles
+        WHERE rolname IN ('vicmap_loader', 'vicmap_reader') AND NOT rolcanlogin
+    LOOP
+        RAISE EXCEPTION 'drift: role % cannot log in; fix it by hand', r.rolname;
+    END LOOP;
+END
+$guard$;
+
+-- D-59: the loader owns both schemas it writes to.
+DO $guard$
+DECLARE
+    r record;
+BEGIN
+    FOR r IN
+        SELECT n.nspname FROM pg_namespace n
+        WHERE n.nspname IN ('vicmap', 'vicmap_staging')
+          AND pg_get_userbyid(n.nspowner) <> 'vicmap_loader'
+    LOOP
+        RAISE EXCEPTION 'drift: schema % is not owned by vicmap_loader; fix it by hand', r.nspname;
+    END LOOP;
+END
+$guard$;
+
+-- D-69/T-04-08: the audit schema belongs to a superuser that is neither
+-- pipeline role. Judged by attributes, never by CURRENT_USER (research A6):
+-- the unit runs as postgres, and an operator may later run as another
+-- superuser.
+DO $guard$
+DECLARE
+    r record;
+BEGIN
+    FOR r IN
+        SELECT o.rolname FROM pg_namespace n
+        JOIN pg_roles o ON o.oid = n.nspowner
+        WHERE n.nspname = 'vicmap_audit'
+          AND (o.rolname IN ('vicmap_loader', 'vicmap_reader') OR NOT o.rolsuper)
+    LOOP
+        RAISE EXCEPTION 'drift: schema vicmap_audit is owned by % but must belong to a superuser that is neither vicmap_loader nor vicmap_reader; fix it by hand', r.rolname;
+    END LOOP;
+END
+$guard$;
+
+-- D-72: the reader never creates anything.
+DO $guard$
+BEGIN
+    IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'vicmap_reader') THEN
+        IF EXISTS (SELECT FROM pg_namespace WHERE nspname = 'vicmap')
+           AND has_schema_privilege('vicmap_reader', 'vicmap', 'CREATE') THEN
+            RAISE EXCEPTION 'drift: vicmap_reader can create in schema vicmap; fix it by hand';
+        END IF;
+        IF has_database_privilege('vicmap_reader', current_database(), 'CREATE') THEN
+            RAISE EXCEPTION 'drift: vicmap_reader can create in the database; fix it by hand';
+        END IF;
+    END IF;
+END
+$guard$;
+
+-- D-59/DB-05: the loader never creates in public, and the audit tables stay
+-- append-only for it (T-04-08).
+DO $guard$
+DECLARE
+    r record;
+BEGIN
+    IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'vicmap_loader') THEN
+        IF EXISTS (SELECT FROM pg_namespace WHERE nspname = 'public')
+           AND has_schema_privilege('vicmap_loader', 'public', 'CREATE') THEN
+            RAISE EXCEPTION 'drift: vicmap_loader can create in schema public; fix it by hand';
+        END IF;
+        FOR r IN
+            SELECT c.oid, c.relname FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = 'vicmap_audit' AND c.relkind IN ('r', 'p')
+        LOOP
+            IF has_table_privilege('vicmap_loader', r.oid, 'UPDATE')
+               OR has_table_privilege('vicmap_loader', r.oid, 'DELETE')
+               OR has_table_privilege('vicmap_loader', r.oid, 'TRUNCATE') THEN
+                RAISE EXCEPTION 'drift: vicmap_loader can change or remove rows of vicmap_audit.%; fix it by hand', r.relname;
+            END IF;
+        END LOOP;
+    END IF;
+END
+$guard$;
+
+-- D-267: without the opt-in, a loader already in monitor_system_stats is
+-- drift. Switching a server away from system_stats mode needs a hand REVOKE.
+\if :enable_system_stats
+\else
+DO $guard$
+BEGIN
+    IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'vicmap_loader')
+       AND EXISTS (SELECT FROM pg_roles WHERE rolname = 'monitor_system_stats')
+       AND pg_has_role('vicmap_loader', 'monitor_system_stats', 'MEMBER') THEN
+        RAISE EXCEPTION 'drift: vicmap_loader is a member of monitor_system_stats but enable_system_stats is not set; revoke it by hand or pass --enable-system-stats';
+    END IF;
+END
+$guard$;
+\endif
+
 -- D-265: an existing role gets only its password re-set. LOGIN and every other
 -- attribute are checked, never rewritten (D-266). psql never interpolates a
 -- variable inside a dollar-quoted body (research Pitfall 6), so the password
@@ -54,6 +225,14 @@ CREATE ROLE vicmap_loader LOGIN PASSWORD :'loader_pw';
 \endif
 
 CREATE EXTENSION IF NOT EXISTS postgis;
+
+-- D-267: the opt-in. Only --enable-system-stats creates system_stats and
+-- grants its monitor role to the loader; the grant follows the extension
+-- because the extension creates monitor_system_stats (research Spike 4).
+\if :enable_system_stats
+CREATE EXTENSION IF NOT EXISTS system_stats;
+GRANT monitor_system_stats TO vicmap_loader;
+\endif
 
 -- D-59: vicmap_loader owns both schemas it will ever write to. Ownership
 -- (not a later grant statement) is what gives it USAGE/CREATE here -- there
