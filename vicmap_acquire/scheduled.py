@@ -174,6 +174,7 @@ from vicmap_acquire.config import (
     ScheduledConfig,
     load_batch_config,
     load_config,
+    load_database_disk_config,
     load_inventory_config,
     load_operator_zip_config,
     load_scheduled_config,
@@ -1241,7 +1242,8 @@ def preflight(config_path: Path, environ: Mapping[str, str]) -> Preflight:
     The sections are the ones the steps themselves load: the shared config,
     ``[inventory]``, the discovery and database sections, ``[batch]``, the
     optional ``[operator_zips]`` (a missing table is tolerated exactly as the
-    batch tolerates it: no drop folder) and ``[scheduled]``. Any fault is
+    batch tolerates it: no drop folder), the optional ``[database_disk]``
+    (D-259) and ``[scheduled]``. Any fault is
     ``config_invalid``. Each secret must be a non-blank string in ``environ``
     or this raises ``secrets_missing``; a value is never read into a message,
     event or file.
@@ -1258,6 +1260,9 @@ def preflight(config_path: Path, environ: Mapping[str, str]) -> Preflight:
         discovery_config = read_mailbox.load_discovery_config(config_path)
         database_config = read_mailbox.load_database_config(config_path)
         load_batch_config(config_path)
+        # D-259: a bad [database_disk] section is config_invalid here, before
+        # any lock, secret read or step.
+        load_database_disk_config(config_path)
         try:
             load_operator_zip_config(
                 config_path,
