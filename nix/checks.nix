@@ -89,6 +89,15 @@ let
   calendarFixture = evalFixture [ { services.vicmap-database.scheduler.onCalendar = customCalendar; } ];
   timeoutFixture = evalFixture [ { services.vicmap-database.scheduler.timeout = "90min"; } ];
   postgresFixture = evalFixture [ { services.postgresql.enable = true; } ];
+  # D-269 / D-270 (14-05): the optional provisioning unit on a local server that
+  # has PostGIS; the opnix variant swaps the secret source.
+  provisionSettings = {
+    services.postgresql = { enable = true; extensions = ps: [ ps.postgis ]; };
+    services.vicmap-database.provision.enable = true;
+  };
+  provisionFixture = evalFixture [ provisionSettings ];
+  provisionOpnixFixture = withOpnix [ provisionSettings ];
+  provisionUnitOf = fixture: fixture.systemd.services.vicmap-database-provision;
   tailscaleFixture = evalFixture [ { services.vicmap-database.tailscale.enable = true; } ];
   operatorsFixture = evalFixture [
     {
@@ -1195,6 +1204,7 @@ in
   unit-verify =
     let
       notifyUnitDir = notifyFixture.systemd.units."vicmap-database-notify.service".unit;
+      provisionUnitDir = provisionFixture.systemd.units."vicmap-database-provision.service".unit;
     in
     pkgs.runCommand "vicmap-unit-verify"
     { nativeBuildInputs = [ pkgs.systemd pkgs.gnugrep ]; }
@@ -1288,6 +1298,46 @@ in
           echo "forbidden line in the notify unit: $prefix" >&2; problems=1
         fi
       done
+
+      # D-269 / research A7 (14-05): the provisioning unit, parsed and scored by
+      # systemd. The main unit of the same fixture is on the path so the
+      # Requires= reference resolves.
+      provunit=${provisionUnitDir}/vicmap-database-provision.service
+      test -f "$provunit" || { echo "no unit file at $provunit" >&2; exit 1; }
+      # postgresql.target comes from the host's postgresql module, not from the
+      # shipped units: give verify a stand-in (an empty file reads as masked) so only a real parse
+      # problem is reported.
+      mkdir stubs; printf '[Unit]\nDescription=stand-in\n' > stubs/postgresql.target
+      export SYSTEMD_UNIT_PATH=${provisionUnitDir}:$PWD/stubs:${pkgs.systemd}/example/systemd/system
+      if ! systemd-analyze --user verify --man=no "$provunit" 2> verify-provision.err; then
+        echo "systemd-analyze verify failed on $provunit:" >&2; cat verify-provision.err >&2; problems=1
+      fi
+      if grep -E "Unknown key name|Unknown lvalue|Failed to parse|Unknown section" verify-provision.err; then
+        echo "verify reported an unknown or unparsable key in $provunit" >&2; problems=1
+      fi
+      if ! systemd-analyze --user security --offline=true --threshold=35 "$provunit" \
+        > $out/security-provision.txt 2>&1; then
+        echo "systemd-analyze security is above the threshold of 3.5 for the provision unit:" >&2
+        cat $out/security-provision.txt >&2; problems=1
+      fi
+      grep "Overall exposure level" $out/security-provision.txt | tee $out/exposure-provision.txt
+      for line in \
+        Type=oneshot User=postgres ProtectSystem=strict NoNewPrivileges=true \
+        RestrictAddressFamilies=AF_UNIX \
+        UnsetEnvironment=O365_AUTH_ID UnsetEnvironment=O365_AUTH_SECRET UnsetEnvironment=TENANT_ID; do
+        if ! grep -qxF -- "$line" "$provunit"; then
+          echo "missing unit line in the provision unit: $line" >&2; problems=1
+        fi
+      done
+      if grep -q "^RemainAfterExit=" "$provunit"; then
+        echo "the provision unit has a RemainAfterExit= line" >&2; problems=1
+      fi
+      if grep -E "^EnvironmentFile=.*/nix/store" "$provunit"; then
+        echo "the provision unit has an EnvironmentFile naming a store path" >&2; problems=1
+      fi
+      if grep -qE "^(Wants|WantedBy|RequiredBy)=.*vicmap-database" "$provunit"; then
+        echo "the provision unit is wanted by or wants a vicmap-database unit" >&2; problems=1
+      fi
       exit $problems
     '';
 
@@ -1365,6 +1415,58 @@ in
       nf = notifyFixture;
       nu = notifyUnitOf nf;
       notifyOwnKeys = [ "Type" "ExecStart" "TimeoutStartSec" "SyslogIdentifier" ];
+      # D-269 / D-270 / research A7 (14-05): the provisioning unit is absent by
+      # default, and when enabled it is a superuser oneshot that nothing wants,
+      # takes only the database passwords and leaves the timer unchanged.
+      graphNames = [ "O365_AUTH_ID" "O365_AUTH_SECRET" "TENANT_ID" ];
+      pf = provisionFixture;
+      pu = provisionUnitOf pf;
+      pou = provisionUnitOf provisionOpnixFixture;
+      puOrdered = list: has list "postgresql.target";
+      provisionProblems =
+        expect "default fixture defines the provision unit" (!(def.systemd.services ? vicmap-database-provision))
+        ++ expect "postgres fixture defines the provision unit" (!(pg.systemd.services ? vicmap-database-provision))
+        ++ expect "default: the main unit requires a provision unit"
+          (!(has defUnit.requires "vicmap-database-provision.service"))
+        ++ expect "default: the main unit orders after a provision unit"
+          (!(has defUnit.after "vicmap-database-provision.service"))
+        ++ expect "postgres: the main unit requires a provision unit"
+          (!(has (unitOf pg).requires "vicmap-database-provision.service"))
+        ++ expect "provision unit Type is not oneshot" (pu.serviceConfig.Type == "oneshot")
+        ++ expect "provision unit sets RemainAfterExit" (!(pu.serviceConfig ? RemainAfterExit))
+        ++ expect "provision unit User is not postgres" (pu.serviceConfig.User == "postgres")
+        ++ expect "provision unit is wanted by something" (pu.wantedBy == [ ])
+        ++ expect "provision unit restartIfChanged is not false" (pu.restartIfChanged == false)
+        ++ expect "provision unit does not order after postgresql.target" (puOrdered pu.after)
+        ++ expect "provision unit does not require postgresql.target" (puOrdered pu.requires)
+        ++ expect "provision unit ExecStart is not the packaged command"
+          (lib.hasSuffix "/bin/vicmap-provision-db --dbname ${lib.escapeShellArg "vicmap"}" pu.serviceConfig.ExecStart)
+        ++ expect "provision unit ExecStart is not the provision-db package"
+          (lib.hasPrefix "${pf.services.vicmap-database.provision.package}/bin/" pu.serviceConfig.ExecStart)
+        ++ expect "provision unit UnsetEnvironment is not the three Graph names"
+          (pu.serviceConfig.UnsetEnvironment == graphNames)
+        ++ expect "provision unit EnvironmentFile is not the fixture's path"
+          (pu.serviceConfig.EnvironmentFile == "/run/keys/vicmap-database.env")
+        ++ expect "provision unit has a LoadCredential on the environmentFile path"
+          (!(pu.serviceConfig ? LoadCredential))
+        ++ expect "provision unit PGPORT is not set"
+          (pu.serviceConfig.Environment == [ "PGPORT=5432" ])
+        ++ expect "provision unit runs as the service user (it must never use the service sandbox)"
+          (pu.serviceConfig.User != pf.services.vicmap-database.sandbox.User)
+        ++ expect "provision: the main unit does not require the provision unit"
+          (has (unitOf pf).requires "vicmap-database-provision.service")
+        ++ expect "provision: the main unit does not order after the provision unit"
+          (has (unitOf pf).after "vicmap-database-provision.service")
+        ++ expect "provision: the main unit's wants changed" ((unitOf pf).wants == (unitOf pg).wants)
+        ++ expect "provision: the timer does not start only the main unit"
+          ((timerOf pf).timerConfig.Unit == "vicmap-database.service")
+        ++ expect "provision: the timer render changed" ((timerOf pf).timerConfig == (timerOf pg).timerConfig)
+        ++ expect "provision opnix: LoadCredential is not exactly the two database credentials"
+          (builtins.length pou.serviceConfig.LoadCredential == 2
+            && lib.hasPrefix "vicmapDatabaseDbPassword:" (builtins.elemAt pou.serviceConfig.LoadCredential 0)
+            && lib.hasPrefix "vicmapDatabaseReaderPassword:" (builtins.elemAt pou.serviceConfig.LoadCredential 1))
+        ++ expect "provision opnix: the unit has an EnvironmentFile" (!(pou.serviceConfig ? EnvironmentFile))
+        ++ expect "provision opnix: the unit orders after opnix-secrets.service" (has pou.after "opnix-secrets.service");
       notifyProblems =
         expect "notify: the scheduled unit does not name the notify unit in OnFailure"
           ((unitOf nf).onFailure == [ "vicmap-database-notify.service" ])
@@ -1401,6 +1503,7 @@ in
       defaultProblems
       ++ retryProblems
       ++ notifyProblems
+      ++ provisionProblems
       ++ expect "persistent = false did not give Persistent false"
         ((timerOf persistentFixture).timerConfig.Persistent == false)
       ++ expect "custom OnCalendar did not arrive unchanged"
@@ -1597,6 +1700,30 @@ in
           }
         ])
       ++ refusedDrop "/var/lib/vicmap-database/notify-state.json"
+      # D-269 / D-270 / research A5 (14-05): the provisioning rules.
+      ++ accepted "provision fixture" provisionFixture
+      ++ accepted "provision opnix fixture" provisionOpnixFixture
+      ++ refused "provision without postgres" "services.postgresql.enable"
+        (evalFixture [ { services.vicmap-database.provision.enable = true; } ])
+      ++ refused "provision with postgres but no PostGIS" "postgis"
+        (evalFixture [ { services.postgresql.enable = true; services.vicmap-database.provision.enable = true; } ])
+      ++ refused "provision with another loader name" "vicmap_loader"
+        (evalFixture [ provisionSettings { services.vicmap-database.settings.database.user = "other"; } ])
+      ++ refused "provision with another reader name" "vicmap_reader"
+        (evalFixture [ provisionSettings { services.vicmap-database.settings.database.reader_user = "other"; } ])
+      ++ refused "provision with another staging schema" "vicmap_staging"
+        (evalFixture [ provisionSettings { services.vicmap-database.settings.database.staging_schema = "other"; } ])
+      ++ refused "provision with another publish schema" "publish_schema"
+        (evalFixture [ provisionSettings { services.vicmap-database.settings.database.publish_schema = "other"; } ])
+      ++ refused "provision with ensureUsers naming the loader" "ensureUsers"
+        (evalFixture [ provisionSettings { services.postgresql.ensureUsers = [ { name = "vicmap_loader"; } ]; } ])
+      ++ refused "provision with ensureUsers naming the reader" "ensureUsers"
+        (evalFixture [ provisionSettings { services.postgresql.ensureUsers = [ { name = "vicmap_reader"; } ]; } ])
+      ++ refused "provision with ensureDatabases naming the database" "ensureDatabases"
+        (evalFixture [ provisionSettings { services.postgresql.ensureDatabases = [ "vicmap" ]; } ])
+      # Without provision.enable the same postgres settings stay accepted.
+      ++ accepted "ensureUsers without provision"
+        (evalFixture [ { services.postgresql = { enable = true; ensureDatabases = [ "vicmap" ]; ensureUsers = [ { name = "vicmap_loader"; } ]; }; } ])
     );
 
   # D-223: the schedule options are validated by systemd itself. Both derivations

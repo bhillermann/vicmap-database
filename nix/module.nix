@@ -682,6 +682,52 @@ in
           + "options; set notify.enable, notify.recipients, notify.label and "
           + "notify.renotifyDays, not settings.notify.";
       }
+      # D-269 / D-270 / research A5 (14-05): provisioning is local-socket only and
+      # runs the repository SQL, which names fixed roles and schemas. The
+      # messages name options, never values.
+      {
+        assertion = !cfg.provision.enable || config.services.postgresql.enable;
+        message =
+          "services.vicmap-database: provision.enable needs services.postgresql.enable "
+          + "on this host (the provisioning unit uses the local socket as the "
+          + "PostgreSQL superuser); provision a remote database by hand with "
+          + "vicmap-provision-db.";
+      }
+      {
+        assertion =
+          !cfg.provision.enable
+          || !config.services.postgresql.enable
+          || builtins.elem "postgis" (map lib.getName config.services.postgresql.finalPackage.installedExtensions);
+        message =
+          "services.vicmap-database: provision.enable needs postgis in "
+          + "services.postgresql.extensions (the SQL creates the PostGIS extension).";
+      }
+      {
+        assertion =
+          !cfg.provision.enable
+          || ((cfg.settings.database.user or null) == "vicmap_loader"
+            && (cfg.settings.database.reader_user or null) == "vicmap_reader"
+            && (cfg.settings.database.staging_schema or null) == "vicmap_staging"
+            && (cfg.settings.database.publish_schema or null) == "vicmap");
+        message =
+          "services.vicmap-database: provision.enable provisions the fixed names "
+          + "vicmap_loader, vicmap_reader, vicmap_staging and vicmap, so "
+          + "settings.database.user, reader_user, staging_schema and publish_schema "
+          + "must keep those values (only dbname and port may differ).";
+      }
+      {
+        assertion =
+          !cfg.provision.enable
+          || (!(builtins.elem (cfg.settings.database.dbname or "vicmap") config.services.postgresql.ensureDatabases)
+            && !(builtins.any
+              (user: user.name == "vicmap_loader" || user.name == "vicmap_reader")
+              config.services.postgresql.ensureUsers));
+        message =
+          "services.vicmap-database: with provision.enable, "
+          + "services.postgresql.ensureDatabases must not name the vicmap database "
+          + "and services.postgresql.ensureUsers must not name vicmap_loader or "
+          + "vicmap_reader: one tested code path creates them (D-270).";
+      }
       {
         assertion = (cfg.settings.operator_zips.drop_dir or cfg.dropDir) == cfg.dropDir;
         message =
