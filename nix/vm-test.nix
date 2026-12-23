@@ -33,6 +33,40 @@ let
     } // extra;
   };
 
+  # D-271 / research A8: the loader's runtime preflight against the provisioned
+  # server, built exactly as batch.production_runtime builds its StagingPolicy.
+  # argv[1] is the package's lib/vicmap-database, put on sys.path as
+  # tomlLoadersScript does (vicmap-python unsets PYTHONPATH). The password comes
+  # from the unit's environment under the wrapper; it is never printed.
+  provisionPreflight = pkgs.writeText "provision-preflight.py" ''
+    import os
+    import sys
+    from pathlib import Path
+
+    sys.path.insert(0, sys.argv[1])
+
+    import read_mailbox
+    from vicmap_acquire import staging
+
+    database = read_mailbox.load_database_config(Path("/var/lib/vicmap-database/vicmap.toml"))
+    policy = staging.StagingPolicy(
+        host=database.host,
+        port=database.port,
+        dbname=database.dbname,
+        user=database.user,
+        staging_schema=database.staging_schema,
+        publish_schema=database.publish_schema,
+        target_srid=database.target_srid,
+        index_columns=database.index_columns,
+        gt=database.gt,
+        connect_timeout_seconds=database.connect_timeout_seconds,
+        statement_timeout_seconds=database.statement_timeout_seconds,
+        lock_timeout_seconds=database.lock_timeout_seconds,
+    )
+    staging.preflight_staging_privileges(policy, password=os.environ["VICMAP_DB_PASSWORD"])
+    print("preflight ok")
+  '';
+
   # Test-driver helpers both checks use (json, machine and state are defined by
   # the script that interpolates this).
   commonHelpers = ''
@@ -859,11 +893,14 @@ in
       virtualisation.memorySize = 2048;
     };
 
-    testScript = ''
+    testScript = { nodes, ... }: ''
       import json
+      import shlex
 
       state = "/var/lib/vicmap-database"
       snapshot_sql = "${./provision-snapshot.sql}"
+      package = "${nodes.machine.services.vicmap-database.package}"
+      preflight = "${provisionPreflight}"
 
       ${commonHelpers}
 
@@ -930,6 +967,86 @@ in
       assert len(run_finished_lines()) == 1, run_finished_lines()
       assert snapshot() == first
       print("snapshot equal after three provision runs:", snapshot() == first)
+
+      # D-271 / research A8: the loader's runtime preflight passes as vicmap_loader
+      # over 127.0.0.1 with the provisioned password, through the wrapper under the
+      # unit's sandbox; the reader logs in the same way.
+      out = machine.succeed(
+          f"vicmap-database python {preflight} {package}/lib/vicmap-database"
+      )
+      assert "preflight ok" in out, out
+      reader = (
+          "import os, psycopg\n"
+          "c = psycopg.connect(host='127.0.0.1', dbname='vicmap', user='vicmap_reader',"
+          " password=os.environ['VICMAP_READER_PASSWORD'], connect_timeout=10)\n"
+          "print(c.execute('SELECT 1').fetchone()[0])\n"
+      )
+      assert machine.succeed(f"vicmap-database python -c {shlex.quote(reader)}").strip() == "1"
+
+      # D-266 / D-269 / research A4: a planted drift stops provisioning before any
+      # change, the scheduled run never starts and the failure email unit runs once.
+      def notify_lines():
+          return [
+              json.loads(line)
+              for line in machine.succeed(
+                  "journalctl -u vicmap-database-notify.service -o cat --no-pager"
+              ).splitlines()
+              if line.startswith("{") and '"event":"notify_finished"' in line
+          ]
+
+      finished = len(run_finished_lines())
+      notified = len(notify_lines())
+      machine.succeed(
+          "sudo -u postgres psql -X -At -d postgres -c 'ALTER ROLE vicmap_loader SUPERUSER'"
+      )
+      before_drift = snapshot()
+      status, _ = machine.execute("systemctl start vicmap-database.service")
+      assert status != 0, status
+      provision_state = show("vicmap-database-provision.service", "Result", "ActiveState")
+      print("drift: provision unit", provision_state)
+      assert provision_state["Result"] == "exit-code", provision_state
+      journal = machine.succeed(
+          "journalctl -u vicmap-database-provision.service -o cat --no-pager"
+      )
+      drift_lines = [line for line in journal.splitlines() if "drift:" in line]
+      print("drift journal line:", drift_lines)
+      assert drift_lines and all("vicmap_loader" in line for line in drift_lines), journal
+      assert snapshot() == before_drift
+      assert len(run_finished_lines()) == finished, run_finished_lines()
+
+      machine.wait_until_succeeds(
+          "journalctl -u vicmap-database-notify.service -o cat --no-pager"
+          f" | grep -cF '\"event\":\"notify_finished\"' | grep -qx {notified + 1}",
+          timeout=120,
+      )
+      machine.sleep(10)
+      lines = notify_lines()
+      assert len(lines) == notified + 1, lines
+      print("drift notify_finished:", lines[-1])
+      print("drift main unit:", show("vicmap-database.service", "Result", "ActiveState"))
+
+      machine.succeed(
+          "sudo -u postgres psql -X -At -d postgres -c 'ALTER ROLE vicmap_loader NOSUPERUSER'"
+      )
+      machine.succeed(
+          "systemctl reset-failed vicmap-database.service"
+          " vicmap-database-provision.service vicmap-database-notify.service"
+      )
+      machine.succeed("systemctl start vicmap-database-provision.service")
+      assert snapshot() == first
+
+      # D-265 / MOD-04: no planted value in any log, argv, unit file or state file,
+      # with log_statement = all on the server. The positive control: the audit v2
+      # session was logged, so statement logging was really on.
+      machine.succeed("umask 077; cut -d= -f2- /run/keys/vicmap-database.env > /run/planted-values")
+      props = show("vicmap-database-provision.service", "UnsetEnvironment")
+      for name in ("O365_AUTH_ID", "O365_AUTH_SECRET", "TENANT_ID"):
+          assert name in props["UnsetEnvironment"].split(), props
+      machine.succeed(
+          "journalctl -u postgresql.service -o cat --no-pager"
+          " | grep -F 'CREATE TABLE IF NOT EXISTS vicmap_audit.orders'"
+      )
+      planted_scan(["/run/keys"])
     '';
   };
 }
