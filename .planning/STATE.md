@@ -5,16 +5,16 @@ milestone_name: Scheduling
 current_phase: 14
 current_phase_name: Database Server Readiness
 status: executing
-stopped_at: Completed 14-02-PLAN.md
-last_updated: "2026-12-23T04:01:44.540Z"
+stopped_at: Completed 14-04-PLAN.md
+last_updated: "2026-12-23T04:14:30.696Z"
 last_activity: 2026-12-23
 last_activity_desc: Phase 14 execution started
-state_head: 5c85efc31e250cdafe7adf9540237c67722e1acb
+state_head: 5d2c79ecbb992832c1bacfb50da825234365f6db
 progress:
   total_phases: 5
   completed_phases: 3
   total_plans: 29
-  completed_plans: 24
+  completed_plans: 25
   percent: 60
 ---
 
@@ -49,7 +49,7 @@ See: .planning/PROJECT.md (updated 2026-12-16)
 ## Current Position
 
 Phase: 14 (Database Server Readiness) — EXECUTING
-Plan: 3 of 7
+Plan: 4 of 7
 Status: Ready to execute
 Last activity: 2026-12-23 — Phase 14 execution started
 
@@ -58,8 +58,8 @@ Progress: [██████░░░░] 60% of v0.3 phases (3/5); 22/22 plann
 
 ## Session
 
-**Last session:** 2026-12-23T04:01:44.404Z
-**Stopped at:** Completed 14-02-PLAN.md
+**Last session:** 2026-12-23T04:14:30.561Z
+**Stopped at:** Completed 14-04-PLAN.md
 **Resume file:** None
 
 Next: /gsd-discuss-phase 14, then /gsd-plan-phase 14. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention now also covers `runs/` under RET-04 and D-216, so they become would_delete once 14 days old)
@@ -160,6 +160,7 @@ Next: /gsd-discuss-phase 14, then /gsd-plan-phase 14. Carried follow-ups from 09
 | Phase 13 P06 | operator-gated | 3 tasks | 4 files |
 | Phase 14 P01 | 40min | 2 tasks | 12 files |
 | Phase 14 P02 | 10min | 3 tasks | 8 files |
+| Phase 14 P04 | 25min | 2 tasks | 7 files |
 
 ## Decisions
 
@@ -384,6 +385,9 @@ Next: /gsd-discuss-phase 14, then /gsd-plan-phase 14. Carried follow-ups from 09
 - [Phase 14]: 14-02: vicmap_audit's owner is judged by attributes (a superuser that is neither pipeline role), never by CURRENT_USER (research A6)
 - [Phase 14]: 14-02: the server-log check matches passwords raw, as a logged E'...' literal (quote and backslash doubled) and by shared tail; a mutant without SET log_statement fails it
 - [Phase 14]: 14-02: a loader in monitor_system_stats without --enable-system-stats is drift; leaving system_stats mode needs a hand REVOKE
+- [Phase 14]: 14-04: budget results are kind budget, never free; a negative remainder is clamped to measured 0
+- [Phase 14]: 14-04: system_stats measures the lowest nonzero-size row for the exact mount; zero rows, any probe fault and a malformed value are unmeasurable, never db_audit_read_failed
+- [Phase 14]: 14-04: the probes catch psycopg.Error themselves in audit.py so they are closed with or without read_transaction; mount_point stays out of every result and failure line
 
 ### Pending Todos
 
