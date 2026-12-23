@@ -58,6 +58,30 @@ def _budget(**overrides) -> str:
     )
 
 
+SYSTEM_STATS = (
+    "[database_disk]\n"
+    'mode = "system_stats"\n'
+    'mount_point = "/var/lib/postgresql"\n'
+    "multiple = 6\n"
+    "min_free_bytes = 21474836480\n"
+)
+
+
+def _system_stats(**overrides) -> str:
+    """The system_stats table with one line replaced by ``key = raw toml``."""
+
+    lines = {
+        "mode": '"system_stats"',
+        "mount_point": '"/var/lib/postgresql"',
+        "multiple": "6",
+        "min_free_bytes": "21474836480",
+    }
+    lines.update(overrides)
+    return "[database_disk]\n" + "".join(
+        f"{key} = {value}\n" for key, value in lines.items() if value is not None
+    )
+
+
 def _local(**overrides) -> str:
     """The local table with one line replaced by ``key = raw toml``."""
 
@@ -172,6 +196,70 @@ class BudgetLoaderTest(_ConfigCase):
                 with self.assertRaises(AcquisitionFailure) as caught:
                     load_database_disk_config(self.write(table))
                 self.assertEqual("config_invalid", caught.exception.code)
+
+
+class SystemStatsLoaderTest(_ConfigCase):
+    """D-262: system_stats takes mode, mount_point, multiple, min_free_bytes."""
+
+    def test_a_system_stats_table_returns_typed_values(self):
+        config = load_database_disk_config(self.write(SYSTEM_STATS))
+        self.assertEqual("system_stats", config.mode)
+        self.assertEqual("/var/lib/postgresql", config.mount_point)
+        self.assertIs(str, type(config.mount_point))
+        self.assertEqual((6, 21474836480), (config.multiple, config.min_free_bytes))
+        self.assertEqual((), config.paths)
+        self.assertIsNone(config.max_database_bytes)
+
+    def test_the_root_mount_point_is_allowed(self):
+        config = load_database_disk_config(self.write(_system_stats(mount_point='"/"')))
+        self.assertEqual("/", config.mount_point)
+
+    def test_a_mount_point_that_does_not_exist_here_still_loads(self):
+        # It names a mount on the remote server; nothing here checks it.
+        path = "/no/such/mount/on/this/host"
+        self.assertFalse(Path(path).exists())
+        config = load_database_disk_config(self.write(_system_stats(mount_point=f'"{path}"')))
+        self.assertEqual(path, config.mount_point)
+
+    def test_the_bounds_are_inclusive(self):
+        for multiple, floor in ((1, 1), (100, 1024**5)):
+            with self.subTest(multiple=multiple, floor=floor):
+                config = load_database_disk_config(
+                    self.write(_system_stats(multiple=str(multiple), min_free_bytes=str(floor)))
+                )
+                self.assertEqual((multiple, floor), (config.multiple, config.min_free_bytes))
+
+    def test_every_system_stats_fault_is_config_invalid(self):
+        for name, table in {
+            "missing mount_point": _system_stats(mount_point=None),
+            "missing multiple": _system_stats(multiple=None),
+            "missing min_free_bytes": _system_stats(min_free_bytes=None),
+            "list mount_point": _system_stats(mount_point='["/a"]'),
+            "integer mount_point": _system_stats(mount_point="1"),
+            "relative mount_point": _system_stats(mount_point='"relative"'),
+            "trailing slash": _system_stats(mount_point='"/a/"'),
+            "dot dot component": _system_stats(mount_point='"/a/../b"'),
+            "dot component": _system_stats(mount_point='"/a/./b"'),
+            "doubled slash": _system_stats(mount_point='"//a"'),
+            "blank mount_point": _system_stats(mount_point='""'),
+            "mount_point with an edge space": _system_stats(mount_point='" /a"'),
+            "system_stats plus paths": _system_stats(paths='["/a"]'),
+            "system_stats plus max_database_bytes": _system_stats(max_database_bytes="1"),
+            "budget plus mount_point": _budget(mount_point='"/a"'),
+            "local plus mount_point": _local(mount_point='"/a"'),
+            "multiple 0": _system_stats(multiple="0"),
+            "min_free_bytes 0": _system_stats(min_free_bytes="0"),
+        }.items():
+            with self.subTest(name):
+                with self.assertRaises(AcquisitionFailure) as caught:
+                    load_database_disk_config(self.write(table))
+                self.assertEqual("config_invalid", caught.exception.code)
+
+    def test_the_failure_carries_no_mount_point(self):
+        path = self.write(_system_stats(mount_point='"/secret/mount/a/"'))
+        with self.assertRaises(AcquisitionFailure) as caught:
+            load_database_disk_config(path)
+        self.assertNotIn("secret", str(caught.exception))
 
 
 class LoaderFaultTest(_ConfigCase):

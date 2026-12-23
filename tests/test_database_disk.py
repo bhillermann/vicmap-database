@@ -581,6 +581,140 @@ class AuditProbeTest(unittest.TestCase):
                     audit.read_database_size(_FakeProbeCursor(rows))
 
 
+class SystemStatsGateTest(_RunFolderCase):
+    """D-262, D-260: the local rule on the server's mount, measured through an
+    injected ``disk_free``. Zero rows, a failed probe and an unreadable run
+    folder are unmeasurable; the kind is free."""
+
+    def _gate(self, frees, *, multiple=6, floor=1):
+        return batch_local.database_space_system_stats(
+            self.run, multiple, floor, disk_free=lambda: tuple(frees)
+        )
+
+    def test_one_row_is_measured_and_the_kind_is_free(self):
+        result = self._gate([10**9])
+        self.assertEqual(("passed", "free", 10**9), (result.outcome, result.kind, result.measured_bytes))
+
+    def test_two_rows_for_one_mount_measure_the_lower_free_space(self):
+        result = self._gate([10**12, 5])
+        self.assertEqual(5, result.measured_bytes)
+        self.assertEqual("insufficient", result.outcome)
+
+    def test_zero_rows_are_unmeasurable(self):
+        result = self._gate([])
+        self.assertEqual("unmeasurable", result.outcome)
+        self.assertEqual("free", result.kind)
+        self.assertIsNone(result.measured_bytes)
+        self.assertEqual(6 * self.unpacked, result.required_bytes)
+
+    def test_a_failed_probe_is_unmeasurable(self):
+        def failing():
+            raise batch_local.MeasurementFailed()
+
+        result = batch_local.database_space_system_stats(
+            self.run, 6, 1, disk_free=failing
+        )
+        self.assertEqual("unmeasurable", result.outcome)
+        self.assertIsNone(result.measured_bytes)
+        self.assertEqual(self.unpacked, result.unpacked_bytes)
+
+    def test_required_is_the_larger_of_the_multiple_and_the_floor(self):
+        self.assertEqual(6 * self.unpacked, self._gate([10**9], floor=1).required_bytes)
+        self.assertEqual(10**8, self._gate([10**9], floor=10**8).required_bytes)
+
+    def test_equal_free_space_passes_and_one_byte_short_does_not(self):
+        required = 6 * self.unpacked
+        self.assertEqual("passed", self._gate([required]).outcome)
+        short = self._gate([required - 1])
+        self.assertEqual("insufficient", short.outcome)
+        self.assertEqual(required - 1, short.measured_bytes)
+
+    def test_the_floor_dominates_a_small_order(self):
+        self.assertEqual("insufficient", self._gate([10**8 - 1], floor=10**8).outcome)
+
+    def test_an_unreadable_run_folder_is_unmeasurable_and_never_probes(self):
+        def never():
+            raise AssertionError("the probe must not run without an unpacked size")
+
+        result = batch_local.database_space_system_stats(
+            self.root / "no-such-run", 6, 1, disk_free=never
+        )
+        self.assertEqual("unmeasurable", result.outcome)
+        self.assertEqual(
+            (None, None, None),
+            (result.unpacked_bytes, result.required_bytes, result.measured_bytes),
+        )
+
+    def test_the_result_holds_only_ints_none_and_closed_strings(self):
+        for result in (self._gate([10**9]), self._gate([]), self._gate([0])):
+            values = dataclasses.asdict(result)
+            with self.subTest(outcome=result.outcome):
+                self.assertEqual("free", values.pop("kind"))
+                self.assertIn(values.pop("outcome"), evidence._DATABASE_SPACE_OUTCOMES)
+                for name, value in values.items():
+                    self.assertTrue(value is None or type(value) is int, name)
+
+
+class DiskInfoProbeTest(unittest.TestCase):
+    """D-262: ``read_disk_info`` sends one parameterised statement."""
+
+    MOUNT = "/var/lib/postgresql"
+
+    def test_one_parameterised_statement_filters_the_mount_and_a_zero_size(self):
+        cursor = _FakeProbeCursor([(111,)])
+        audit.read_disk_info(cursor, mount_point=self.MOUNT)
+        ((statement, params),) = cursor.executed
+        normalised = " ".join(statement.split())
+        self.assertEqual(
+            "SELECT free_space FROM pg_sys_disk_info() "
+            "WHERE mount_point = %s AND total_space > 0",
+            normalised,
+        )
+        self.assertEqual((self.MOUNT,), params)
+        self.assertNotIn(self.MOUNT, statement)
+
+    def test_rows_become_a_tuple_of_ints(self):
+        cursor = _FakeProbeCursor([(10,), (0,), (7,)])
+        self.assertEqual((10, 0, 7), audit.read_disk_info(cursor, mount_point=self.MOUNT))
+
+    def test_no_rows_is_an_empty_tuple_not_an_error(self):
+        self.assertEqual((), audit.read_disk_info(_FakeProbeCursor([]), mount_point=self.MOUNT))
+
+    def test_a_bad_free_space_raises_read_failed(self):
+        for name, rows in {
+            "none": [(None,)],
+            "negative": [(-1,)],
+            "bool": [(True,)],
+            "string": [("12",)],
+            "float": [(1.5,)],
+            "one good and one bad": [(10,), (None,)],
+            "wide row": [(1, 2)],
+        }.items():
+            with self.subTest(name):
+                with self.assertRaises(audit.ReadFailed):
+                    audit.read_disk_info(_FakeProbeCursor(rows), mount_point=self.MOUNT)
+
+    def test_a_mount_point_that_is_not_a_string_is_refused_before_any_statement(self):
+        for bad in (None, 1, b"/a", ["/a"]):
+            with self.subTest(bad=bad):
+                cursor = _FakeProbeCursor([(1,)])
+                with self.assertRaises(ValueError):
+                    audit.read_disk_info(cursor, mount_point=bad)
+                self.assertEqual([], cursor.executed)
+
+    def test_a_driver_error_becomes_read_failed_without_its_text(self):
+        import psycopg
+
+        class Raising(_FakeProbeCursor):
+            def execute(self, statement, params=None):
+                raise psycopg.errors.UndefinedFunction("function pg_sys_disk_info() leaked-text")
+
+        with self.assertRaises(audit.ReadFailed) as caught:
+            audit.read_disk_info(Raising([]), mount_point=self.MOUNT)
+        self.assertNotIn("leaked-text", str(caught.exception))
+        self.assertNotIn(self.MOUNT, str(caught.exception))
+
+
 class ProbeDatabase(test_batch.FakeDatabase):
     """FakeDatabase plus the two remote probes. ``sizes`` and ``frees`` are
     consumed one entry per call (the last repeats); an exception raises."""
@@ -763,6 +897,177 @@ class LiveDatabaseSizeTest(unittest.TestCase):
             connection.close()
         self.assertIs(int, type(size))
         self.assertGreater(size, 0)
+
+
+class ProductionSystemStatsTest(_RemoteProductionCase):
+    """D-262, D-260: system_stats mode through the REAL production runtime."""
+
+    MOUNT = "/srv/uniquemountname"
+
+    def _table(self, multiple=6, floor=1):
+        return (
+            "[database_disk]\n"
+            'mode = "system_stats"\n'
+            f'mount_point = "{self.MOUNT}"\n'
+            f"multiple = {multiple}\n"
+            f"min_free_bytes = {floor}\n"
+        )
+
+    def _all_output(self, stdout, stderr):
+        results = [
+            dataclasses.asdict(outcome.database_space)
+            for outcome in self._results().values()
+            if outcome.database_space is not None
+        ]
+        return stdout + stderr + repr(results) + repr([vars(o) for o in self._results().values()])
+
+    def test_the_configured_mount_point_reaches_the_probe(self):
+        self._configure(self._table())
+        self.database.frees = [(10**12,)]
+        self._run_production(test_batch._two_downloadable_orders())
+        mounts = {call[1] for call in self.database.calls if call[0] == "disk_free"}
+        self.assertEqual({self.MOUNT}, mounts)
+        self.assertEqual([], [c for c in self.database.calls if c[0] == "database_size"])
+
+    def test_an_empty_result_skips_both_orders_as_unmeasurable(self):
+        self._configure(self._table())
+        self.database.frees = [()]
+
+        code, stdout, stderr = self._run_production(test_batch._two_downloadable_orders())
+
+        self.assertEqual(1, code)
+        self.assertEqual(
+            [
+                ("database_free_space_unmeasurable", "AAA111"),
+                ("database_free_space_unmeasurable", "TRC001"),
+            ],
+            sorted((line["reason"], line["order_id"]) for line in self._lines(stderr)),
+        )
+        for order_id in ("AAA111", "TRC001"):
+            outcome = self._results()[order_id]
+            with self.subTest(order_id=order_id):
+                self.assertEqual("skipped_disk_space", outcome.status.value)
+                self.assertEqual(
+                    ("unmeasurable", "free"),
+                    (outcome.database_space.outcome, outcome.database_space.kind),
+                )
+        self.assertEqual([], [c for c in self.database.calls if c[0] in ("stage", "publish")])
+
+    def test_a_single_small_value_skips_one_order_as_insufficient_with_kind_free(self):
+        self._configure(self._table())
+        self.database.frees = [(1,), (10**12,)]
+
+        code, stdout, stderr = self._run_production(test_batch._two_downloadable_orders())
+
+        self.assertEqual(1, code)
+        (failure,) = self._lines(stderr)
+        self.assertEqual(
+            ("database_insufficient_space", "AAA111"),
+            (failure["reason"], failure["order_id"]),
+        )
+        space = self._results()["AAA111"].database_space
+        self.assertEqual(("insufficient", "free", 1), (space.outcome, space.kind, space.measured_bytes))
+        self.assertEqual(
+            max(6 * batch_local.unpacked_bytes(self._run_folder("AAA111")), 1),
+            space.required_bytes,
+        )
+        published = self._results()["TRC001"]
+        self.assertEqual("published", published.status.value)
+        self.assertEqual(("passed", "free"), (published.database_space.outcome, published.database_space.kind))
+
+    def _assert_unmeasurable_for(self, error):
+        self._configure(self._table())
+        self.database.frees = [error]
+        graph = test_batch._FakeGraph(
+            [test_batch._message("TRC001", test_batch.TRC001_RECEIVED)]
+        )
+        _code, stdout, stderr = self._run_production(graph)
+        for leaked in ("db_audit_read_failed", "db_connection_failed", "db_audit_privilege_denied"):
+            self.assertNotIn(leaked, stderr)
+        outcome = self._results()["TRC001"]
+        self.assertEqual("database_free_space_unmeasurable", outcome.reason.value)
+        self.assertEqual("unmeasurable", outcome.database_space.outcome)
+        self.assertEqual([], [c for c in self.database.calls if c[0] == "stage"])
+        self.assertNotIn(self.MOUNT, self._all_output(stdout, stderr))
+
+    def test_a_read_failure_is_unmeasurable(self):
+        self._assert_unmeasurable_for(audit.ReadFailed())
+
+    def test_a_connection_failure_is_unmeasurable(self):
+        self._assert_unmeasurable_for(audit.ConnectionFailed())
+
+    def test_a_privilege_denial_is_unmeasurable(self):
+        self._assert_unmeasurable_for(audit.PrivilegeDenied())
+
+    def test_a_malformed_value_is_unmeasurable(self):
+        self._assert_unmeasurable_for(ValueError("malformed"))
+
+    def test_a_generous_value_publishes_both_orders(self):
+        self._configure(self._table())
+        self.database.frees = [(10**12,)]
+
+        code, stdout, stderr = self._run_production(test_batch._two_downloadable_orders())
+
+        self.assertEqual(0, code)
+        self.assertEqual("", stderr)
+        for order_id in ("AAA111", "TRC001"):
+            outcome = self._results()[order_id]
+            with self.subTest(order_id=order_id):
+                self.assertEqual("published", outcome.status.value)
+                self.assertEqual(
+                    ("passed", "free"),
+                    (outcome.database_space.outcome, outcome.database_space.kind),
+                )
+
+    def test_the_mount_point_appears_in_no_failure_line_and_no_result(self):
+        self._configure(self._table())
+        self.database.frees = [(1,), ()]
+
+        _code, stdout, stderr = self._run_production(test_batch._two_downloadable_orders())
+
+        self.assertNotEqual("", stderr)
+        self.assertNotIn(self.MOUNT, self._all_output(stdout, stderr))
+        self.assertNotIn("uniquemountname", self._all_output(stdout, stderr))
+
+
+class LiveDiskInfoTest(unittest.TestCase):
+    """Read only: skips without a dev DSN. The dev database has no
+    system_stats (RESEARCH Spike 4), so the probe raises ReadFailed, which is
+    the unmeasurable path; where the extension exists it returns ints."""
+
+    def test_the_probe_is_closed_on_a_real_server(self):
+        dsn = os.environ.get("VICMAP_TEST_POSTGRES_DSN")
+        if not dsn:
+            self.skipTest("VICMAP_TEST_POSTGRES_DSN unset -- live check skipped, not failed")
+        try:
+            import psycopg
+        except ImportError:
+            self.skipTest("no psycopg installed -- live check skipped")
+        try:
+            connection = psycopg.connect(dsn, connect_timeout=2)
+        except Exception as exc:  # noqa: BLE001 -- any connect failure just skips
+            self.skipTest(f"no reachable PostgreSQL connection: {exc}")
+        try:
+            connection.read_only = True
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'system_stats')"
+                )
+                installed = cursor.fetchone()[0]
+            connection.rollback()
+            with connection.cursor() as cursor:
+                try:
+                    result = audit.read_disk_info(cursor, mount_point="/")
+                except audit.ReadFailed:
+                    result = None
+            connection.rollback()
+        finally:
+            connection.close()
+        if installed:
+            # Granted or not, the probe is either closed or returns ints.
+            self.assertTrue(result is None or all(type(v) is int for v in result))
+        else:
+            self.assertIsNone(result)
 
 
 if __name__ == "__main__":
