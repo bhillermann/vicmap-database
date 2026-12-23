@@ -114,14 +114,18 @@ _MAX_NOTIFY_RECIPIENT_LENGTH = 254
 # D-247: 3 days is the shipped default (rendered by the module); 1..365 is a
 # typo guard.
 _RENOTIFY_DAYS_BOUNDS = (1, 365)
-# D-259: the database disk gate. Each mode loads exactly its own keys; the
-# remote modes (system_stats, budget) are added by plan 14-04.
+# D-259: the database disk gate. Each mode loads exactly its own keys.
 _DATABASE_DISK_KEYS = MappingProxyType(
     {
         "off": frozenset({"mode"}),
         "local": frozenset({"mode", "paths", "multiple", "min_free_bytes"}),
+        "budget": frozenset({"mode", "multiple", "max_database_bytes"}),
     }
 )
+# D-261: the budget ceiling is an operator-chosen number of bytes, 1 byte to
+# 1 PiB. The upper bound is a typo guard (a ceiling in the wrong unit), not a
+# limit anyone is expected to approach.
+_MAX_DATABASE_BYTES_BOUNDS = (1, 1024**5)
 _ALLOWED_OUTPUT_NAMES = frozenset({"artifacts"})
 _ALLOWED_REPORT_DIR_NAMES = frozenset({"reports"})
 _REASON_ALIASES = {
@@ -800,14 +804,16 @@ def load_batch_config(path: Path) -> BatchConfig:
 class DatabaseDiskConfig:
     """D-259: the database disk gate's settings, one mode at a time.
 
-    ``mode`` is ``off`` (no gate) or ``local`` (this plan). ``paths``,
-    ``multiple`` and ``min_free_bytes`` are set only for ``local``.
+    ``mode`` is ``off`` (no gate), ``local``, or ``budget``. ``paths`` and
+    ``min_free_bytes`` are set only for ``local``; ``multiple`` for ``local``
+    and ``budget``; ``max_database_bytes`` only for ``budget`` (D-261).
     """
 
     mode: str
     paths: tuple[Path, ...] = ()
     multiple: int | None = None
     min_free_bytes: int | None = None
+    max_database_bytes: int | None = None
 
 
 def _database_disk_paths(value: object) -> tuple[Path, ...]:
@@ -841,7 +847,9 @@ def load_database_disk_config(path: Path) -> DatabaseDiskConfig:
     section must hold exactly that mode's keys, no more and no fewer: ``off``
     holds only ``mode``; ``local`` holds ``paths`` (distinct absolute paths,
     shape only, never checked for existence), ``multiple`` (1 to 100) and
-    ``min_free_bytes`` (1 byte to 1 PiB). Every fault is ``config_invalid``.
+    ``min_free_bytes`` (1 byte to 1 PiB); ``budget`` holds ``multiple`` and
+    ``max_database_bytes`` (1 byte to 1 PiB, D-261). Every fault is
+    ``config_invalid``.
     """
 
     load_config(path)
@@ -859,6 +867,16 @@ def load_database_disk_config(path: Path) -> DatabaseDiskConfig:
             raise AcquisitionFailure("config_invalid")
         if mode == "off":
             return DatabaseDiskConfig(mode="off")
+        if mode == "budget":
+            return DatabaseDiskConfig(
+                mode="budget",
+                multiple=_bounded_integer(
+                    section["multiple"], *_FREE_SPACE_MULTIPLE_BOUNDS
+                ),
+                max_database_bytes=_bounded_integer(
+                    section["max_database_bytes"], *_MAX_DATABASE_BYTES_BOUNDS
+                ),
+            )
         return DatabaseDiskConfig(
             mode="local",
             paths=_database_disk_paths(section["paths"]),

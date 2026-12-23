@@ -40,6 +40,24 @@ LOCAL = (
 )
 
 
+BUDGET = (
+    "[database_disk]\n"
+    'mode = "budget"\n'
+    "multiple = 6\n"
+    "max_database_bytes = 214748364800\n"
+)
+
+
+def _budget(**overrides) -> str:
+    """The budget table with one line replaced by ``key = raw toml``."""
+
+    lines = {"mode": '"budget"', "multiple": "6", "max_database_bytes": "214748364800"}
+    lines.update(overrides)
+    return "[database_disk]\n" + "".join(
+        f"{key} = {value}\n" for key, value in lines.items() if value is not None
+    )
+
+
 def _local(**overrides) -> str:
     """The local table with one line replaced by ``key = raw toml``."""
 
@@ -112,6 +130,48 @@ class LoaderShapeTest(_ConfigCase):
                     self.write(_local(multiple=str(multiple), min_free_bytes=str(floor)))
                 )
                 self.assertEqual((multiple, floor), (config.multiple, config.min_free_bytes))
+
+
+class BudgetLoaderTest(_ConfigCase):
+    """D-261: budget takes exactly mode, multiple and max_database_bytes."""
+
+    def test_a_budget_table_returns_typed_values(self):
+        config = load_database_disk_config(self.write(BUDGET))
+        self.assertEqual("budget", config.mode)
+        self.assertEqual(6, config.multiple)
+        self.assertIs(int, type(config.max_database_bytes))
+        self.assertEqual(214748364800, config.max_database_bytes)
+        self.assertEqual((), config.paths)
+        self.assertIsNone(config.min_free_bytes)
+
+    def test_the_budget_bounds_are_inclusive(self):
+        for ceiling in (1, 1024**5):
+            with self.subTest(ceiling=ceiling):
+                config = load_database_disk_config(
+                    self.write(_budget(max_database_bytes=str(ceiling)))
+                )
+                self.assertEqual(ceiling, config.max_database_bytes)
+
+    def test_every_budget_fault_is_config_invalid(self):
+        for name, table in {
+            "budget plus min_free_bytes": _budget(min_free_bytes="1"),
+            "budget plus paths": _budget(paths='["/a"]'),
+            "budget missing max_database_bytes": _budget(max_database_bytes=None),
+            "budget missing multiple": _budget(multiple=None),
+            "ceiling 0": _budget(max_database_bytes="0"),
+            "ceiling over a pebibyte": _budget(max_database_bytes=str(1024**5 + 1)),
+            "ceiling string": _budget(max_database_bytes='"1"'),
+            "ceiling true": _budget(max_database_bytes="true"),
+            "ceiling float": _budget(max_database_bytes="1.0"),
+            "multiple 0": _budget(multiple="0"),
+            "multiple 101": _budget(multiple="101"),
+            "local plus max_database_bytes": _local(max_database_bytes="1"),
+            "off plus max_database_bytes": '[database_disk]\nmode = "off"\nmax_database_bytes = 1\n',
+        }.items():
+            with self.subTest(name):
+                with self.assertRaises(AcquisitionFailure) as caught:
+                    load_database_disk_config(self.write(table))
+                self.assertEqual("config_invalid", caught.exception.code)
 
 
 class LoaderFaultTest(_ConfigCase):

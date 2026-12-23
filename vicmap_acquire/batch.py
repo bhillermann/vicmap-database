@@ -1631,6 +1631,12 @@ class BatchDatabase(Protocol):
 
     def staging_tables(self) -> tuple[tuple[str, int], ...]: ...
 
+    def database_size(self) -> int:
+        """D-261: ``pg_database_size(current_database())`` over the loader's
+        connection. An ``audit.AuditFailure`` propagates; the production
+        runtime maps it to ``MeasurementFailed`` (D-260)."""
+        ...
+
 
 _READY_NOTIFICATION = "ready_notification"
 
@@ -1878,6 +1884,12 @@ class ProductionDatabase:
                 )
         except staging.StagingFailure as error:
             raise RunFailure(_coded_reason(error) or ReasonCode.INTERNAL_FAILURE) from None
+
+    def database_size(self) -> int:
+        # D-261: the loader's own connection (it holds CONNECT); the caller
+        # maps an audit.AuditFailure to MeasurementFailed (D-260).
+        with audit.read_transaction(self._audit_policy, self._loader_password) as cursor:
+            return audit.read_database_size(cursor)
 
     def published(self, order_id: str, sha256: str) -> bool:
         try:
@@ -2222,6 +2234,31 @@ def production_runtime(
                 disk_config.multiple,
                 disk_config.min_free_bytes,
             )
+
+    elif disk_config.mode == "budget":
+        # D-261: the loader's own connection, no floor, kind budget. Any
+        # audit fault or malformed value is unmeasurable, never
+        # db_audit_read_failed and never a pass (D-260).
+        def size() -> int:
+            try:
+                return database.database_size()
+            except (audit.AuditFailure, ValueError):
+                raise batch_local.MeasurementFailed() from None
+
+        def ensure_database_space(
+            discovered: DiscoveredRun,
+        ) -> batch_local.DatabaseSpaceResult:
+            return batch_local.database_space_budget(
+                discovered.run_directory,
+                disk_config.multiple,
+                disk_config.max_database_bytes,
+                database_size=size,
+            )
+
+    elif disk_config.mode != "off":
+        # load_database_disk_config is closed over its modes; an unknown one
+        # here is a programming error, refused before any order runs.
+        raise ValueError("unknown database_disk mode")
 
     def load_drop_dir() -> Path | None:
         """IN-03: ``drop_dir`` only through ``load_operator_zip_config``, whose

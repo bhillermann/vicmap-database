@@ -122,6 +122,16 @@ report_dir = "reports"
 # measured exactly as given, never the versioned data directory, and paths on
 # one filesystem count once. D-260: a path that cannot be measured skips the
 # order with database_free_space_unmeasurable; it never passes.
+#
+# D-261: for a database that is not on this host, mode = "budget" needs only
+# the loader's CONNECT. The keys are:
+#   multiple = 6
+#   max_database_bytes = 214748364800
+# The database's size (pg_database_size) plus multiple x the run folder's
+# unpacked bytes must stay within max_database_bytes, or the order is skipped
+# with database_insufficient_space. There is no floor, and the result is
+# reported as a size budget (kind budget), never as free space. A probe that
+# fails skips the order with database_free_space_unmeasurable.
 [database_disk]
 mode = "off"
 

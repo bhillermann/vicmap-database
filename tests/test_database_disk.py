@@ -1,4 +1,4 @@
-"""14-01: the database disk gate, local mode (DISK-01, DISK-03).
+"""14-01 and 14-04: the database disk gate (DISK-01, DISK-02, DISK-03).
 
 ``LocalGateTest`` and ``LocalGateEdgeTest`` exercise the pure
 ``batch_local.database_space_local`` with an injected ``disk_usage`` and
@@ -8,18 +8,26 @@ the REAL production runtime (``run_baseline.main`` over
 the fake database facade of tests/test_batch.py, switching the copied
 ``vicmap.toml`` to ``[database_disk] mode = "local"``.
 
+14-04 adds the two remote modes. ``BudgetGateTest`` exercises the pure
+``batch_local.database_space_budget`` with an injected ``database_size``;
+``AuditProbeTest`` drives the cursor-only probes in ``audit.py`` with a fake
+cursor; ``ProductionBudgetTest`` runs the production runtime with a
+``FakeDatabase`` whose ``database_size`` is configured. The live tests only
+read and skip without ``VICMAP_TEST_POSTGRES_DSN``.
+
 Every gate result carries byte counts and closed strings only (T-14-03).
 """
 
 from __future__ import annotations
 
 import dataclasses
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from vicmap_acquire import batch_local, evidence, staging
+from vicmap_acquire import audit, batch_local, evidence, staging
 
 from tests import test_batch
 
@@ -449,6 +457,312 @@ class ProductionGateFaultTest(test_batch._ProductionCase):
                 run_folder = self.root / "runs" / order_id / outcome.run_ts
                 self.assertTrue(run_folder.is_dir())
                 self.assertFalse(test_batch._keep_list_only(run_folder))
+
+
+class BudgetGateTest(_RunFolderCase):
+    """D-261: required = multiple x unpacked with no floor; the remainder is
+    max_database_bytes - size, clamped to 0; the kind is always budget."""
+
+    def _gate(self, size, *, ceiling=None, multiple=6):
+        ceiling = 10**9 if ceiling is None else ceiling
+        return batch_local.database_space_budget(
+            self.run, multiple, ceiling, database_size=lambda: size
+        )
+
+    def test_required_has_no_floor(self):
+        result = self._gate(0, multiple=1)
+        self.assertEqual(self.unpacked, result.required_bytes)
+
+    def test_size_plus_required_equal_to_the_ceiling_passes(self):
+        required = 6 * self.unpacked
+        result = self._gate(1000, ceiling=1000 + required)
+        self.assertEqual("passed", result.outcome)
+        self.assertEqual(required, result.measured_bytes)
+        self.assertEqual(required, result.required_bytes)
+
+    def test_one_byte_over_the_ceiling_is_insufficient(self):
+        required = 6 * self.unpacked
+        result = self._gate(1001, ceiling=1000 + required)
+        self.assertEqual("insufficient", result.outcome)
+        self.assertEqual(required - 1, result.measured_bytes)
+
+    def test_a_size_above_the_ceiling_reports_measured_zero(self):
+        result = self._gate(5000, ceiling=1000)
+        self.assertEqual("insufficient", result.outcome)
+        self.assertEqual(0, result.measured_bytes)
+
+    def test_a_failed_probe_is_unmeasurable(self):
+        def failing():
+            raise batch_local.MeasurementFailed()
+
+        result = batch_local.database_space_budget(
+            self.run, 6, 10**9, database_size=failing
+        )
+        self.assertEqual("unmeasurable", result.outcome)
+        self.assertIsNone(result.measured_bytes)
+        self.assertEqual(self.unpacked, result.unpacked_bytes)
+        self.assertEqual(6 * self.unpacked, result.required_bytes)
+
+    def test_an_unreadable_run_folder_is_unmeasurable_and_never_probes(self):
+        def never():
+            raise AssertionError("the probe must not run without an unpacked size")
+
+        result = batch_local.database_space_budget(
+            self.root / "no-such-run", 6, 10**9, database_size=never
+        )
+        self.assertEqual("unmeasurable", result.outcome)
+        self.assertEqual(
+            (None, None, None),
+            (result.unpacked_bytes, result.required_bytes, result.measured_bytes),
+        )
+
+    def test_the_kind_is_always_budget_never_free(self):
+        for result in (
+            self._gate(0),
+            self._gate(5000, ceiling=1000),
+            batch_local.database_space_budget(
+                self.run, 6, 10**9, database_size=lambda: (_ for _ in ()).throw(batch_local.MeasurementFailed())
+            ),
+            batch_local.database_space_budget(
+                self.root / "gone", 6, 10**9, database_size=lambda: 0
+            ),
+        ):
+            with self.subTest(outcome=result.outcome):
+                self.assertEqual("budget", result.kind)
+
+    def test_the_result_holds_only_ints_and_closed_strings(self):
+        values = dataclasses.asdict(self._gate(10))
+        for name in ("unpacked_bytes", "required_bytes", "measured_bytes"):
+            self.assertIs(int, type(values[name]), name)
+
+
+class _FakeProbeCursor:
+    """Records every execute call and answers fetchone/fetchall."""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.executed = []
+
+    def execute(self, statement, params=None):
+        self.executed.append((statement, params))
+
+    def fetchone(self):
+        return self.rows[0] if self.rows else None
+
+    def fetchall(self):
+        return list(self.rows)
+
+
+class AuditProbeTest(unittest.TestCase):
+    """The probes are cursor-only functions in the driver-exempt audit module."""
+
+    def test_read_database_size_sends_exactly_one_statement_and_returns_the_int(self):
+        cursor = _FakeProbeCursor([(123456,)])
+        self.assertEqual(123456, audit.read_database_size(cursor))
+        self.assertEqual(
+            [("SELECT pg_database_size(current_database())", None)], cursor.executed
+        )
+
+    def test_a_size_of_zero_is_accepted(self):
+        self.assertEqual(0, audit.read_database_size(_FakeProbeCursor([(0,)])))
+
+    def test_a_bad_database_size_raises_read_failed(self):
+        for name, rows in {
+            "none": [(None,)],
+            "negative": [(-1,)],
+            "bool": [(True,)],
+            "string": [("12",)],
+            "float": [(1.5,)],
+            "no row": [],
+            "empty row": [()],
+        }.items():
+            with self.subTest(name):
+                with self.assertRaises(audit.ReadFailed):
+                    audit.read_database_size(_FakeProbeCursor(rows))
+
+
+class ProbeDatabase(test_batch.FakeDatabase):
+    """FakeDatabase plus the two remote probes. ``sizes`` and ``frees`` are
+    consumed one entry per call (the last repeats); an exception raises."""
+
+    def __init__(self):
+        super().__init__()
+        self.sizes = [0]
+        self.frees = [()]
+
+    @staticmethod
+    def _next(queue):
+        value = queue.pop(0) if len(queue) > 1 else queue[0]
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    def database_size(self):
+        self.calls.append(("database_size",))
+        return self._next(self.sizes)
+
+    def disk_free(self, mount_point):
+        self.calls.append(("disk_free", mount_point))
+        return self._next(self.frees)
+
+
+BUDGET_CEILING = 10**9
+
+
+class _RemoteProductionCase(test_batch._ProductionCase):
+    def setUp(self):
+        super().setUp()
+        self.database = ProbeDatabase()
+
+    def _configure(self, table):
+        text = self.config_path.read_text(encoding="utf-8")
+        self.assertIn(OFF_TABLE, text)
+        self.config_path.write_text(text.replace(OFF_TABLE, table), encoding="utf-8")
+
+    def _run_folder(self, order_id):
+        return self.root / "runs" / order_id / self._results()[order_id].run_ts
+
+
+class ProductionBudgetTest(_RemoteProductionCase):
+    """D-261, D-260: budget mode through the REAL production runtime."""
+
+    def _budget_table(self, multiple=6, ceiling=BUDGET_CEILING):
+        return (
+            "[database_disk]\n"
+            'mode = "budget"\n'
+            f"multiple = {multiple}\n"
+            f"max_database_bytes = {ceiling}\n"
+        )
+
+    def test_a_database_over_its_budget_skips_one_order_and_the_next_publishes(self):
+        self._configure(self._budget_table())
+        # AAA111: one byte of headroom left; TRC001: an empty database.
+        self.database.sizes = [BUDGET_CEILING - 1, 0]
+
+        code, stdout, stderr = self._run_production(test_batch._two_downloadable_orders())
+
+        self.assertEqual(1, code)
+        (failure,) = self._lines(stderr)
+        self.assertEqual(
+            ("database_insufficient_space", "AAA111"),
+            (failure["reason"], failure["order_id"]),
+        )
+        outcome = self._results()["AAA111"]
+        self.assertEqual(
+            ("skipped_disk_space", "database_insufficient_space"),
+            (outcome.status.value, outcome.reason.value),
+        )
+        space = outcome.database_space
+        self.assertEqual(("insufficient", "budget"), (space.outcome, space.kind))
+        run_folder = self._run_folder("AAA111")
+        self.assertEqual(6 * batch_local.unpacked_bytes(run_folder), space.required_bytes)
+        self.assertEqual(1, space.measured_bytes)
+        # D-256: the zip, sidecar and run folder stay.
+        self.assertTrue((self.artifacts / "Order_AAA111.zip").is_file())
+        self.assertTrue((self.artifacts / "Order_AAA111.provenance.json").is_file())
+        self.assertTrue(run_folder.is_dir())
+        staged = [call[1] for call in self.database.calls if call[0] == "stage"]
+        self.assertNotIn("AAA111", staged)
+        published = self._results()["TRC001"]
+        self.assertEqual("published", published.status.value)
+        self.assertEqual(("passed", "budget"), (published.database_space.outcome, published.database_space.kind))
+        self.assertEqual("completed_with_failures", self._lines(stdout)[-1]["result"])
+
+    def test_a_probe_failure_skips_every_order_as_unmeasurable(self):
+        self._configure(self._budget_table())
+        self.database.sizes = [audit.ReadFailed()]
+
+        code, stdout, stderr = self._run_production(test_batch._two_downloadable_orders())
+
+        self.assertEqual(1, code)
+        self.assertEqual(
+            [
+                ("database_free_space_unmeasurable", "AAA111"),
+                ("database_free_space_unmeasurable", "TRC001"),
+            ],
+            sorted((line["reason"], line["order_id"]) for line in self._lines(stderr)),
+        )
+        self.assertNotIn("db_audit_read_failed", stderr)
+        for order_id in ("AAA111", "TRC001"):
+            outcome = self._results()[order_id]
+            with self.subTest(order_id=order_id):
+                self.assertEqual("skipped_disk_space", outcome.status.value)
+                self.assertEqual("unmeasurable", outcome.database_space.outcome)
+                self.assertEqual("budget", outcome.database_space.kind)
+                self.assertIsNone(outcome.database_space.measured_bytes)
+        self.assertEqual([], [c for c in self.database.calls if c[0] in ("stage", "publish")])
+
+    def _assert_unmeasurable_for(self, error):
+        self._configure(self._budget_table())
+        self.database.sizes = [error]
+        graph = test_batch._FakeGraph(
+            [test_batch._message("TRC001", test_batch.TRC001_RECEIVED)]
+        )
+        _code, _stdout, stderr = self._run_production(graph)
+        for leaked in ("db_audit_read_failed", "db_connection_failed", "db_audit_privilege_denied"):
+            self.assertNotIn(leaked, stderr)
+        outcome = self._results()["TRC001"]
+        self.assertEqual("database_free_space_unmeasurable", outcome.reason.value)
+        self.assertEqual("unmeasurable", outcome.database_space.outcome)
+        self.assertEqual([], [c for c in self.database.calls if c[0] == "stage"])
+
+    def test_a_connection_failure_is_unmeasurable(self):
+        self._assert_unmeasurable_for(audit.ConnectionFailed())
+
+    def test_a_privilege_denial_is_unmeasurable(self):
+        self._assert_unmeasurable_for(audit.PrivilegeDenied())
+
+    def test_a_malformed_value_is_unmeasurable(self):
+        self._assert_unmeasurable_for(ValueError("malformed"))
+
+    def test_a_generous_budget_publishes_both_orders(self):
+        self._configure(self._budget_table(ceiling=BUDGET_CEILING))
+        self.database.sizes = [0]
+
+        code, stdout, stderr = self._run_production(test_batch._two_downloadable_orders())
+
+        self.assertEqual(0, code)
+        self.assertEqual("", stderr)
+        for order_id in ("AAA111", "TRC001"):
+            outcome = self._results()[order_id]
+            with self.subTest(order_id=order_id):
+                self.assertEqual("published", outcome.status.value)
+                self.assertEqual(
+                    ("passed", "budget"),
+                    (outcome.database_space.outcome, outcome.database_space.kind),
+                )
+
+    def test_the_budget_mode_never_asks_for_a_mount_row(self):
+        self._configure(self._budget_table())
+        self._run_production(test_batch._two_downloadable_orders())
+        self.assertEqual([], [c for c in self.database.calls if c[0] == "disk_free"])
+        self.assertNotEqual([], [c for c in self.database.calls if c[0] == "database_size"])
+
+
+class LiveDatabaseSizeTest(unittest.TestCase):
+    """Read only: skips without a dev DSN (D-261)."""
+
+    def test_the_real_database_size_is_a_positive_int(self):
+        dsn = os.environ.get("VICMAP_TEST_POSTGRES_DSN")
+        if not dsn:
+            self.skipTest("VICMAP_TEST_POSTGRES_DSN unset -- live check skipped, not failed")
+        try:
+            import psycopg
+        except ImportError:
+            self.skipTest("no psycopg installed -- live check skipped")
+        try:
+            connection = psycopg.connect(dsn, connect_timeout=2)
+        except Exception as exc:  # noqa: BLE001 -- any connect failure just skips
+            self.skipTest(f"no reachable PostgreSQL connection: {exc}")
+        try:
+            connection.read_only = True
+            with connection.cursor() as cursor:
+                size = audit.read_database_size(cursor)
+            connection.rollback()
+        finally:
+            connection.close()
+        self.assertIs(int, type(size))
+        self.assertGreater(size, 0)
 
 
 if __name__ == "__main__":

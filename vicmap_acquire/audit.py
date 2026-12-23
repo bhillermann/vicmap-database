@@ -1105,6 +1105,37 @@ def read_staging_tables(cursor, *, staging_schema: str) -> tuple[tuple[str, int]
     return tuple(sorted((row[0], int(row[1])) for row in cursor.fetchall()))
 
 
+# D-261: the budget mode of the database disk gate. The statement needs only
+# CONNECT on the database, so the loader's normal connection can run it. The
+# server's disk is never measured through COPY FROM PROGRAM, a superuser
+# connection or an untrusted-language helper (REQUIREMENTS Out of Scope).
+_DATABASE_SIZE_SQL = "SELECT pg_database_size(current_database())"
+
+
+def _non_negative_int(value: object) -> int:
+    """A closed check for a server-supplied byte count: a real non-negative
+    ``int``, never a bool, a float, a string or ``None`` (D-260)."""
+
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ReadFailed()
+    return value
+
+
+def read_database_size(cursor) -> int:
+    """The current database's size in bytes (D-261). Read only.
+
+    A missing row, ``None``, a bool, a non-integer or a negative value raises
+    ``ReadFailed``: the caller treats a malformed size as unmeasurable and
+    never guesses one.
+    """
+
+    cursor.execute(_DATABASE_SIZE_SQL)
+    row = cursor.fetchone()
+    if row is None or len(row) != 1:
+        raise ReadFailed()
+    return _non_negative_int(row[0])
+
+
 # Review WR-03: the operator's explicit staging prune (prune_staging.py). The
 # publication marker table is the one publish.py writes (D-78); its name is
 # repeated here because publish.py imports this module.

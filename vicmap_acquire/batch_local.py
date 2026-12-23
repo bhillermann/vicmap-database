@@ -15,6 +15,9 @@ Four jobs, all about what is on this machine's disk:
   mount points (review WR-02).
 - ``database_space_local``: the Phase 14 database disk gate for a local
   PostgreSQL (D-255, D-258, D-260), measured after unpack and before staging.
+- ``database_space_budget``: the remote size-budget gate (D-261), which
+  compares the database's size plus the order against a configured ceiling and
+  reports kind ``budget``, never ``free``. Its probe is injected.
 
 This module never writes to ``artifacts/``: it only re-hashes the zip there.
 It has no database access of its own. The publication classification and
@@ -586,3 +589,46 @@ def database_space_local(
         lowest = free if lowest is None else min(lowest, free)
     outcome = "passed" if lowest is not None and lowest >= required else "insufficient"
     return DatabaseSpaceResult(outcome, "free", unpacked, required, lowest)
+
+
+# -- D-260, D-261: the database disk gate (budget mode) ------------------------
+
+
+class MeasurementFailed(Exception):
+    """A remote probe could not measure. The gate maps it to ``unmeasurable``
+    (D-260); it carries no message, so nothing the server or a driver said can
+    reach an order's result."""
+
+
+def database_space_budget(
+    run_directory: Path,
+    multiple: int,
+    max_database_bytes: int,
+    *,
+    database_size,
+) -> DatabaseSpaceResult:
+    """D-261: does the database stay within its configured ceiling?
+
+    ``required`` is ``multiple x the run folder's unpacked bytes`` with no
+    floor. ``measured`` is ``max_database_bytes - database_size()``, clamped
+    to 0 so every count stays non-negative. The comparison ``measured >=
+    required`` is the same in every mode, so size plus required equal to the
+    ceiling passes. The result's kind is always ``budget``: a size budget is
+    not free space and is never reported as free (T-14-15). A run folder that
+    cannot be read, and a probe that raises ``MeasurementFailed``, are
+    ``unmeasurable``, never ``passed`` (D-260). ``database_size`` is injected;
+    this function never touches a database.
+    """
+
+    try:
+        unpacked = unpacked_bytes(run_directory)
+    except OSError:
+        return DatabaseSpaceResult("unmeasurable", "budget", None, None, None)
+    required = multiple * unpacked
+    try:
+        size = database_size()
+    except MeasurementFailed:
+        return DatabaseSpaceResult("unmeasurable", "budget", unpacked, required, None)
+    measured = max(0, max_database_bytes - size)
+    outcome = "passed" if measured >= required else "insufficient"
+    return DatabaseSpaceResult(outcome, "budget", unpacked, required, measured)
