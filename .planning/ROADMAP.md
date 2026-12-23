@@ -155,7 +155,7 @@ Plans:
   4. On a fresh server, provisioning creates or checks the `vicmap` database (a re-run is a no-op) or fails early with a clear precondition message. The loader and reader role SQL is idempotent, with passwords arriving through psql variables from the credential files and never through the store, argv or rendered SQL
   5. With a local PostgreSQL, the operator can enable an optional, default-off provisioning unit that runs as `postgres` and creates the database, the PostGIS extension, the roles and the audit schema (including new audit tables) before the service runs. It is never part of the timer
 
-**Plans**: 3/7 plans executed
+**Plans**: 4/7 plans executed
 
 Plans:
 **Wave 1**
@@ -168,7 +168,7 @@ Plans:
 - [ ] 14-05-PLAN.md — Tracer: default-off `vicmap-database-provision.service` with `Requires=`/`After=`; assertions; `vm-provision` VM (fresh server, no-op re-run, drift, failure email, no password in logs) (wave 2)
 
 **Wave 3** *(blocked on Wave 2 completion)*
-- [ ] 14-06-PLAN.md — Tracer: batch.json `database_free_space` object and per-order gate rows (schema 2); classifier oracle; email hints (wave 3)
+- [x] 14-06-PLAN.md — Tracer: batch.json `database_free_space` object and per-order gate rows (schema 2); classifier oracle; email hints (wave 3)
 - [ ] 14-07-PLAN.md — Tracer: `databaseDisk.*` module options with the mode decided at evaluation; assertions; VM gate traversability and live system_stats (wave 3)
 **Research flag**: Yes, for the disk gate. Spike first: measure real order sizes and swap peak, confirm whether the real database is co-located with the service and its Postgres filesystem layout, and check `system_stats` availability if it is remote. Plan the one to three new `ReasonCode` pin edits (three assertions each in `tests/test_evidence.py`, plus a failure-policy row). Bootstrap uses well-understood psql idioms (`\gexec`, psql variables) and needs no research, only deliberate edits to the text-pinned SQL tests.
 
@@ -196,7 +196,7 @@ Phases execute in numeric order: 11 → 12 → 13 → 14 → 15
 | 11. Packaged Scheduled Run | v0.3 | 10/10 | Complete    | 2026-12-07 |
 | 12. NixOS Module | v0.3 | 6/6 | Complete    | 2026-12-11 |
 | 13. Scoped Credential and Failure Email | v0.3 | 6/6 | Complete    | 2026-12-16 |
-| 14. Database Server Readiness | v0.3 | 3/7 | In Progress | - |
+| 14. Database Server Readiness | v0.3 | 4/7 | In Progress | - |
 | 15. Operator-Resolved Orders | v0.3 | 0/TBD | Not started | - |
 
 ## Backlog
