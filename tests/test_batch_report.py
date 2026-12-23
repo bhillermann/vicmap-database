@@ -211,12 +211,18 @@ class BatchReportFieldTest(unittest.TestCase):
     def setUp(self):
         self.scan = _Scan()
 
-    def test_top_level_keys_and_the_d169_note(self):
+    def test_top_level_keys_and_the_default_is_the_off_object(self):
+        # D-263 supersedes D-169: the default is the off object, never the
+        # bare scalar, and the batch report is schema version 2.
         built = _assemble(self.scan)
         self.assertEqual(TOP_LEVEL_KEYS, set(built))
-        self.assertEqual("not_checked", built["database_free_space"])
+        self.assertEqual({"mode": "off", "kind": "not_checked"}, built["database_free_space"])
+        self.assertEqual(2, built["schema_version"])
+        self.assertEqual(2, report.BATCH_REPORT_SCHEMA_VERSION)
         self.assertEqual("not_checked", report.DATABASE_FREE_SPACE_NOT_CHECKED)
         self.assertEqual("resolve_target_table_collision", report.COLLISION_ACTION)
+        for row in built["orders"]:
+            self.assertEqual("not_checked", row["database_space"], row["order_id"])
 
     def test_unsupplied_sections_stay_not_yet_known(self):
         built = _assemble(self.scan)
@@ -439,6 +445,178 @@ class BatchReportFieldTest(unittest.TestCase):
             self.assertNotIn("review_ack", row)
         for key in ("drop_folder", "leftovers", "database_free_space"):
             self.assertNotIn(key, built)
+        for row in built["orders"]:
+            self.assertNotIn("database_space", row)
+        # The inventory report keeps its own version: only batch.json bumped.
+        self.assertEqual(1, built["schema_version"])
+        self.assertEqual(1, report.REPORT_SCHEMA_VERSION)
+
+
+class BatchDatabaseSpaceTest(unittest.TestCase):
+    """D-263: batch.json's database_free_space object and the per-order
+    database_space field."""
+
+    def setUp(self):
+        self.scan = _Scan()
+
+    def _built(self, free_space=None, **overrides):
+        return _assemble(
+            self.scan,
+            entries=_entries(**overrides) if overrides else None,
+            database_free_space=free_space,
+        )
+
+    def _row(self, built, order_id):
+        return next(row for row in built["orders"] if row["order_id"] == order_id)
+
+    def test_local_mode_renders_its_floor_and_multiple(self):
+        built = self._built(
+            report.DatabaseFreeSpace(mode="local", multiple=6, min_free_bytes=1024)
+        )
+        self.assertEqual(
+            {"mode": "local", "kind": "free", "multiple": 6, "min_free_bytes": 1024},
+            built["database_free_space"],
+        )
+
+    def test_system_stats_mode_renders_kind_free(self):
+        built = self._built(
+            report.DatabaseFreeSpace(mode="system_stats", multiple=4, min_free_bytes=0)
+        )
+        self.assertEqual(
+            {"mode": "system_stats", "kind": "free", "multiple": 4, "min_free_bytes": 0},
+            built["database_free_space"],
+        )
+
+    def test_budget_mode_renders_kind_budget_never_free(self):
+        built = self._built(
+            report.DatabaseFreeSpace(mode="budget", multiple=6, max_database_bytes=10**9)
+        )
+        self.assertEqual(
+            {"mode": "budget", "kind": "budget", "multiple": 6,
+             "max_database_bytes": 10**9},
+            built["database_free_space"],
+        )
+
+    def test_a_configured_mode_with_no_result_renders_not_reached(self):
+        built = self._built(
+            report.DatabaseFreeSpace(mode="local", multiple=6, min_free_bytes=1)
+        )
+        for row in built["orders"]:
+            self.assertEqual("not_reached", row["database_space"], row["order_id"])
+
+    def test_a_result_renders_counts_and_not_applicable(self):
+        space = report.DatabaseSpaceRow(
+            outcome="insufficient", kind="free",
+            unpacked_bytes=100, required_bytes=600, measured_bytes=0,
+        )
+        unmeasured = report.DatabaseSpaceRow(
+            outcome="unmeasurable", kind="free",
+            unpacked_bytes=100, required_bytes=600, measured_bytes=None,
+        )
+        passed = report.DatabaseSpaceRow(
+            outcome="passed", kind="free",
+            unpacked_bytes=None, required_bytes=None, measured_bytes=7,
+        )
+        built = self._built(
+            report.DatabaseFreeSpace(mode="local", multiple=6, min_free_bytes=1),
+            AAA111=dict(load_status="skipped_disk_space",
+                        reason="database_insufficient_space", database_space=space),
+            EXP001=dict(load_status="skipped_disk_space",
+                        reason="database_free_space_unmeasurable",
+                        database_space=unmeasured),
+            REV001=dict(load_status="published", database_space=passed),
+        )
+        self.assertEqual(
+            {"outcome": "insufficient", "kind": "free", "unpacked_bytes": 100,
+             "required_bytes": 600, "measured_bytes": 0},
+            self._row(built, "AAA111")["database_space"],
+        )
+        self.assertEqual(
+            {"outcome": "unmeasurable", "kind": "free", "unpacked_bytes": 100,
+             "required_bytes": 600, "measured_bytes": NOT_APPLICABLE},
+            self._row(built, "EXP001")["database_space"],
+        )
+        self.assertEqual(
+            {"outcome": "passed", "kind": "free", "unpacked_bytes": NOT_APPLICABLE,
+             "required_bytes": NOT_APPLICABLE, "measured_bytes": 7},
+            self._row(built, "REV001")["database_space"],
+        )
+        self.assertEqual("not_reached", self._row(built, "ISS001")["database_space"])
+
+    def test_an_unknown_mode_aborts_assembly(self):
+        with self.assertRaises(ValueError):
+            self._built(report.DatabaseFreeSpace(mode="remote", multiple=6))
+
+    def test_a_missing_count_for_the_mode_aborts_assembly(self):
+        for free_space in (
+            report.DatabaseFreeSpace(mode="local", multiple=6),
+            report.DatabaseFreeSpace(mode="system_stats", min_free_bytes=1),
+            report.DatabaseFreeSpace(mode="budget", multiple=6),
+        ):
+            with self.subTest(free_space=free_space), self.assertRaises(ValueError):
+                self._built(free_space)
+
+    def test_a_negative_count_aborts_assembly(self):
+        with self.assertRaises(ValueError):
+            self._built(
+                report.DatabaseFreeSpace(mode="local", multiple=6, min_free_bytes=-1)
+            )
+        bad = report.DatabaseSpaceRow(
+            outcome="passed", kind="free",
+            unpacked_bytes=-1, required_bytes=1, measured_bytes=1,
+        )
+        with self.assertRaises(ValueError):
+            self._built(
+                report.DatabaseFreeSpace(mode="local", multiple=6, min_free_bytes=1),
+                AAA111=dict(load_status="published", database_space=bad),
+            )
+
+    def test_an_unknown_outcome_aborts_assembly(self):
+        bad = report.DatabaseSpaceRow(
+            outcome="full", kind="free",
+            unpacked_bytes=1, required_bytes=1, measured_bytes=1,
+        )
+        with self.assertRaises(ValueError):
+            self._built(
+                report.DatabaseFreeSpace(mode="local", multiple=6, min_free_bytes=1),
+                AAA111=dict(load_status="published", database_space=bad),
+            )
+
+    def test_a_kind_that_disagrees_with_the_mode_aborts_assembly(self):
+        budget_row = report.DatabaseSpaceRow(
+            outcome="passed", kind="budget",
+            unpacked_bytes=1, required_bytes=1, measured_bytes=1,
+        )
+        with self.assertRaises(ValueError):
+            self._built(
+                report.DatabaseFreeSpace(mode="local", multiple=6, min_free_bytes=1),
+                AAA111=dict(load_status="published", database_space=budget_row),
+            )
+        free_row = report.DatabaseSpaceRow(
+            outcome="passed", kind="free",
+            unpacked_bytes=1, required_bytes=1, measured_bytes=1,
+        )
+        with self.assertRaises(ValueError):
+            self._built(
+                report.DatabaseFreeSpace(mode="budget", multiple=6, max_database_bytes=1),
+                AAA111=dict(load_status="published", database_space=free_row),
+            )
+
+    def test_a_row_result_with_mode_off_aborts_assembly(self):
+        row = report.DatabaseSpaceRow(
+            outcome="passed", kind="free",
+            unpacked_bytes=1, required_bytes=1, measured_bytes=1,
+        )
+        with self.assertRaises(ValueError):
+            self._built(None, AAA111=dict(load_status="published", database_space=row))
+
+    def test_no_path_or_host_reaches_the_database_fields(self):
+        built = self._built(
+            report.DatabaseFreeSpace(mode="local", multiple=6, min_free_bytes=1)
+        )
+        text = json.dumps([built["database_free_space"]] + [r["database_space"] for r in built["orders"]])
+        for canary in (CANARY_PATH, CANARY_HOST, "/"):
+            self.assertNotIn(canary, text)
 
 
 class BatchReportEdgeTest(unittest.TestCase):

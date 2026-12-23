@@ -1233,7 +1233,7 @@ class BatchReportDataTest(_InputsCase):
         )
         self.assertEqual([], built["collisions"])
         self.assertEqual(0, built["totals"]["collisions"])
-        self.assertEqual("not_checked", built["database_free_space"])
+        self.assertEqual({"mode": "off", "kind": "not_checked"}, built["database_free_space"])
         # The reads came after the last order and before the finish.
         names = self.database.names()
         self.assertLess(

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import json
 import os
 import tempfile
 import unittest
@@ -192,6 +193,42 @@ class ProductionGateTracerTest(test_batch._ProductionCase):
         self.assertEqual("published", published.status.value)
         self.assertEqual("passed", published.database_space.outcome)
         self.assertEqual("completed_with_failures", self._lines(stdout)[-1]["result"])
+        self._assert_batch_report_rows(outcome)
+
+    def _assert_batch_report_rows(self, skipped):
+        """D-263: batch.json version 2 names the mode and each order's gate
+        outcome, in byte counts, with no path anywhere."""
+
+        text = (self._report_dir() / "batch.json").read_text("utf-8")
+        self.assertNotIn(str(self.root), text)
+        built = json.loads(text)
+        self.assertEqual(2, built["schema_version"])
+        self.assertEqual(
+            {"mode": "local", "kind": "free", "multiple": 6, "min_free_bytes": 1},
+            built["database_free_space"],
+        )
+        rows = {row["order_id"]: row for row in built["orders"]}
+        short = rows["AAA111"]["database_space"]
+        self.assertEqual(("insufficient", "free"), (short["outcome"], short["kind"]))
+        self.assertEqual(skipped.database_space.required_bytes, short["required_bytes"])
+        self.assertEqual(0, short["measured_bytes"])
+        ok = rows["TRC001"]["database_space"]
+        self.assertEqual(("passed", "free"), (ok["outcome"], ok["kind"]))
+
+    def test_a_dry_run_reports_every_order_as_not_reached(self):
+        self._configure(self._local_table(self.root))
+
+        code, _stdout, _stderr = self._run_production(
+            test_batch._two_downloadable_orders(), "--dry-run"
+        )
+
+        self.assertEqual(0, code)
+        built = self._batch_report()
+        self.assertEqual("dry_run", built["mode"])
+        self.assertEqual("local", built["database_free_space"]["mode"])
+        self.assertNotEqual([], built["orders"])
+        for row in built["orders"]:
+            self.assertEqual("not_reached", row["database_space"], row["order_id"])
 
 
 class LocalGateEdgeTest(_RunFolderCase):
@@ -895,6 +932,16 @@ class ProductionBudgetTest(_RemoteProductionCase):
         self.assertEqual("published", published.status.value)
         self.assertEqual(("passed", "budget"), (published.database_space.outcome, published.database_space.kind))
         self.assertEqual("completed_with_failures", self._lines(stdout)[-1]["result"])
+        built = self._batch_report()
+        self.assertEqual(
+            {"mode": "budget", "kind": "budget", "multiple": 6,
+             "max_database_bytes": BUDGET_CEILING},
+            built["database_free_space"],
+        )
+        row = {r["order_id"]: r for r in built["orders"]}["AAA111"]["database_space"]
+        self.assertEqual(("insufficient", "budget"), (row["outcome"], row["kind"]))
+        self.assertEqual(space.required_bytes, row["required_bytes"])
+        self.assertEqual(1, row["measured_bytes"])
 
     def test_a_probe_failure_skips_every_order_as_unmeasurable(self):
         self._configure(self._budget_table())
