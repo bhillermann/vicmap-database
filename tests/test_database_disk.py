@@ -32,7 +32,7 @@ from unittest import mock
 import read_mailbox
 from vicmap_acquire import audit, batch, batch_local, evidence, publish, staging
 
-from tests import test_batch
+from tests import test_batch, test_batch_report
 
 OFF_TABLE = '[database_disk]\nmode = "off"\n'
 
@@ -1213,3 +1213,66 @@ class LiveDiskInfoTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ModeKindInvariantTest(unittest.TestCase):
+    """D-263, assumption-delta: every mode the loader accepts round-trips to
+    its report kind, and a mode the report does not know aborts assembly, so a
+    later phase cannot reintroduce the single-mode assumption silently."""
+
+    # Each mode's exact keys, written into the shipped config's section.
+    TABLES = {
+        "off": ('mode = "off"\n', "not_checked"),
+        "local": (
+            'mode = "local"\npaths = ["/tmp"]\nmultiple = 6\nmin_free_bytes = 1\n',
+            "free",
+        ),
+        "system_stats": (
+            'mode = "system_stats"\nmount_point = "/var/lib/postgresql"\n'
+            "multiple = 6\nmin_free_bytes = 1\n",
+            "free",
+        ),
+        "budget": (
+            'mode = "budget"\nmultiple = 6\nmax_database_bytes = 1000000\n',
+            "budget",
+        ),
+    }
+
+    def _report_for(self, mode):
+        body, _kind = self.TABLES[mode]
+        holder = tempfile.TemporaryDirectory()
+        self.addCleanup(holder.cleanup)
+        path = Path(holder.name) / "vicmap.toml"
+        text = test_batch.SHIPPED_CONFIG.read_text(encoding="utf-8")
+        self.assertIn(OFF_TABLE, text)
+        path.write_text(
+            text.replace(OFF_TABLE, "[database_disk]\n" + body), encoding="utf-8"
+        )
+        config = batch.load_database_disk_config(path)
+        self.assertEqual(mode, config.mode)
+        scan = test_batch_report._Scan()
+        return test_batch_report._assemble(
+            scan, database_free_space=batch._database_free_space(config)
+        )
+
+    def test_every_mode_round_trips_to_its_report_kind(self):
+        for mode, (_body, kind) in self.TABLES.items():
+            with self.subTest(mode=mode):
+                built = self._report_for(mode)
+                self.assertEqual(mode, built["database_free_space"]["mode"])
+                self.assertEqual(kind, built["database_free_space"]["kind"])
+
+    def test_the_report_holds_neither_a_path_nor_a_mount_point(self):
+        for mode in self.TABLES:
+            with self.subTest(mode=mode):
+                text = json.dumps(self._report_for(mode)["database_free_space"])
+                self.assertNotIn("/", text)
+
+    def test_an_unknown_mode_aborts_assembly(self):
+        from vicmap_acquire import report
+
+        with self.assertRaises(ValueError):
+            test_batch_report._assemble(
+                test_batch_report._Scan(),
+                database_free_space=report.DatabaseFreeSpace(mode="remote", multiple=6),
+            )

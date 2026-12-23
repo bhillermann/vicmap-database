@@ -1350,6 +1350,8 @@ _FROZEN_HINT_KEYS = frozenset(
         "skip-condition",
         # no systemd result at all
         "result_unknown",
+        # the two Phase 14 database disk codes
+        "database_free_space_unmeasurable", "database_insufficient_space",
     }
 )
 
@@ -1375,6 +1377,19 @@ class HintTableTest(unittest.TestCase):
 
     def test_the_key_set_is_the_frozen_snapshot(self):
         self.assertEqual(_FROZEN_HINT_KEYS, frozenset(notify.HINTS))
+
+    def test_the_database_disk_hints_tell_a_broken_check_from_a_full_disk(self):
+        # D-260: an unmeasurable check must read as broken, not as a full disk.
+        unmeasurable = notify.hint_for("database_free_space_unmeasurable")
+        self.assertIn("check itself is broken", unmeasurable)
+        self.assertNotIn("enough free space", unmeasurable)
+        insufficient = notify.hint_for("database_insufficient_space")
+        self.assertIn("enough free space", insufficient)
+        self.assertNotIn("broken", insufficient)
+        for code in ("database_free_space_unmeasurable", "database_insufficient_space"):
+            with self.subTest(code=code):
+                self.assertIn(code, notify.HINTS)
+                self.assert_clean(code, notify.hint_for(code))
 
     def test_every_table_hint_follows_the_charset_and_content_rule(self):
         for code, hint in notify.HINTS.items():

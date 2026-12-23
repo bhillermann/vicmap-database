@@ -100,6 +100,9 @@ BATCH_STATES = (
     "failed:",
     "skipped_disk_space:batch_insufficient_space_for_download",
     "skipped_disk_space:batch_insufficient_space_for_unpack",
+    # Phase 14 (D-196): the database disk gate's two reasons are hard failures.
+    "skipped_disk_space:database_insufficient_space",
+    "skipped_disk_space:database_free_space_unmeasurable",
     "skipped_disk_space:",
     "published_cleanup_failed",
     "published_cleanup_failed_silent",
