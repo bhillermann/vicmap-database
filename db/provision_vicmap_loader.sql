@@ -1,21 +1,57 @@
 -- db/provision_vicmap_loader.sql
 --
--- D-60: run once, by hand, by a PostgreSQL superuser, against the target
--- database named in vicmap.toml's [database] section. No Phase 3 code path
--- ever executes this script -- the pipeline itself never needs superuser
--- privileges to stage or load a Vicmap delivery. The vicmap_loader role
--- this script creates is deliberately weaker than the hand that runs it,
--- and vicmap_acquire.staging.preflight_staging_privileges proves that
--- weakness at runtime rather than trusting this file to have been read.
+-- D-60 history: this file was first an operator-run, by-hand superuser script
+-- and the pipeline itself never executes it. The vicmap_loader role it
+-- creates is deliberately weaker than the hand that runs it, and
+-- vicmap_acquire.staging.preflight_staging_privileges proves that weakness at
+-- runtime rather than trusting this file to have been read.
 --
--- Usage: psql -f db/provision_vicmap_loader.sql -d <dbname>
--- Then set vicmap_loader's password to the value stored in the 1Password
--- item created in 03-01 (op://nixos-services/vicmap_loader_credentials/password)
--- and export it as VICMAP_DB_PASSWORD wherever stage_order.py runs.
+-- D-264, D-265, D-268: it is now re-runnable and is run by vicmap-provision-db
+-- (the packaged command), after db/bootstrap_vicmap_database.sql has created
+-- the database. By hand:
+--
+--   export VICMAP_DB_PASSWORD=... VICMAP_READER_PASSWORD=...
+--   psql -X -v ON_ERROR_STOP=1 --single-transaction -d <dbname> \
+--        -f db/provision_vicmap_loader.sql
+--
+-- Every statement is idempotent. Passwords arrive only as psql variables
+-- (\getenv from the two environment names above) and are interpolated only as
+-- :'loader_pw' and :'reader_pw' at top level; no password is ever written in
+-- this file, passed as a psql -v argument or logged by the server.
 
--- Replace the placeholder below with the real password before running this
--- script by hand -- never commit a real credential to this file.
-CREATE ROLE vicmap_loader LOGIN PASSWORD 'REPLACE_WITH_1PASSWORD_VALUE';
+\set ON_ERROR_STOP on
+
+-- Only a superuser may create roles and extensions, and only a superuser may
+-- set the log settings below.
+SELECT rolsuper AS is_superuser FROM pg_roles WHERE rolname = current_user \gset
+\if :is_superuser
+\else
+DO $guard$
+BEGIN
+    RAISE EXCEPTION 'precondition failed: run this script as a superuser';
+END
+$guard$;
+\endif
+
+-- Research Pitfall 5: before any statement that carries a password, keep the
+-- rest of this session out of the server log. Superuser-only settings.
+SET log_statement = 'none';
+SET log_min_duration_statement = -1;
+SET log_min_error_statement = 'panic';
+
+\getenv loader_pw VICMAP_DB_PASSWORD
+\getenv reader_pw VICMAP_READER_PASSWORD
+
+-- D-265: an existing role gets only its password re-set. LOGIN and every other
+-- attribute are checked, never rewritten (D-266). psql never interpolates a
+-- variable inside a dollar-quoted body (research Pitfall 6), so the password
+-- statements stay at top level behind \if.
+SELECT EXISTS (SELECT FROM pg_roles WHERE rolname = 'vicmap_loader') AS loader_exists \gset
+\if :loader_exists
+ALTER ROLE vicmap_loader PASSWORD :'loader_pw';
+\else
+CREATE ROLE vicmap_loader LOGIN PASSWORD :'loader_pw';
+\endif
 
 CREATE EXTENSION IF NOT EXISTS postgis;
 
@@ -99,12 +135,14 @@ GRANT SELECT, INSERT ON vicmap_audit.publication TO vicmap_loader;
 -- privileges. Per-table SELECT is granted per-publish by vicmap_loader
 -- (D-73, inside the publish transaction), never here (T-04-02).
 --
--- Replace the placeholder below with the real password before running this
--- script by hand -- never commit a real credential to this file. The value
--- comes from the 1Password item created for Phase 4
--- (op://nixos-services/vicmap_reader_credentials/password) and is exported
--- as VICMAP_READER_PASSWORD wherever publish_order.py runs (D-74).
-CREATE ROLE vicmap_reader LOGIN PASSWORD 'REPLACE_WITH_1PASSWORD_VALUE';
+-- The password comes from VICMAP_READER_PASSWORD (D-74, D-265), never from
+-- this file. An existing role gets only its password re-set (D-266).
+SELECT EXISTS (SELECT FROM pg_roles WHERE rolname = 'vicmap_reader') AS reader_exists \gset
+\if :reader_exists
+ALTER ROLE vicmap_reader PASSWORD :'reader_pw';
+\else
+CREATE ROLE vicmap_reader LOGIN PASSWORD :'reader_pw';
+\endif
 GRANT USAGE ON SCHEMA vicmap TO vicmap_reader;
 
 -- ---------------------------------------------------------------------

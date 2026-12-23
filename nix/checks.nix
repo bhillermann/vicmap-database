@@ -730,8 +730,79 @@ let
         sys.exit(1)
     print("operator-wrapper: %d fixtures ok" % len(config["fixtures"]))
   '';
+  # BOOT-01/02 (plan 14-02): provisioning proofs run on throwaway PostGIS
+  # clusters inside the build sandbox, never on any real server (roles are
+  # cluster-global). system_stats is included so the opt-in path is provable.
+  pgPostgis = pkgs.postgresql.withPackages (ps: [ ps.postgis ps.system_stats ]);
+  provisionDb = self.packages.${pkgs.stdenv.hostPlatform.system}.provision-db;
 in
 {
+  # BOOT-01/BOOT-02: vicmap-provision-db against a throwaway PostGIS cluster.
+  # The server logs every statement (log_statement = all), so a leaked password
+  # would show in server.log. Passwords hold a single quote, a double quote, a
+  # backslash, a dollar sign, a hash and a space.
+  provision-sql = pkgs.runCommand "vicmap-provision-sql"
+    {
+      nativeBuildInputs = [ pgPostgis pkgs.coreutils pkgs.gnugrep pkgs.diffutils ];
+    }
+    ''
+      set -eu
+      initdb -D "$PWD/data" -U postgres --auth=trust --no-locale -E UTF8 >/dev/null
+      printf '%s\n' 'local all postgres trust' 'local all all scram-sha-256' > "$PWD/data/pg_hba.conf"
+      mkdir "$PWD/sock"
+      postgres -D "$PWD/data" -k "$PWD/sock" -c listen_addresses= \
+        -c dynamic_shared_memory_type=mmap -c log_statement=all \
+        -c log_min_duration_statement=0 2> "$PWD/server.log" &
+      ready=0
+      for _ in $(seq 1 60); do
+        if pg_isready -h "$PWD/sock" >/dev/null 2>&1; then ready=1; break; fi
+        sleep 1
+      done
+      if [ "$ready" != 1 ]; then cat "$PWD/server.log"; echo "postgres did not start"; exit 1; fi
+      export PGHOST="$PWD/sock" PGUSER=postgres
+
+      loader_pw="L'q\"b\\s\$d#h sp"
+      reader_pw="R'q\"b\\s\$d#h sp2"
+      printf '%s\n' "$loader_pw" "$reader_pw" > "$PWD/planted"
+      export VICMAP_DB_PASSWORD="$loader_pw" VICMAP_READER_PASSWORD="$reader_pw"
+
+      snapshot() { psql -X -At -d vicmap -f ${./provision-snapshot.sql}; }
+      query() { psql -X -At -d "$1" -c "$2"; }
+      expect() {
+        label=$1
+        want=$2
+        got=$3
+        if [ "$got" != "$want" ]; then
+          echo "scenario $label: FAIL (want '$want', got '$got')"
+          exit 1
+        fi
+      }
+
+      ${provisionDb}/bin/vicmap-provision-db
+      snapshot > "$PWD/snap1"
+      ${provisionDb}/bin/vicmap-provision-db
+      snapshot > "$PWD/snap2"
+      if ! diff "$PWD/snap1" "$PWD/snap2"; then
+        echo "snapshot differs"
+        exit 1
+      fi
+      echo "scenario twice-run: ok"
+
+      expect objects-database 1 "$(query postgres "select count(*) from pg_database where datname = 'vicmap'")"
+      expect objects-postgis 1 "$(query vicmap "select count(*) from pg_extension where extname = 'postgis'")"
+      expect objects-roles 2 "$(query vicmap "select count(*) from pg_roles where rolname in ('vicmap_loader', 'vicmap_reader')")"
+      expect objects-schemas 3 "$(query vicmap "select count(*) from pg_namespace where nspname in ('vicmap', 'vicmap_staging', 'vicmap_audit')")"
+      expect objects-audit t "$(query vicmap "select to_regclass('vicmap_audit.run_orders') is not null")"
+      echo "scenario objects: ok"
+
+      expect login-loader 1 "$(PGPASSWORD="$loader_pw" psql -X -At -U vicmap_loader -d vicmap -c 'select 1')"
+      expect login-reader 1 "$(PGPASSWORD="$reader_pw" psql -X -At -U vicmap_reader -d vicmap -c 'select 1')"
+      echo "scenario login: ok"
+
+      pg_ctl -D "$PWD/data" -m fast stop >/dev/null
+      touch $out
+    '';
+
   settings-merge = pkgs.runCommand "vicmap-settings-merge"
     {
       nativeBuildInputs = [ pkgs.python3 ];

@@ -191,6 +191,12 @@
           meta.mainProgram = "vicmap-run-scheduled";
         };
 
+        # D-268, BOOT-01, BOOT-02: the idempotent provisioning command. A separate
+        # output (research A9, D-217): packages.default keeps its 13 CLIs and the
+        # FORBIDDEN_IN_WRAPPERS rule, because this command reads the two database
+        # password names that no packaged wrapper may mention.
+        packages.provision-db = import ./nix/provision.nix { inherit pkgs lib; };
+
         devShells.default = pkgs.mkShell {
           packages = with pkgs; [
             git
