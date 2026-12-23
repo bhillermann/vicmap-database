@@ -812,4 +812,124 @@ in
       machine.succeed(f"rm -f {dropin_dir}/50-test.conf; systemctl daemon-reload")
     '';
   };
+
+  # D-269 / D-270 / D-271 at runtime: the optional local provisioning unit on a
+  # fresh PostGIS server with no ensureDatabases and no ensureUsers. Graph and S3
+  # are faked as in vm-notify, so a scheduled start fails fast after provisioning.
+  vm-provision = pkgs.testers.runNixOSTest {
+    name = "vicmap-database-provision";
+
+    nodes.machine = { ... }: {
+      imports = [ self.nixosModules.default ];
+
+      # D-270: no ensureDatabases or ensureUsers; the repository SQL creates
+      # everything. log_statement = all makes the server log a password leak
+      # visible to the scan (D-265).
+      services.postgresql = {
+        enable = true;
+        extensions = ps: [ ps.postgis ps.system_stats ];
+        settings = {
+          log_statement = "all";
+          log_min_duration_statement = 0;
+        };
+        authentication = ''
+          host vicmap vicmap_loader 127.0.0.1/32 scram-sha-256
+          host vicmap vicmap_reader 127.0.0.1/32 scram-sha-256
+        '';
+      };
+
+      services.vicmap-database = {
+        enable = true;
+        environmentFile = "/run/keys/vicmap-database.env";
+        provision.enable = true;
+        scheduler.retries = 0;
+        notify = {
+          enable = true;
+          recipients = [ "operator@example.invalid" ];
+          label = "vm-provision";
+        };
+      };
+
+      networking.hosts."127.0.0.1" = [
+        "login.microsoftonline.com"
+        "graph.microsoft.com"
+        "s3.ap-southeast-2.amazonaws.com"
+      ];
+
+      virtualisation.memorySize = 2048;
+    };
+
+    testScript = ''
+      import json
+
+      state = "/var/lib/vicmap-database"
+      snapshot_sql = "${./provision-snapshot.sql}"
+
+      ${commonHelpers}
+
+      def provision_lines():
+          return [
+              line
+              for line in machine.succeed(
+                  "journalctl -u vicmap-database-provision.service -o cat --no-pager"
+              ).splitlines()
+              if line.startswith("vicmap-provision-db: provisioned")
+          ]
+
+      def snapshot():
+          return machine.succeed(f"sudo -u postgres psql -X -At -d vicmap -f {snapshot_sql}")
+
+      machine.wait_for_unit("multi-user.target")
+      machine.wait_for_unit("postgresql.target")
+
+      machine.succeed(r"""
+      mkdir -p /run/keys
+      umask 077
+      for name in O365_AUTH_ID O365_AUTH_SECRET TENANT_ID VICMAP_DB_PASSWORD VICMAP_READER_PASSWORD; do
+        printf '%s=%s\n' "$name" "$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+      done > /run/keys/vicmap-database.env
+      """)
+
+      # A fresh server: no vicmap database yet (D-270).
+      rows = machine.succeed(
+          "sudo -u postgres psql -X -At -d postgres -c \"SELECT count(*) FROM pg_database WHERE datname = 'vicmap'\""
+      ).strip()
+      assert rows == "0", rows
+
+      # D-269: the main unit requires and orders after the provision unit; the
+      # timer starts only the main unit.
+      unit = machine.succeed("cat /etc/systemd/system/vicmap-database.service").splitlines()
+      provision = "vicmap-database-provision.service"
+      for key in ("Requires", "After"):
+          assert any(
+              line.startswith(key + "=") and provision in line.split("=", 1)[1].split()
+              for line in unit
+          ), (key, unit)
+      timer = machine.succeed("cat /etc/systemd/system/vicmap-database.timer")
+      assert "provision" not in timer, timer
+      machine.succeed("systemctl is-enabled vicmap-database.timer || systemctl is-active vicmap-database.timer")
+      machine.fail("systemctl is-active vicmap-database-provision.service")
+
+      # First run creates everything; a second run is a no-op by catalog snapshot.
+      machine.succeed("systemctl start vicmap-database-provision.service")
+      first = snapshot()
+      assert "vicmap_loader" in first and "vicmap_audit" in first, first
+      machine.succeed("systemctl start vicmap-database-provision.service")
+      assert snapshot() == first
+      hand_runs = len(provision_lines())
+      print("provision_lines after two hand starts:", hand_runs)
+      assert hand_runs == 2, hand_runs
+
+      # Every start of the scheduled unit re-applies provisioning first. Graph is
+      # offline, so the run itself fails, but it did start after provisioning.
+      status, _ = machine.execute("systemctl start vicmap-database.service")
+      assert status != 0, status
+      service_runs = len(provision_lines())
+      print("provision_lines after the service start:", service_runs)
+      assert service_runs == 3, service_runs
+      assert len(run_finished_lines()) == 1, run_finished_lines()
+      assert snapshot() == first
+      print("snapshot equal after three provision runs:", snapshot() == first)
+    '';
+  };
 }

@@ -209,6 +209,15 @@ let
     ++ lib.optional cfg.opnix.enable "opnix-secrets.service"
     ++ lib.optional config.services.postgresql.enable "postgresql.target"
     ++ lib.optional cfg.tailscale.enable "tailscaled.service";
+
+  # D-269: the unit the main service requires and orders after when local
+  # provisioning is enabled; empty otherwise, so the default render is unchanged.
+  provisionUnits = lib.optional cfg.provision.enable "vicmap-database-provision.service";
+
+  # Research A7: the provisioning unit takes only the two database passwords, so
+  # a Graph secret never reaches a process that runs as the PostgreSQL superuser.
+  provisionSecretNames = [ "VICMAP_DB_PASSWORD" "VICMAP_READER_PASSWORD" ];
+  graphSecretNames = [ "O365_AUTH_ID" "O365_AUTH_SECRET" "TENANT_ID" ];
 in
 {
   options.services.vicmap-database = {
@@ -365,6 +374,34 @@ in
         type = lib.types.ints.between 1 365;
         default = 3;
         description = "Days before an identical failure is emailed again (D-247).";
+      };
+    };
+
+    provision = {
+      # D-269: optional and default-off. It runs the repository SQL as the
+      # PostgreSQL superuser over the local socket before every start of
+      # vicmap-database.service and never from the timer.
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Run vicmap-database-provision.service (vicmap-provision-db as the
+          PostgreSQL superuser, over the local socket) before every start of
+          vicmap-database.service, so the database, PostGIS, the roles and the
+          audit tables exist and new audit tables and password rotations land
+          without a hand step. Needs services.postgresql on this host with
+          PostGIS; a remote database is provisioned by hand with
+          vicmap-provision-db. It is never started by the timer or at boot, and
+          never receives the Graph secrets.
+        '';
+      };
+
+      # D-268: one code path with the hand path.
+      package = lib.mkOption {
+        type = lib.types.package;
+        default = self.packages.${pkgs.stdenv.hostPlatform.system}.provision-db;
+        defaultText = lib.literalExpression "self.packages.\${pkgs.stdenv.hostPlatform.system}.provision-db";
+        description = "The packaged vicmap-provision-db command the provisioning unit runs (D-268).";
       };
     };
 
@@ -903,7 +940,14 @@ in
       # MOD-05: After= alone orders but does not pull the target in, so both.
       # D-234: postgresql.target, never postgresql.service (the module may run
       # against a remote database), and Wants, never Requires or BindsTo.
-      after = ordering;
+      #
+      # D-269: with provision.enable the unit also requires and orders after the
+      # provisioning oneshot. A oneshot without RemainAfterExit is inactive again
+      # once it finishes, so Requires= re-runs it on every start and every
+      # retry, a failing provision fails the start, and OnFailure= still fires
+      # (RESEARCH Spike 6, Pitfall 10). wants stays the ordering list (D-234).
+      after = ordering ++ provisionUnits;
+      requires = provisionUnits;
       wants = ordering;
       # T-12-06: a rebuild must not stop or restart a running cycle. NixOS emits
       # X-RestartIfChanged=false and X-StopIfChanged=false; the flipped L+
@@ -966,6 +1010,66 @@ in
         TimeoutStartSec = "2min";
         SyslogIdentifier = "vicmap-database-notify";
       };
+    };
+
+    # D-269 / D-270: the optional local provisioning oneshot. Never wantedBy
+    # anything (the timer starts only vicmap-database.service), run as the
+    # PostgreSQL superuser and never through cfg.sandbox, which is the service
+    # user's (D-217, D-218). Type=oneshot with no RemainAfterExit, so each start
+    # of the main unit runs it again.
+    systemd.services.vicmap-database-provision = lib.mkIf cfg.provision.enable {
+      description = "vicmap-database database provisioning (idempotent)";
+      wantedBy = [ ];
+      restartIfChanged = false;
+      # D-234: postgresql.target, never postgresql.service.
+      after = [ "postgresql.target" ] ++ lib.optional cfg.opnix.enable "opnix-secrets.service";
+      requires = [ "postgresql.target" ];
+      wants = lib.optional cfg.opnix.enable "opnix-secrets.service";
+      serviceConfig =
+        {
+          Type = "oneshot";
+          User = config.services.postgresql.superUser;
+          ExecStart =
+            "${cfg.provision.package}/bin/vicmap-provision-db --dbname "
+            + lib.escapeShellArg cfg.settings.database.dbname;
+          Environment = [ "PGPORT=${toString config.services.postgresql.settings.port}" ];
+          TimeoutStartSec = "10min";
+          SyslogIdentifier = "vicmap-database-provision";
+          UMask = "0077";
+
+          NoNewPrivileges = true;
+          PrivateTmp = true;
+          PrivateDevices = true;
+          ProtectSystem = "strict";
+          ProtectHome = true;
+          ProtectKernelTunables = true;
+          ProtectKernelModules = true;
+          ProtectKernelLogs = true;
+          ProtectControlGroups = true;
+          ProtectClock = true;
+          ProtectHostname = true;
+          RestrictNamespaces = true;
+          RestrictRealtime = true;
+          RestrictSUIDSGID = true;
+          LockPersonality = true;
+          SystemCallArchitectures = "native";
+          CapabilityBoundingSet = "";
+          # The local socket only (D-269).
+          RestrictAddressFamilies = [ "AF_UNIX" ];
+        }
+        # Research A7: PID 1 still reads the whole environment file as root, so
+        # the Graph names are dropped before the process starts.
+        // lib.optionalAttrs (cfg.environmentFile != null) {
+          EnvironmentFile = cfg.environmentFile;
+          UnsetEnvironment = graphSecretNames;
+        }
+        # Only the two database passwords; vicmap-provision-db reads
+        # $CREDENTIALS_DIRECTORY itself.
+        // lib.optionalAttrs cfg.opnix.enable {
+          LoadCredential = map
+            (secret: "${secret.credential}:${credentialPath secret.credential}")
+            (builtins.filter (secret: builtins.elem secret.env provisionSecretNames) secretMap);
+        };
     };
 
     # An explicit timer, not startAt: D-225 makes it active as soon as the
