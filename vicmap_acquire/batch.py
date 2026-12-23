@@ -81,6 +81,7 @@ from vicmap_acquire.batch_plan import (
 )
 from vicmap_acquire.config import (
     AcquisitionFailure,
+    DatabaseDiskConfig,
     load_batch_config,
     load_config,
     load_database_disk_config,
@@ -113,6 +114,8 @@ from vicmap_acquire.report import (
     NOT_YET_KNOWN,
     BatchOrderEntry,
     CollisionEntry,
+    DatabaseFreeSpace,
+    DatabaseSpaceRow,
     DropFolderSummary,
     LastPublishedEntry,
     LeftoverEntry,
@@ -310,6 +313,9 @@ class BatchRuntime:
     ensure_database_space: (
         Callable[[DiscoveredRun], batch_local.DatabaseSpaceResult] | None
     ) = None
+    # Phase 14 (D-263): the configured check as batch.json states it; None
+    # renders mode off.
+    database_free_space: DatabaseFreeSpace | None = None
 
 
 # ------------------------------------------------------------ local state
@@ -848,6 +854,7 @@ def _write_reports(
         collisions=collisions,
         drop_folder=drop_folder,
         leftovers=leftovers,
+        database_free_space=runtime.database_free_space,
     )
     try:
         inventory_path = write_inventory_report(
@@ -1308,8 +1315,37 @@ def _batch_entries(
             link_age_seconds=outcome.link_age_seconds,
             download_result=outcome.download_result,
             review_ack=outcome.review_ack,
+            database_space=_database_space_row(outcome.database_space),
         )
     return entries
+
+
+def _database_free_space(config: DatabaseDiskConfig) -> DatabaseFreeSpace:
+    """D-263: the report's view of the configured check. The mode and its
+    numbers only; ``paths`` and ``mount_point`` never reach batch.json."""
+
+    return DatabaseFreeSpace(
+        mode=config.mode,
+        multiple=config.multiple,
+        min_free_bytes=config.min_free_bytes,
+        max_database_bytes=config.max_database_bytes,
+    )
+
+
+def _database_space_row(
+    result: batch_local.DatabaseSpaceResult | None,
+) -> DatabaseSpaceRow | None:
+    """D-263: one gate result as the report's row; ``None`` stays ``None``."""
+
+    if result is None:
+        return None
+    return DatabaseSpaceRow(
+        outcome=result.outcome,
+        kind=result.kind,
+        unpacked_bytes=result.unpacked_bytes,
+        required_bytes=result.required_bytes,
+        measured_bytes=result.measured_bytes,
+    )
 
 
 def _write_stopped_report(
@@ -2413,4 +2449,5 @@ def production_runtime(
         owned_tables=lambda order_id: tuple(database.owned_tables(order_id)),
         leftovers=leftovers,
         ensure_database_space=ensure_database_space,
+        database_free_space=_database_free_space(disk_config),
     )

@@ -22,6 +22,10 @@ from vicmap_acquire import evidence, inventory
 
 REPORT_FILENAME = "inventory.json"
 REPORT_SCHEMA_VERSION = 1
+# D-263: the batch report's own version since Phase 14 (database_free_space
+# became an object and each order row gained database_space). It is a separate
+# constant because inventory.json shares REPORT_SCHEMA_VERSION and did not change.
+BATCH_REPORT_SCHEMA_VERSION = 2
 # D-232 (makes D-222 achievable): every report file is created 0640 whatever the
 # umask, so operators in the service group read reports/ without sudo. The
 # content is closed-vocabulary with validated order IDs only (D-208, D-209); no
@@ -421,6 +425,37 @@ class BatchOrderEntry:
     link_age_seconds: int | None = None
     download_result: str | None = None
     review_ack: tuple[str, ...] = ()
+    database_space: "DatabaseSpaceRow | None" = None
+
+
+@dataclass(frozen=True)
+class DatabaseSpaceRow:
+    """D-263: one order's database disk gate result, as the report shows it.
+
+    Byte counts and closed strings only; a count the gate did not measure is
+    ``None`` and renders ``not_applicable``. ``outcome`` is ``passed``,
+    ``insufficient`` or ``unmeasurable``; ``kind`` is ``free`` or ``budget``.
+    """
+
+    outcome: str
+    kind: str
+    unpacked_bytes: int | None
+    required_bytes: int | None
+    measured_bytes: int | None
+
+
+@dataclass(frozen=True)
+class DatabaseFreeSpace:
+    """D-263: the configured database disk check, as batch.json states it.
+
+    The mode and its numeric settings only: never a path, a mount point, a
+    host or a database name. ``None`` for a count the mode does not use.
+    """
+
+    mode: str = "off"
+    multiple: int | None = None
+    min_free_bytes: int | None = None
+    max_database_bytes: int | None = None
 
 
 # RPT-02b: one operator action per refused order, naming the table and both
@@ -431,8 +466,21 @@ _OWNED_BY_OTHER_ORDER = "pub_target_owned_by_other_order"
 _COLLISION_REASONS = frozenset(
     {"pub_target_unowned", _OWNED_BY_OTHER_ORDER, "pub_target_not_a_table"}
 )
-# D-169: the database's own free space is never measured from this machine.
+# D-263 (supersedes D-169's bare scalar): "not_checked" is now the kind of
+# database_free_space mode off, and the database_space of an order when no
+# check is configured.
 DATABASE_FREE_SPACE_NOT_CHECKED = "not_checked"
+# D-263: a check is configured but the order never reached the gate (a dry run,
+# an order skipped or failed earlier, or a run stopped before it).
+DATABASE_SPACE_NOT_REACHED = "not_reached"
+# The report kind each mode produces; budget is never reported as free.
+_KIND_BY_MODE = {
+    "off": DATABASE_FREE_SPACE_NOT_CHECKED,
+    "local": "free",
+    "system_stats": "free",
+    "budget": "budget",
+}
+_DATABASE_ROW_KINDS = frozenset({"free", "budget"})
 # D-168: a leftover is a run folder, an unpacking temp folder, or a staging table.
 _LEFTOVER_DIRECTORY_KINDS = frozenset({"run", "temp"})
 _LEFTOVER_STAGING_TABLE = "staging_table"
@@ -524,11 +572,72 @@ def _last_published_row(value: object, fingerprint_hex_chars: int) -> object:
 _LOAD_STATUSES = evidence._BATCH_ORDER_STATUSES | {NOT_SELECTED, NOT_RUN}
 
 
+def _database_free_space_row(value: DatabaseFreeSpace | None) -> dict[str, object]:
+    """D-263: the ``database_free_space`` object. The mode picks the kind and
+    the counts; a count the mode needs but lacks aborts assembly."""
+
+    if value is None:
+        value = DatabaseFreeSpace()
+    if not isinstance(value, DatabaseFreeSpace):
+        raise ValueError("database_free_space must be a DatabaseFreeSpace")
+    mode = evidence._require_closed(
+        value.mode, evidence._DATABASE_DISK_MODES, "database_disk mode"
+    )
+    row: dict[str, object] = {"mode": mode, "kind": _KIND_BY_MODE[mode]}
+    if mode == "off":
+        return row
+    row["multiple"] = _require_database_count(value.multiple, "multiple")
+    if mode == "budget":
+        row["max_database_bytes"] = _require_database_count(
+            value.max_database_bytes, "max_database_bytes"
+        )
+    else:
+        row["min_free_bytes"] = _require_database_count(
+            value.min_free_bytes, "min_free_bytes"
+        )
+    return row
+
+
+def _require_database_count(value: object, name: str) -> int:
+    if value is None:
+        raise ValueError(f"{name} is required for this database disk mode")
+    return evidence._require_count(value)
+
+
+def _database_space_cell(
+    space: DatabaseSpaceRow | None, database_mode: str
+) -> str | dict[str, object]:
+    """D-263: one order's ``database_space``."""
+
+    if space is None:
+        return (
+            DATABASE_FREE_SPACE_NOT_CHECKED
+            if database_mode == "off"
+            else DATABASE_SPACE_NOT_REACHED
+        )
+    if not isinstance(space, DatabaseSpaceRow):
+        raise ValueError("database_space must be a DatabaseSpaceRow")
+    outcome = evidence._require_closed(
+        space.outcome, evidence._DATABASE_SPACE_OUTCOMES, "database space outcome"
+    )
+    kind = evidence._require_closed(space.kind, _DATABASE_ROW_KINDS, "database space kind")
+    if kind != _KIND_BY_MODE[database_mode]:
+        raise ValueError("database space kind does not match the configured mode")
+    cell: dict[str, object] = {"outcome": outcome, "kind": kind}
+    for name in ("unpacked_bytes", "required_bytes", "measured_bytes"):
+        count = getattr(space, name)
+        cell[name] = (
+            evidence.NOT_APPLICABLE if count is None else evidence._require_count(count)
+        )
+    return cell
+
+
 def _batch_order_row(
     order: "inventory.OrderInventory",
     entry: BatchOrderEntry,
     *,
     fingerprint_hex_chars: int,
+    database_mode: str = "off",
 ) -> dict[str, object]:
     if not isinstance(entry, BatchOrderEntry) or entry.order_id != order.order_id:
         raise ValueError("batch entry does not belong to this order")
@@ -561,6 +670,7 @@ def _batch_order_row(
     )
     row["download"] = _download_row(entry)
     row["review_ack"] = _review_ack_list(entry.review_ack, fingerprint_hex_chars)
+    row["database_space"] = _database_space_cell(entry.database_space, database_mode)
     return row
 
 
@@ -792,6 +902,7 @@ def assemble_batch_report(
     collisions: "tuple[CollisionEntry, ...] | list[CollisionEntry] | None" = None,
     drop_folder: DropFolderSummary | None = None,
     leftovers: "tuple[LeftoverEntry, ...] | list[LeftoverEntry] | None" = None,
+    database_free_space: DatabaseFreeSpace | None = None,
 ) -> dict[str, object]:
     """Assemble the redacted batch report (RPT-01b, RPT-02b) from one scan
     and the run's per-order entries.
@@ -804,8 +915,10 @@ def assemble_batch_report(
     ``collisions``, ``drop_folder`` and ``leftovers`` left as ``None`` render
     ``not_yet_known``; nothing is guessed. A batch-mode report drops stale
     operator actions (Pitfall 8), and every mode appends one
-    ``resolve_target_table_collision`` action per collision. The database's
-    free space is always ``not_checked`` (D-169).
+    ``resolve_target_table_collision`` action per collision.
+    ``database_free_space`` is an object naming the configured check's mode
+    and kind (``None`` renders mode ``off``), and each order row carries its
+    gate result in ``database_space`` (D-263).
 
     Every scalar passes an ``evidence`` validator or a closed-set check; a
     ``ValueError`` aborts assembly, so no partial or unsafe report is ever
@@ -822,9 +935,13 @@ def assemble_batch_report(
     inventory_report = assemble_inventory_report(
         result, fingerprint_hex_chars=fingerprint_hex_chars
     )
+    free_space_row = _database_free_space_row(database_free_space)
     orders = [
         _batch_order_row(
-            order, entries[order.order_id], fingerprint_hex_chars=fingerprint_hex_chars
+            order,
+            entries[order.order_id],
+            fingerprint_hex_chars=fingerprint_hex_chars,
+            database_mode=str(free_space_row["mode"]),
         )
         for order in sorted(result.orders, key=lambda order: order.order_id)
     ]
@@ -852,7 +969,7 @@ def assemble_batch_report(
 
     return {
         "report": "batch",
-        "schema_version": REPORT_SCHEMA_VERSION,
+        "schema_version": BATCH_REPORT_SCHEMA_VERSION,
         "mode": mode,
         "run_id": run_id,
         "scan_reference_time": inventory_report["scan_reference_time"],
@@ -866,7 +983,7 @@ def assemble_batch_report(
         "collisions": NOT_YET_KNOWN if collisions is None else collision_rows,
         "drop_folder": _drop_folder_row(drop_folder),
         "leftovers": _leftovers_row(leftovers),
-        "database_free_space": DATABASE_FREE_SPACE_NOT_CHECKED,
+        "database_free_space": free_space_row,
     }
 
 
