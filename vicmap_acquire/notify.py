@@ -243,9 +243,9 @@ _HEADLINES = {
 # D-238 (b): one fixed sentence per closed code. Printable ASCII from a narrow
 # charset, no command, path, host, URL or address; HintTableTest pins the rule.
 # The keys are today's ten scheduled failure codes, the two standing codes, the
-# systemd results other than ``success`` and ``result_unknown``. A code a later
-# phase adds is absent here on purpose: it renders GENERIC_HINT until it has an
-# entry, so the lookup never fails.
+# two Phase 14 database disk codes, the systemd results other than ``success``
+# and ``result_unknown``. A code a later phase adds is absent here on purpose:
+# it renders GENERIC_HINT until it has an entry, so the lookup never fails.
 HINTS: Mapping[str, str] = MappingProxyType(
     {
         "step_output_unrecognised": (
@@ -328,6 +328,15 @@ HINTS: Mapping[str, str] = MappingProxyType(
         ),
         "result_unknown": (
             "systemd did not report a result; check the journal for this run."
+        ),
+        # D-260: an unmeasurable check must read as broken, not as a full disk.
+        "database_free_space_unmeasurable": (
+            "The database disk check could not measure free space, "
+            "so the check itself is broken; review its settings."
+        ),
+        "database_insufficient_space": (
+            "The database disk does not have enough free space for an order; "
+            "free space on the database server."
         ),
     }
 )
