@@ -5,16 +5,16 @@ milestone_name: Scheduling
 current_phase: 14
 current_phase_name: Database Server Readiness
 status: executing
-stopped_at: Completed 14-06-PLAN.md
-last_updated: "2026-12-23T04:24:26.837Z"
+stopped_at: Completed 14-05-PLAN.md
+last_updated: "2026-12-23T04:38:14.122Z"
 last_activity: 2026-12-23
 last_activity_desc: Phase 14 execution started
-state_head: 581462af2f9e9524a3d2425bded829a465b5347b
+state_head: 6f1a47815f838a3186ba68d7a0a60e1c3e6842e5
 progress:
   total_phases: 5
   completed_phases: 3
   total_plans: 29
-  completed_plans: 26
+  completed_plans: 27
   percent: 60
 ---
 
@@ -49,7 +49,7 @@ See: .planning/PROJECT.md (updated 2026-12-16)
 ## Current Position
 
 Phase: 14 (Database Server Readiness) — EXECUTING
-Plan: 4 of 7 complete (14-01, 14-02, 14-04, 14-06); 14-03 awaiting operator input, 14-05 held, 14-07 pending
+Plan: 5 of 7 complete (14-01, 14-02, 14-04, 14-05, 14-06); 14-03 awaiting operator input (not complete), 14-07 pending
 Status: Ready to execute
 Last activity: 2026-12-23 — Phase 14 execution started
 
@@ -58,8 +58,8 @@ Progress: [██████░░░░] 60% of v0.3 phases (3/5); 22/22 plann
 
 ## Session
 
-**Last session:** 2026-12-23T04:24:26.700Z
-**Stopped at:** Completed 14-06-PLAN.md
+**Last session:** 2026-12-23T04:38:13.981Z
+**Stopped at:** Completed 14-05-PLAN.md
 **Resume file:** None
 
 Next: /gsd-discuss-phase 14, then /gsd-plan-phase 14. Carried follow-ups from 09-11: batch-lock keepalive over VPN, D-169 database free space (now Phase 14), D-166 WSL free-space reading, prune 7 leftover run folders (about 5.0 GB; Phase 11 retention now also covers `runs/` under RET-04 and D-216, so they become would_delete once 14 days old)
@@ -162,6 +162,7 @@ Next: /gsd-discuss-phase 14, then /gsd-plan-phase 14. Carried follow-ups from 09
 | Phase 14 P02 | 10min | 3 tasks | 8 files |
 | Phase 14 P04 | 25min | 2 tasks | 7 files |
 | Phase 14 P06 | 25 min | 2 tasks | 8 files |
+| Phase 14 P05 | 13min | 3 tasks | 3 files |
 
 ## Decisions
 
@@ -391,6 +392,8 @@ Next: /gsd-discuss-phase 14, then /gsd-plan-phase 14. Carried follow-ups from 09
 - [Phase 14]: 14-04: the probes catch psycopg.Error themselves in audit.py so they are closed with or without read_transaction; mount_point stays out of every result and failure line
 - [Phase 14]: 14-06: batch.json database_free_space is always a {mode, kind} object and batch schema_version is 2 via BATCH_REPORT_SCHEMA_VERSION; inventory.json stays 1 (D-263)
 - [Phase 14]: 14-06: a report row whose kind disagrees with the configured mode aborts assembly, so budget is never reported as free
+- [Phase 14]: 14-05: provision unit runs as the PostgreSQL superuser over AF_UNIX only, never wantedBy anything, pulled in only by Requires= on the main unit
+- [Phase 14]: 14-05: Graph secrets kept out of the provision unit by UnsetEnvironment= (environmentFile) or a two-entry LoadCredential= (opnix)
 
 ### Pending Todos
 
