@@ -737,10 +737,14 @@ let
   provisionDb = self.packages.${pkgs.stdenv.hostPlatform.system}.provision-db;
 in
 {
-  # BOOT-01/BOOT-02: vicmap-provision-db against a throwaway PostGIS cluster.
-  # The server logs every statement (log_statement = all), so a leaked password
+  # BOOT-01/BOOT-02: vicmap-provision-db against throwaway clusters inside the
+  # build sandbox (roles are cluster-global, so never a real server). The main
+  # cluster logs every statement (log_statement = all), so a leaked password
   # would show in server.log. Passwords hold a single quote, a double quote, a
-  # backslash, a dollar sign, a hash and a space.
+  # backslash, a dollar sign, a hash and a space. Each scenario prints one
+  # "scenario <name>: ok" line; a failed expectation prints "scenario <name>:
+  # FAIL ..." and exits 1. The refusal scenarios run before the first
+  # successful provision, so each also proves nothing was created.
   provision-sql = pkgs.runCommand "vicmap-provision-sql"
     {
       nativeBuildInputs = [ pgPostgis pkgs.coreutils pkgs.gnugrep pkgs.diffutils ];
@@ -748,56 +752,180 @@ in
     ''
       set -eu
       initdb -D "$PWD/data" -U postgres --auth=trust --no-locale -E UTF8 >/dev/null
-      printf '%s\n' 'local all postgres trust' 'local all all scram-sha-256' > "$PWD/data/pg_hba.conf"
+      printf '%s\n' 'local all noprivs trust' 'local all postgres trust' 'local all all scram-sha-256' > "$PWD/data/pg_hba.conf"
       mkdir "$PWD/sock"
       postgres -D "$PWD/data" -k "$PWD/sock" -c listen_addresses= \
         -c dynamic_shared_memory_type=mmap -c log_statement=all \
         -c log_min_duration_statement=0 2> "$PWD/server.log" &
-      ready=0
-      for _ in $(seq 1 60); do
-        if pg_isready -h "$PWD/sock" >/dev/null 2>&1; then ready=1; break; fi
-        sleep 1
-      done
-      if [ "$ready" != 1 ]; then cat "$PWD/server.log"; echo "postgres did not start"; exit 1; fi
+      wait_ready() {
+        ready=0
+        for _ in $(seq 1 60); do
+          if pg_isready -h "$1" -p "$2" >/dev/null 2>&1; then ready=1; break; fi
+          sleep 1
+        done
+        if [ "$ready" != 1 ]; then cat "$3"; echo "postgres did not start"; exit 1; fi
+      }
+      wait_ready "$PWD/sock" 5432 "$PWD/server.log"
       export PGHOST="$PWD/sock" PGUSER=postgres
 
       loader_pw="L'q\"b\\s\$d#h sp"
       reader_pw="R'q\"b\\s\$d#h sp2"
-      printf '%s\n' "$loader_pw" "$reader_pw" > "$PWD/planted"
+      cred_loader_pw="C'q\"b\\s\$d#h sp3"
+      cred_reader_pw="D'q\"b\\s\$d#h sp4"
+      # What the log must never hold: each value raw, each value as a logged
+      # E'...' literal (quote and backslash doubled), and the tails they share
+      # after the quote in both spellings.
+      printf '%s\n' "$loader_pw" "$reader_pw" "$cred_loader_pw" "$cred_reader_pw" > "$PWD/values"
+      {
+        cat "$PWD/values"
+        sed -e "s/'/&&/g" -e 's/\\/&&/g' "$PWD/values"
+        printf '%s\n' 'q"b\s$d#h sp' 'q"b\\s$d#h sp'
+      } > "$PWD/planted"
       export VICMAP_DB_PASSWORD="$loader_pw" VICMAP_READER_PASSWORD="$reader_pw"
+      provision=${provisionDb}/bin/vicmap-provision-db
 
+      fail() {
+        echo "scenario $1: FAIL $2"
+        exit 1
+      }
       snapshot() { psql -X -At -d vicmap -f ${./provision-snapshot.sql}; }
       query() { psql -X -At -d "$1" -c "$2"; }
       expect() {
+        if [ "$3" != "$2" ]; then fail "$1" "want '$2', got '$3'"; fi
+      }
+      # run <label> <want-exit|nonzero> <stderr-fragment> <command...>: the
+      # command must exit as wanted and name the fragment on stderr.
+      refuses() {
         label=$1
         want=$2
-        got=$3
-        if [ "$got" != "$want" ]; then
-          echo "scenario $label: FAIL (want '$want', got '$got')"
-          exit 1
+        fragment=$3
+        shift 3
+        rc=0
+        "$@" > "$PWD/out.$label" 2> "$PWD/err.$label" || rc=$?
+        if [ "$want" = nonzero ]; then
+          if [ "$rc" = 0 ]; then fail "$label" "exited 0"; fi
+        elif [ "$rc" != "$want" ]; then
+          cat "$PWD/err.$label"
+          fail "$label" "exit $rc, wanted $want"
+        fi
+        if ! grep -q -- "$fragment" "$PWD/err.$label"; then
+          cat "$PWD/err.$label"
+          fail "$label" "stderr lacks '$fragment'"
         fi
       }
+      no_database() {
+        expect "$1" 0 "$(query postgres "select count(*) from pg_database where datname = 'vicmap'")"
+      }
+      hash_of() { query postgres "select rolpassword from pg_authid where rolname = '$1'"; }
 
-      ${provisionDb}/bin/vicmap-provision-db
+      # D-264/T-14-08: refusals before the database exists.
+      refuses unset 2 'precondition failed' env -u VICMAP_READER_PASSWORD "$provision"
+      no_database unset
+      echo "scenario unset: ok"
+      refuses empty 2 'precondition failed' env VICMAP_DB_PASSWORD= "$provision"
+      no_database empty
+      echo "scenario empty: ok"
+      # The SQL guard on its own, for a hand run: exit 3, nothing changed.
+      refuses sql-empty 3 'precondition failed' env VICMAP_DB_PASSWORD= \
+        psql -X -v ON_ERROR_STOP=1 -d postgres -f ${../db/provision_vicmap_loader.sql}
+      expect sql-empty 0 "$(query postgres "select count(*) from pg_roles where rolname = 'vicmap_loader'")"
+      echo "scenario sql-empty: ok"
+      refuses bad-dbname-shell 2 'precondition failed' "$provision" --dbname Bad-Name
+      refuses bad-dbname-empty 2 'precondition failed' "$provision" --dbname ""
+      refuses bad-dbname-sql 3 'precondition failed' \
+        psql -X -v ON_ERROR_STOP=1 -v dbname= -d postgres -f ${../db/bootstrap_vicmap_database.sql}
+      expect bad-dbname 0 "$(query postgres "select count(*) from pg_database where datname = 'Bad-Name' or length(datname) = 0 or datname = 'vicmap'")"
+      echo "scenario bad-dbname: ok"
+      # A role with neither SUPERUSER nor CREATEDB cannot create the database.
+      psql -X -At -d postgres -c 'create role noprivs login' >/dev/null
+      refuses no-createdb 3 'precondition failed' env PGUSER=noprivs \
+        psql -X -v ON_ERROR_STOP=1 -d postgres -f ${../db/bootstrap_vicmap_database.sql}
+      no_database no-createdb
+      echo "scenario no-createdb: ok"
+      # A server without postgis: a second cluster from the plain package.
+      ${pkgs.postgresql}/bin/initdb -D "$PWD/data2" -U postgres --auth=trust --no-locale -E UTF8 >/dev/null
+      mkdir "$PWD/sock2"
+      ${pkgs.postgresql}/bin/postgres -D "$PWD/data2" -k "$PWD/sock2" -p 5433 -c listen_addresses= \
+        -c dynamic_shared_memory_type=mmap 2> "$PWD/server2.log" &
+      wait_ready "$PWD/sock2" 5433 "$PWD/server2.log"
+      refuses no-postgis 3 'precondition failed: the postgis extension' env PGHOST="$PWD/sock2" PGPORT=5433 \
+        psql -X -v ON_ERROR_STOP=1 -d postgres -f ${../db/bootstrap_vicmap_database.sql}
+      expect no-postgis 0 "$(PGHOST="$PWD/sock2" PGPORT=5433 psql -X -At -d postgres -c "select count(*) from pg_database where datname = 'vicmap'")"
+      pg_ctl -D "$PWD/data2" -m fast stop >/dev/null
+      echo "scenario no-postgis: ok"
+
+      # BOOT-01/BOOT-02: provision twice; the second run is a no-op.
+      "$provision"
       snapshot > "$PWD/snap1"
-      ${provisionDb}/bin/vicmap-provision-db
+      "$provision"
       snapshot > "$PWD/snap2"
       if ! diff "$PWD/snap1" "$PWD/snap2"; then
         echo "snapshot differs"
         exit 1
       fi
       echo "scenario twice-run: ok"
-
       expect objects-database 1 "$(query postgres "select count(*) from pg_database where datname = 'vicmap'")"
       expect objects-postgis 1 "$(query vicmap "select count(*) from pg_extension where extname = 'postgis'")"
       expect objects-roles 2 "$(query vicmap "select count(*) from pg_roles where rolname in ('vicmap_loader', 'vicmap_reader')")"
       expect objects-schemas 3 "$(query vicmap "select count(*) from pg_namespace where nspname in ('vicmap', 'vicmap_staging', 'vicmap_audit')")"
       expect objects-audit t "$(query vicmap "select to_regclass('vicmap_audit.run_orders') is not null")"
+      expect objects-no-system-stats 0 "$(query vicmap "select count(*) from pg_extension where extname = 'system_stats'")"
       echo "scenario objects: ok"
-
       expect login-loader 1 "$(PGPASSWORD="$loader_pw" psql -X -At -U vicmap_loader -d vicmap -c 'select 1')"
       expect login-reader 1 "$(PGPASSWORD="$reader_pw" psql -X -At -U vicmap_reader -d vicmap -c 'select 1')"
       echo "scenario login: ok"
+
+      # D-265: the credentials directory, with a trailing newline in each file.
+      mkdir "$PWD/creds"
+      printf '%s\n' "$cred_loader_pw" > "$PWD/creds/vicmapDatabaseDbPassword"
+      printf '%s\n' "$cred_reader_pw" > "$PWD/creds/vicmapDatabaseReaderPassword"
+      env -u VICMAP_DB_PASSWORD -u VICMAP_READER_PASSWORD CREDENTIALS_DIRECTORY="$PWD/creds" "$provision"
+      expect creds-loader 1 "$(PGPASSWORD="$cred_loader_pw" psql -X -At -U vicmap_loader -d vicmap -c 'select 1')"
+      expect creds-reader 1 "$(PGPASSWORD="$cred_reader_pw" psql -X -At -U vicmap_reader -d vicmap -c 'select 1')"
+      echo "scenario credentials-dir: ok"
+
+      # D-266/T-14-09: drift fails closed before anything changes.
+      loader_hash=$(hash_of vicmap_loader)
+      psql -X -At -d postgres -c 'alter role vicmap_loader superuser' >/dev/null
+      snapshot > "$PWD/snap3"
+      refuses drift-superuser nonzero 'drift:' "$provision"
+      grep -q 'vicmap_loader' "$PWD/err.drift-superuser" || fail drift-superuser "stderr does not name vicmap_loader"
+      grep 'drift:' "$PWD/err.drift-superuser" | head -n 1
+      snapshot > "$PWD/snap4"
+      diff "$PWD/snap3" "$PWD/snap4" || fail drift-superuser "the snapshot changed"
+      expect drift-superuser-password "$(hash_of vicmap_loader)" "$loader_hash"
+      psql -X -At -d postgres -c 'alter role vicmap_loader nosuperuser' >/dev/null
+      echo "scenario drift-superuser: ok"
+
+      psql -X -At -d vicmap -c 'grant create on schema vicmap to vicmap_reader' >/dev/null
+      snapshot > "$PWD/snap5"
+      refuses drift-reader-create nonzero 'drift:' "$provision"
+      grep 'drift:' "$PWD/err.drift-reader-create" | head -n 1
+      snapshot > "$PWD/snap6"
+      diff "$PWD/snap5" "$PWD/snap6" || fail drift-reader-create "the snapshot changed"
+      expect drift-reader-password "$(hash_of vicmap_loader)" "$loader_hash"
+      psql -X -At -d vicmap -c 'revoke create on schema vicmap from vicmap_reader' >/dev/null
+      echo "scenario drift-reader-create: ok"
+
+      # D-267: system_stats is opt-in, idempotent, and the only way to the grant.
+      "$provision" --enable-system-stats
+      snapshot > "$PWD/snap7"
+      "$provision" --enable-system-stats
+      snapshot > "$PWD/snap8"
+      diff "$PWD/snap7" "$PWD/snap8" || fail opt-in "the second opt-in run changed the catalog"
+      expect opt-in-extension 1 "$(query vicmap "select count(*) from pg_extension where extname = 'system_stats'")"
+      expect opt-in-member t "$(query vicmap "select pg_has_role('vicmap_loader', 'monitor_system_stats', 'MEMBER')")"
+      expect opt-in-disk-info t "$(PGPASSWORD="$loader_pw" psql -X -At -U vicmap_loader -d vicmap -c 'select count(*) >= 0 from pg_sys_disk_info()')"
+      echo "scenario opt-in: ok"
+      refuses opt-in-drift nonzero 'drift:' "$provision"
+      grep -q 'monitor_system_stats' "$PWD/err.opt-in-drift" || fail opt-in-drift "stderr does not name monitor_system_stats"
+      echo "scenario opt-in-drift: ok"
+
+      # T-14-06: a server logging every statement never saw a password; the
+      # positive control proves the audit session was logged.
+      if grep -F -f "$PWD/planted" "$PWD/server.log"; then fail log "a password reached the server log"; fi
+      grep -q 'CREATE TABLE IF NOT EXISTS vicmap_audit.orders' "$PWD/server.log" || fail log "positive control missing: log_statement = all was not on"
+      echo "scenario log: ok"
 
       pg_ctl -D "$PWD/data" -m fast stop >/dev/null
       touch $out
