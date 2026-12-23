@@ -59,8 +59,8 @@ Requirements for this milestone. Each maps to roadmap phases.
 
 ### Database Bootstrap
 
-- [ ] **BOOT-01**: On a fresh server, provisioning creates or checks the `vicmap` database (`CREATE DATABASE` outside a transaction, guarded so a re-run is a no-op) or fails early with a clear precondition message
-- [ ] **BOOT-02**: The loader and reader role provisioning SQL is idempotent, and passwords arrive through psql variables from the credential files, never through the store, argv or rendered SQL
+- [x] **BOOT-01**: On a fresh server, provisioning creates or checks the `vicmap` database (`CREATE DATABASE` outside a transaction, guarded so a re-run is a no-op) or fails early with a clear precondition message
+- [x] **BOOT-02**: The loader and reader role provisioning SQL is idempotent, and passwords arrive through psql variables from the credential files, never through the store, argv or rendered SQL
 - [ ] **BOOT-03**: With a local PostgreSQL, the operator can enable an optional, default-off module provisioning unit that runs as `postgres` and creates the database, the PostGIS extension, the roles and the audit schema (including new audit tables) before the service runs. It is never part of the timer
 
 ### Resolved Orders
@@ -128,8 +128,8 @@ Which phases cover which requirements. Updated during roadmap creation.
 | DISK-01 | Phase 14 | Pending |
 | DISK-02 | Phase 14 | Pending |
 | DISK-03 | Phase 14 | Pending |
-| BOOT-01 | Phase 14 | Pending |
-| BOOT-02 | Phase 14 | Pending |
+| BOOT-01 | Phase 14 | Complete |
+| BOOT-02 | Phase 14 | Complete |
 | BOOT-03 | Phase 14 | Pending |
 | RES-01 | Phase 15 | Pending |
 | RES-02 | Phase 15 | Pending |
