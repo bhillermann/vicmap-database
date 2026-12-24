@@ -54,7 +54,7 @@ Requirements for this milestone. Each maps to roadmap phases.
 ### Database Disk
 
 - [ ] **DISK-01**: For a database on the same host, the batch refuses to load an order when the database filesystem lacks configured free space (statvfs on a traversable path such as `/var/lib/postgresql`), skipping that order with a disk-space reason instead of reporting `database_free_space: not_checked`
-- [ ] **DISK-02**: For a remote database, the operator can choose a `system_stats` extension check (`pg_sys_disk_info` through a monitor grant) or a configured size budget (`pg_database_size` against a budget, reported as `budget`, never `free`)
+- [x] **DISK-02**: For a remote database, the operator can choose a `system_stats` extension check (`pg_sys_disk_info` through a monitor grant) or a configured size budget (`pg_database_size` against a budget, reported as `budget`, never `free`)
 - [ ] **DISK-03**: A configured disk check that cannot be measured fails closed with a distinct reason, never silently passes
 
 ### Database Bootstrap
@@ -126,7 +126,7 @@ Which phases cover which requirements. Updated during roadmap creation.
 | RET-03 | Phase 11 | Complete |
 | RET-04 | Phase 11 | Complete |
 | DISK-01 | Phase 14 | Pending |
-| DISK-02 | Phase 14 | Pending |
+| DISK-02 | Phase 14 | Complete |
 | DISK-03 | Phase 14 | Pending |
 | BOOT-01 | Phase 14 | Complete |
 | BOOT-02 | Phase 14 | Complete |

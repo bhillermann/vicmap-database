@@ -155,13 +155,13 @@ Plans:
   4. On a fresh server, provisioning creates or checks the `vicmap` database (a re-run is a no-op) or fails early with a clear precondition message. The loader and reader role SQL is idempotent, with passwords arriving through psql variables from the credential files and never through the store, argv or rendered SQL
   5. With a local PostgreSQL, the operator can enable an optional, default-off provisioning unit that runs as `postgres` and creates the database, the PostGIS extension, the roles and the audit schema (including new audit tables) before the service runs. It is never part of the timer
 
-**Plans**: 5/7 plans executed
+**Plans**: 6/7 plans executed
 
 Plans:
 **Wave 1**
 - [x] 14-01-PLAN.md — Tracer: `[database_disk]` local mode skips an order after unpack and before staging; two closed reasons (97 codes); strict loader; preflight; D-256 kept (wave 1)
 - [x] 14-02-PLAN.md — Tracer: bootstrap `\gexec`, idempotent loader SQL with `\getenv` passwords, drift and precondition guards, verify SQL, packaged `vicmap-provision-db`, `provision-sql` sandbox check (wave 1)
-- [ ] 14-03-PLAN.md — Work-server facts: layout (A2), K re-measure (A1), audit owner rule (A6); decided defaults record (wave 1, operator checkpoints)
+- [x] 14-03-PLAN.md — Work-server facts: layout (A2), K re-measure (A1), audit owner rule (A6); decided defaults record (wave 1, operator checkpoints)
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [x] 14-04-PLAN.md — Tracer: budget mode end to end; system_stats mode; probes in `audit.py`; every probe fault unmeasurable (wave 2)
@@ -196,7 +196,7 @@ Phases execute in numeric order: 11 → 12 → 13 → 14 → 15
 | 11. Packaged Scheduled Run | v0.3 | 10/10 | Complete    | 2026-12-07 |
 | 12. NixOS Module | v0.3 | 6/6 | Complete    | 2026-12-11 |
 | 13. Scoped Credential and Failure Email | v0.3 | 6/6 | Complete    | 2026-12-16 |
-| 14. Database Server Readiness | v0.3 | 5/7 | In Progress | - |
+| 14. Database Server Readiness | v0.3 | 6/7 | In Progress | - |
 | 15. Operator-Resolved Orders | v0.3 | 0/TBD | Not started | - |
 
 ## Backlog
